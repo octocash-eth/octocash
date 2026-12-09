@@ -1,14 +1,25 @@
 import type { Account, Address, Chain, Hex, HttpTransport, Log, WalletClient } from "viem";
-import { type Call, encodeFunctionData, formatUnits, getAddress, isAddressEqual, parseAbi, zeroAddress } from "viem";
+import {
+  type Call,
+  encodeFunctionData,
+  formatUnits,
+  getAddress,
+  isAddressEqual,
+  parseAbi,
+  parseEventLogs,
+  zeroAddress,
+} from "viem";
 import { estimateGas, waitForTransactionReceipt } from "viem/actions";
 import { gnosis, mainnet } from "viem/chains";
 import { tokenMessenger } from "~/data/cctp-contracts";
 import { FOREIGN_OMNIBRIDGE, HOME_OMNIBRIDGE, USDC_ON_XDAI } from "~/data/omnibridge-contracts";
 import { BPS_DENOMINATOR, RAILGUN_PROXY, RAILGUN_SHIELD_FEE_BPS } from "~/data/railgun";
+import { OCTOCASH_ROUTE_FEE_PPM, PPM, SETTLER_NATIVE } from "~/data/settler";
 import { chains, transports } from "~/data/supported-chains";
+import { SWAP_VENUES } from "~/data/swap-venues";
 import { USDC } from "~/data/token-contracts";
 import { accountFor, isSmartAccount, toAccountsMap } from "./accounts";
-import { executeCCTPBurn, executeCCTPMint, retrieveAttestations } from "./cctp";
+import { executeCCTPBurn, executeCCTPMint, getBridgeFee, retrieveAttestations } from "./cctp";
 import {
   buildDeloraCalls,
   deriveSwapOutputAmount,
@@ -16,6 +27,7 @@ import {
   getSwapQuote,
   SLIPPAGE_LIMIT,
   simulateSwapDelivery,
+  sumTransfersToWallet,
 } from "./delora";
 import { createTransactionError } from "./errors";
 import { getNativeBalance } from "./gas";
@@ -24,6 +36,7 @@ import {
   fetchMaxFeePerGas,
   InsufficientNativeForGasError,
   type OperationType,
+  routeStepOperations,
 } from "./gas-estimation";
 import { type GasRefuelRecord, getGasRefuelQuote, waitForRefuelDelivery } from "./gas-refuel";
 import {
@@ -34,12 +47,15 @@ import {
   waitForOmnibridgeDelivery,
 } from "./omnibridge";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
+import { buildRouteCalls, getOwnQuote, simulateRouteDelivery } from "./routing";
+import { getLiveSettler, invalidateLiveSettler } from "./routing/settler-guard";
 import { isSafeWallet, prepareStepSendCalls, type SafeStepHooks, type StepSendHooks } from "./safe-send-calls";
 import { SendCallsError } from "./send-calls";
 import type { SmartStepHooks } from "./smart-send-calls";
 import { getTokenBalance } from "./tokens";
 import type {
   ConsolidationState,
+  RouteStepData,
   SafeProposalRecord,
   SendCallsBundleRecord,
   StepResult,
@@ -81,15 +97,35 @@ export class QuoteDriftError extends Error {
   freshAmount: bigint;
   driftBps: number;
   toleranceBps: number;
-  constructor(step: TransactionStep, plannedAmount: bigint, freshAmount: bigint) {
+  /**
+   * Set when the step can't run as planned for a reason other than price:
+   * `settler-changed` means the 0x registry no longer points at the route
+   * step's pinned Settler (or can't be read), so the plan must be made again;
+   * `no-route` means a route step's leg no longer has a route (the plan keeps
+   * its numbers, and `freshAmount` is 0).
+   */
+  reason?: "settler-changed" | "no-route";
+  constructor(
+    step: TransactionStep,
+    plannedAmount: bigint,
+    freshAmount: bigint,
+    reason?: "settler-changed" | "no-route",
+  ) {
     const { decimals, symbol } = step.outputToken;
     const driftBps = plannedAmount > 0n ? Number(((plannedAmount - freshAmount) * 10_000n) / plannedAmount) : 0;
     super(
-      `Swap quote moved beyond the slippage tolerance: the plan expected at least ` +
-        `${formatUnits(plannedAmount, decimals)} ${symbol}, but a fresh quote returns ` +
-        `${formatUnits(freshAmount, decimals)} ${symbol} (${(driftBps / 100).toFixed(2)}% less). ` +
-        `The plan has been updated with current quotes — review it and retry to continue.`,
+      reason === "settler-changed"
+        ? "ExecutionError: The 0x Settler contract this route was planned for is no longer the registered one " +
+            "(or the registry can't be read right now). Nothing was sent. Plan again to route through the current contract."
+        : reason === "no-route"
+          ? "ExecutionError: A fresh search found no route for part of this swap right now. Nothing was sent. " +
+            "Retry to search again, or plan again."
+          : `Swap quote moved beyond the slippage tolerance: the plan expected at least ` +
+            `${formatUnits(plannedAmount, decimals)} ${symbol}, but a fresh quote returns ` +
+            `${formatUnits(freshAmount, decimals)} ${symbol} (${(driftBps / 100).toFixed(2)}% less). ` +
+            `The plan has been updated with current quotes — review it and retry to continue.`,
     );
+    if (reason) this.reason = reason;
     this.stepId = step.id;
     this.plannedAmount = plannedAmount;
     this.freshAmount = freshAmount;
@@ -303,10 +339,26 @@ export async function* executeConsolidationPlan(
     // minOutputAmount floor would otherwise protect only the degraded quote)
     // but the step fails with QuoteDriftError and the plan pauses for an
     // explicit user retry on the new baseline.
-    if (step.type === "swap" && (step.quotedAt === undefined || Date.now() - step.quotedAt >= SWAP_QUOTE_STALE_MS)) {
-      const refreshedStep = await refreshSwapQuote(step);
-      if (refreshedStep.outputToken.amount !== step.outputToken.amount) {
-        const plannedAmount = step.outputToken.amount;
+    //
+    // Route steps follow the same policy on their own re-searched routes; they
+    // refresh from the pruned plan entry, and adopt fresh routes even when the
+    // output is unchanged so executeStep doesn't search again.
+    if (
+      (step.type === "swap" || step.type === "route") &&
+      (step.quotedAt === undefined || Date.now() - step.quotedAt >= SWAP_QUOTE_STALE_MS)
+    ) {
+      const current = step.type === "route" ? workingState.plan[i] : step;
+      const refreshedStep = await refreshSwapQuote(current);
+      if (refreshedStep.outputToken.amount === step.outputToken.amount && refreshedStep.type === "route") {
+        workingState.plan = [...workingState.plan];
+        workingState.plan[i] = refreshedStep;
+      } else if (refreshedStep.outputToken.amount !== step.outputToken.amount) {
+        // Route steps compare against the planned output scaled to their
+        // current (possibly pruned) inputs, so smaller inputs aren't drift.
+        const plannedAmount =
+          current.type === "route" && current.route
+            ? await routeDriftBaseline(current, current.route).catch(() => step.outputToken.amount)
+            : step.outputToken.amount;
         const freshAmount = refreshedStep.outputToken.amount;
 
         // Quote changed - update plan and recalculate downstream steps
@@ -759,6 +811,31 @@ async function tryReconcileFromChain(
         },
       };
     }
+    case "route": {
+      const data = step.route;
+      const logs = (receipt.logs ?? []) as Log[];
+      // The hash must be the route tx itself: a burn route's must have emitted
+      // the DepositForBurn (the attestation reads it), a payout's must have
+      // delivered to the recipient. Anything else (e.g. the approve) is
+      // unrelated to this step.
+      if (!data || routeDeliveredAmount(step, data, logs) === null) {
+        return { kind: "reverted" };
+      }
+      return {
+        kind: "success",
+        result: {
+          stepId: step.id,
+          status: "success",
+          chainId: step.chainId,
+          transactionHash: hash,
+          actualOutput: {
+            ...step.outputToken,
+            amount: await routeOutputAmount(step, data, logs),
+            provenance: step.id,
+          },
+        },
+      };
+    }
     case "bridge": {
       // Defensive discriminator: a bridge step's `transactionHash` should
       // only ever point to a CCTP burn (the call routed to TokenMessenger),
@@ -971,6 +1048,17 @@ function filterZeroAmounts(
  * @returns Step with fresh quote, or the original step on quote failure
  */
 async function refreshSwapQuote(step: TransactionStep): Promise<TransactionStep> {
+  if (step.type === "route") {
+    // Best-effort like swaps: a failed or partial re-search keeps the planned
+    // numbers, and executeStep's own re-search decides whether to proceed.
+    try {
+      const quote = await quoteRouteStep(step, step.inputTokens);
+      return quote ? withRouteQuote(step, quote) : step;
+    } catch (error) {
+      console.warn("[execution] route re-search failed; proceeding with planned amounts", error);
+      return step;
+    }
+  }
   if (step.type !== "swap") {
     return step;
   }
@@ -991,6 +1079,203 @@ async function refreshSwapQuote(step: TransactionStep): Promise<TransactionStep>
     // protects the funds. Rate limits surface later via executeDeloraSwap.
     console.warn("[execution] swap quote refresh failed; proceeding with planned amounts", error);
     return step;
+  }
+}
+
+/**
+ * A route step's legs re-derived from its inputs, which recalculation or
+ * pruning may have changed since planning: each leg takes the sum of the
+ * inputs in its token, and legs left with nothing are dropped.
+ */
+function routeLegsForInputs(data: RouteStepData, inputs: readonly TokenAmount[]): RouteStepData["legs"] {
+  return data.legs.flatMap((leg) => {
+    const amount = inputs
+      .filter((input) => isAddressEqual(input.token, leg.input.token))
+      .reduce((sum, input) => sum + input.amount, 0n);
+    return amount > 0n ? [{ ...leg, input: { ...leg.input, amount } }] : [];
+  });
+}
+
+/** Whether the step's routes were searched for exactly its current inputs. */
+function routeLegsMatchInputs(step: TransactionStep, data: RouteStepData): boolean {
+  const derived = routeLegsForInputs(data, step.inputTokens);
+  return (
+    derived.length === data.legs.length && derived.every((leg, i) => leg.input.amount === data.legs[i].input.amount)
+  );
+}
+
+interface RouteQuote {
+  legs: RouteStepData["legs"];
+  /**
+   * Fresh output in the step's `outputToken` terms: net of the Octocash fee,
+   * and for burn endings also net of the CCTP fee (the minted USDC), so it is
+   * compared like for like with the planned `outputToken.amount`.
+   */
+  output: bigint;
+}
+
+/**
+ * Re-searches every leg of a route step for `inputs` with our own router.
+ * Returns null when a leg has no route, or the search ran on another Settler.
+ */
+async function quoteRouteStep(step: TransactionStep, inputs: readonly TokenAmount[]): Promise<RouteQuote | null> {
+  const data = step.route;
+  if (!data) return null;
+  const legs = routeLegsForInputs(data, inputs);
+  if (legs.length === 0) return null;
+  const maxFeePerGas = await fetchMaxFeePerGas(step.chainId);
+  const target: Omit<TokenAmount, "amount"> = {
+    token: data.outputToken,
+    chainId: step.chainId,
+    walletAddress: data.ending.kind === "payout" ? data.ending.recipient : data.ending.mintRecipient,
+    symbol: step.outputToken.symbol,
+    decimals: step.outputToken.decimals,
+  };
+  // A guard that fails between the pre-send check and this search reads as "no route" here.
+  const quotes = await Promise.all(
+    legs.map((leg) =>
+      getOwnQuote(leg.input, target, { maxFeePerGas }).catch((error: unknown) => {
+        if ((error as { name?: unknown } | null)?.name === "SettlerUnavailableError") return null;
+        throw error;
+      }),
+    ),
+  );
+  const fresh: { leg: RouteStepData["legs"][number]; quote: NonNullable<(typeof quotes)[number]> }[] = [];
+  for (const [i, quote] of quotes.entries()) {
+    if (!quote || !isAddressEqual(quote.settler, data.settler)) return null;
+    fresh.push({ leg: legs[i], quote });
+  }
+  const net = fresh.reduce((sum, { quote }) => sum + quote.output.amount, 0n);
+  const output =
+    data.ending.kind === "burn" ? net - (await getBridgeFee(net, step.chainId, data.ending.destinationChainId)) : net;
+  return { legs: fresh.map(({ leg, quote }) => ({ input: leg.input, route: quote.route })), output };
+}
+
+/** The step with its routes and displayed output replaced by a fresh quote. */
+function withRouteQuote(step: TransactionStep, quote: RouteQuote): TransactionStep {
+  if (!step.route) return step;
+  return {
+    ...step,
+    route: { ...step.route, legs: quote.legs },
+    outputToken: { ...step.outputToken, amount: quote.output },
+    quotedAt: Date.now(),
+  };
+}
+
+/**
+ * Pre-send checks of a route step, mutating it in place (like the swap case's
+ * native adjustment) so the executor's step record keeps what was sent:
+ *
+ * 1. The Settler guard: the registry must still point at the step's pinned
+ *    Settler. Otherwise the cached guard is dropped and the plan pauses with
+ *    `QuoteDriftError` reason `settler-changed` — nothing is built or sent.
+ * 2. Unless the routes are fresh (searched within `SWAP_QUOTE_STALE_MS` for
+ *    exactly the current inputs) or `force`d, every leg is re-searched. A leg
+ *    without a route, or a summed output below planned × (1 − SLIPPAGE_LIMIT),
+ *    pauses with `QuoteDriftError` after adopting the fresh numbers; anything
+ *    else adopts the fresh routes and proceeds.
+ *
+ * Drift compares `outputToken.amount` terms on both sides: net of the
+ * Octocash fee, and for burns net of the CCTP fee as well (see {@link RouteQuote}).
+ */
+async function prepareRouteForExecution(step: TransactionStep, data: RouteStepData, force = false): Promise<void> {
+  const live = await getLiveSettler(step.chainId);
+  if (!live || !isAddressEqual(live, data.settler)) {
+    invalidateLiveSettler(step.chainId);
+    throw new QuoteDriftError(step, step.outputToken.amount, step.outputToken.amount, "settler-changed");
+  }
+
+  const fresh =
+    step.quotedAt !== undefined && Date.now() - step.quotedAt < SWAP_QUOTE_STALE_MS && routeLegsMatchInputs(step, data);
+  if (fresh && !force) return;
+
+  // Baseline first: it reads the planned legs, which the fresh quote replaces.
+  const planned = await routeDriftBaseline(step, data);
+  const quote = await quoteRouteStep(step, step.inputTokens);
+  if (!quote) throw new QuoteDriftError(step, planned, 0n, "no-route");
+  Object.assign(step, withRouteQuote(step, quote));
+  const floor = planned - (planned * QUOTE_DRIFT_TOLERANCE_BPS) / 10_000n;
+  if (quote.output < floor) throw new QuoteDriftError(step, planned, quote.output);
+}
+
+/**
+ * The output the step's last search promised for its CURRENT inputs: each
+ * leg's quoted output (net of the Octocash fee) scaled by current ÷ searched
+ * input, so inputs trimmed for gas or pruned after a failed dependency are not
+ * mistaken for a price move. Burns are then net of the CCTP fee, matching
+ * {@link RouteQuote}.
+ */
+async function routeDriftBaseline(step: TransactionStep, data: RouteStepData): Promise<bigint> {
+  let net = 0n;
+  for (const leg of routeLegsForInputs(data, step.inputTokens)) {
+    const searched = data.legs.find((l) => isAddressEqual(l.input.token, leg.input.token));
+    if (!searched || searched.input.amount === 0n) continue;
+    const out = searched.route.amountOut;
+    const searchedNet = out - (out * OCTOCASH_ROUTE_FEE_PPM) / PPM;
+    net += (searchedNet * leg.input.amount) / searched.input.amount;
+  }
+  if (data.ending.kind !== "burn") return net;
+  return net - (await getBridgeFee(net, step.chainId, data.ending.destinationChainId));
+}
+
+const depositForBurnEvent = parseAbi([
+  "event DepositForBurn(address indexed burnToken, uint256 amount, address indexed depositor, bytes32 mintRecipient, uint32 destinationDomain, bytes32 destinationTokenMessenger, bytes32 destinationCaller, uint256 maxFee, uint32 indexed minFinalityThreshold, bytes hookData)",
+]);
+
+/** Amounts burned by the TokenMessenger in `logs`, or null when it emitted no DepositForBurn. */
+function burnedAmount(chainId: number, logs: Log[]): bigint | null {
+  const messenger = tokenMessenger[chainId];
+  if (!messenger) return null;
+  const burns = parseEventLogs({ abi: depositForBurnEvent, eventName: "DepositForBurn", logs }).filter((log) =>
+    isAddressEqual(log.address, messenger),
+  );
+  return burns.length > 0 ? burns.reduce((sum, log) => sum + log.args.amount, 0n) : null;
+}
+
+const wethWithdrawalEvent = parseAbi(["event Withdrawal(address indexed src, uint256 wad)"]);
+
+const isNativeToken = (token: Address) => isAddressEqual(token, zeroAddress) || isAddressEqual(token, SETTLER_NATIVE);
+
+/**
+ * What a route step's receipt logs prove it delivered, or null when they hold
+ * no such evidence (no quoted fallback):
+ * - burns: the TokenMessenger's `DepositForBurn` amount (before Circle's fee);
+ * - native payouts: the wrapped-native `Withdrawal` by Settler (the unwrap,
+ *   which runs after the fee, so it is the net payout);
+ * - ERC-20 payouts: Transfers of the output token to the recipient.
+ */
+function routeDeliveredAmount(step: TransactionStep, data: RouteStepData, logs: Log[]): bigint | null {
+  if (data.ending.kind === "burn") return burnedAmount(step.chainId, logs);
+  if (isNativeToken(data.outputToken) || isNativeToken(step.outputToken.token)) {
+    const wrapped = SWAP_VENUES[step.chainId]?.wrappedNative;
+    if (!wrapped) return null;
+    const unwraps = parseEventLogs({ abi: wethWithdrawalEvent, eventName: "Withdrawal", logs }).filter(
+      (log) => isAddressEqual(log.address, wrapped) && isAddressEqual(log.args.src, data.settler),
+    );
+    return unwraps.length > 0 ? unwraps.reduce((sum, log) => sum + log.args.wad, 0n) : null;
+  }
+  const sent = sumTransfersToWallet(logs, { ...step.outputToken, walletAddress: data.ending.recipient });
+  return sent > 0n ? sent : null;
+}
+
+/**
+ * A route step's `actualOutput` amount, in its `outputToken` units: for burns
+ * the burned amount minus the CCTP fee (the destination amount, like bridge
+ * steps), else the delivered amount. Without evidence in the logs, or when the
+ * fee lookup fails after a mined tx, it keeps the planned amount.
+ */
+async function routeOutputAmount(step: TransactionStep, data: RouteStepData, logs: Log[]): Promise<bigint> {
+  const delivered = routeDeliveredAmount(step, data, logs);
+  if (delivered === null) {
+    console.warn("[route] No delivery found in the route receipt; falling back to the planned amount.");
+    return step.outputToken.amount;
+  }
+  if (data.ending.kind !== "burn") return delivered;
+  try {
+    return delivered - (await getBridgeFee(delivered, step.chainId, data.ending.destinationChainId, "fast"));
+  } catch (error) {
+    console.warn("[route] CCTP fee lookup failed after the burn; reporting the planned amount.", error);
+    return step.outputToken.amount;
   }
 }
 
@@ -1131,6 +1416,9 @@ export function estimateRemainingChainOps(currentStep: TransactionStep, state: C
       }
       case "bridge":
         ops.push("cctp-approval", "cctp-burn");
+        break;
+      case "route":
+        ops.push(...routeStepOperations(planStep));
         break;
       case "claim":
         ops.push("cctp-claim");
@@ -1405,6 +1693,22 @@ function buildStepSendHooks(step: TransactionStep, state: ConsolidationState, op
           },
         }
       : {}),
+    // Route steps rebuild from scratch: Settler guard, fresh search (with the
+    // drift check), calldata and delivery simulation. `step` is the object the
+    // route case mutates, so the rebuild starts from what was last sent.
+    ...(step.type === "route"
+      ? {
+          rebuildCalls: async () => {
+            const data = step.route;
+            if (!data) throw new Error(`Route step ${step.id} has no route data`);
+            await prepareRouteForExecution(step, data, true);
+            const sender = step.inputTokens[0].walletAddress;
+            const { calls, minOutput } = await buildRouteCalls(step, sender);
+            await simulateRouteDelivery(step, sender, calls, minOutput);
+            return calls;
+          },
+        }
+      : {}),
   };
 
   return { safe, smart: buildSmartStepHooks(step, state, opts) };
@@ -1461,6 +1765,43 @@ async function executeStep(
         chainId: step.chainId,
         actualOutput,
         transactionHash,
+      };
+    }
+
+    case "route": {
+      const data = step.route;
+      if (!data) throw new Error(`Route step ${step.id} has no route data`);
+
+      // Reserve native gas out of a native input, like swaps (a smaller input
+      // then forces a re-search below).
+      const nonZeroTokens = filterZeroAmounts(step.inputTokens, step.id, "route");
+      const adjustedTokens = await adjustNativeTokenForGas(nonZeroTokens, step, state);
+      if (adjustedTokens !== nonZeroTokens || nonZeroTokens.length !== step.inputTokens.length) {
+        step.inputTokens = adjustedTokens;
+      }
+
+      await prepareRouteForExecution(step, data);
+      const sender = step.inputTokens[0].walletAddress;
+      const { calls, minOutput } = await buildRouteCalls(step, sender);
+      await simulateRouteDelivery(step, sender, calls, minOutput);
+      // allowance-holder: approve then exec, one transaction each (EOA or
+      // non-atomic smart wallet). atomic: transfers into Settler and execute
+      // as ONE Safe transaction or atomic smart-wallet bundle, never split.
+      const mode = step.route?.mode === "atomic" ? "atomic-batch" : "atomic-steps";
+      const [transactionHash, logs] = await sendCalls("route", step.chainId, sender, calls, mode, step.retryHints);
+
+      return {
+        stepId: step.id,
+        status: "success",
+        chainId: step.chainId,
+        // For burns this is the tx that emitted DepositForBurn (the bundle's
+        // tx for Safe/smart batches), which the attestation step reads.
+        transactionHash,
+        actualOutput: {
+          ...step.outputToken,
+          amount: await routeOutputAmount(step, step.route ?? data, logs.flat() as unknown as Log[]),
+          provenance: step.id,
+        },
       };
     }
 
@@ -2176,6 +2517,15 @@ async function calculateStepOutput(
         return await getSwapQuote(updatedInputs, step.outputToken);
       } catch (_error) {
         return step.outputToken; // Keep original on failure
+      }
+    case "route":
+      // Re-search with the updated inputs; keep the planned output on failure.
+      // The routes themselves are re-searched again right before execution.
+      try {
+        const quote = await quoteRouteStep(step, updatedInputs);
+        return quote ? { ...step.outputToken, amount: quote.output } : step.outputToken;
+      } catch (_error) {
+        return step.outputToken;
       }
     case "bridge": {
       // Bridge outputs sum of all inputs (minus bridge fees, handled elsewhere)

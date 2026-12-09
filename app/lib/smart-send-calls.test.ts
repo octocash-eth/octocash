@@ -135,6 +135,29 @@ describe("sendCallsViaSmart", () => {
     expect(vi.mocked(sendCallsBundle).mock.calls[1][1]).toMatchObject({ forceAtomic: false, calls: [CALLS[0]] });
   });
 
+  test("atomic-batch mode never degrades to sequential sub-bundles", async () => {
+    const atomicityError = Object.assign(new Error("wallet does not support atomic execution"), {
+      name: "AtomicityNotSupportedError",
+    });
+    vi.mocked(sendCallsBundle).mockRejectedValueOnce(atomicityError);
+    const send = (atomic: boolean) =>
+      sendCallsViaSmart({
+        client,
+        txId: "route",
+        chainId: 10,
+        execution: execution(atomic),
+        stepIds: ["step-1"],
+        calls: CALLS,
+        mode: "atomic-batch",
+        hooks: makeHooks(),
+      });
+
+    await expect(send(true)).rejects.toThrow(/atomic/i);
+    await expect(send(false)).rejects.toThrow(/atomic/i);
+    // Only the refused atomic attempt went out; no single-call bundles.
+    expect(sendCallsBundle).toHaveBeenCalledTimes(1);
+  });
+
   test("atomic-multicall mode keeps the Multicall3 wrapper (CCTP destinationCaller)", async () => {
     const hooks = makeHooks();
     await sendCallsViaSmart({
