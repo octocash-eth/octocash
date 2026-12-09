@@ -66,6 +66,10 @@ export const ERROR_MESSAGES: Record<ErrorCode, [string, string]> = {
     "Proposing to the Safe service failed. Please retry.",
   ],
   [ERROR_CODES.PLANNING_ERROR]: ["Failed to plan transaction", "Please try again."],
+  [ERROR_CODES.PLAN_OUTDATED]: [
+    "Plan is out of date",
+    "The swap route or contract this plan was made for has changed. Nothing was sent. Plan again to continue.",
+  ],
   [ERROR_CODES.UNSUPPORTED_ROUTE]: ["This route is not supported", "Please try with different tokens."],
   [ERROR_CODES.EXTERNAL_API_ERROR]: ["External service error", "Please retry."],
   [ERROR_CODES.EXECUTION_ERROR]: ["Transaction failed", "Please try again."],
@@ -100,7 +104,18 @@ export function createTransactionError(
   const messageIncludes = (str: string) => errMessage.toLowerCase().includes(str.toLowerCase());
 
   const errName = (error as { name?: string } | null | undefined)?.name;
-  if (errName === "InsufficientInputBalanceError") {
+  const errReason = (error as { reason?: unknown } | null | undefined)?.reason;
+  if (errName === "QuoteDriftError" && errReason === "settler-changed") {
+    // The plan names a Settler the registry no longer points at: retrying the
+    // step pauses again until the user plans again.
+    code = ERROR_CODES.PLAN_OUTDATED;
+    recoverable = false;
+  } else if (errName === "RouteLegConflictError") {
+    // A fresh search made two legs of an atomic step route through each other's input. Retrying
+    // re-searches into the same cycle; planning again splits the legs into separate steps.
+    code = ERROR_CODES.PLAN_OUTDATED;
+    recoverable = false;
+  } else if (errName === "InsufficientInputBalanceError") {
     code = ERROR_CODES.INSUFFICIENT_INPUT_BALANCE;
   } else if (errName === "TransactionNotBroadcastError") {
     code = ERROR_CODES.TX_NOT_BROADCAST;
@@ -114,9 +129,9 @@ export function createTransactionError(
     messageIncludes("below the quoted minimum") // Delora pre-flight delivery shortfall
   ) {
     code = ERROR_CODES.SLIPPAGE_EXCEEDED;
-  } else if (messageIncludes("Swap simulation reverted")) {
-    // Delora pre-flight revert from a venue on the route (e.g. a pool's oracle
-    // failing); a fresh quote may route around it. Checked before RPC_ERROR so
+  } else if (messageIncludes("Swap simulation reverted") || messageIncludes("Route simulation reverted")) {
+    // Pre-flight revert from a venue on the route (Delora's, or a Settler
+    // route's); a fresh quote may route around it. Checked before RPC_ERROR so
     // revert text mentioning "network" is not misread as a connection issue.
     code = ERROR_CODES.SWAP_ROUTE_FAILED;
   } else if (

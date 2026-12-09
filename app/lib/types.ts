@@ -3,6 +3,7 @@ import type { AccountsRecord } from "./accounts";
 import type { Attestation } from "./cctp";
 import type { GasRefuelRecord } from "./gas-refuel";
 import type { OmnibridgeClaim, OmnibridgeDelivery } from "./omnibridge";
+import type { Route } from "./routing/types";
 
 // ============================================================================
 // Transaction Step Types (T001)
@@ -13,6 +14,7 @@ import type { OmnibridgeClaim, OmnibridgeDelivery } from "./omnibridge";
  */
 export type TransactionType =
   | "swap" // Token swap using Delora
+  | "route" // Swap (and optionally CCTP burn) through 0x Settler on Octocash's own route
   | "bridge" // USDC bridge using CCTP
   | "attestation" // Wait for bridge attestation(s)
   | "claim" // Claim bridged tokens
@@ -23,6 +25,18 @@ export type TransactionType =
   | "gnosis-bridge" // Omnibridge relay between Gnosis and mainnet (either direction; USDC or a direct-route token)
   | "gnosis-wait" // Wait for AMB signatures (egress) or token delivery (ingress)
   | "gnosis-claim"; // executeSignatures on mainnet to release the Omnibridge token
+
+export type RouteEnding =
+  | { kind: "payout"; recipient: Address }
+  | { kind: "burn"; destinationChainId: number; mintRecipient: Address };
+
+export interface RouteStepData {
+  mode: "allowance-holder" | "atomic"; // EOA vs Safe/smart batch
+  settler: Address; // pinned Settler at planning time
+  legs: { input: TokenAmount; route: Route }[]; // allowance-holder ⇒ exactly one leg
+  outputToken: Address; // route output on the source chain (USDC for burns)
+  ending: RouteEnding;
+}
 
 /**
  * Execution status of a transaction step
@@ -123,6 +137,9 @@ export interface TransactionStep {
 
   // Shield specific (only for shield steps): the recipient 0zk address
   railgunAddress?: string;
+
+  // Route specific (only for route steps): Octocash's own Settler route
+  route?: RouteStepData;
 
   // Present when the step's calls execute through a smart-account path — a
   // Gnosis Safe transaction (proposed/signed/executed via the connected owner
@@ -342,6 +359,7 @@ export const ERROR_CODES = {
   SAFE_NOT_OWNER: "SAFE_NOT_OWNER",
   SAFE_SERVICE_ERROR: "SAFE_SERVICE_ERROR",
   PLANNING_ERROR: "PLANNING_ERROR",
+  PLAN_OUTDATED: "PLAN_OUTDATED",
   UNSUPPORTED_ROUTE: "UNSUPPORTED_ROUTE",
   EXTERNAL_API_ERROR: "EXTERNAL_API_ERROR",
   EXECUTION_ERROR: "EXECUTION_ERROR",

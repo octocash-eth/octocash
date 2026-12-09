@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createTransactionError, ERROR_MESSAGES, getErrorMessage } from "./errors";
+import { RouteLegConflictError } from "./routing/route-calls";
 import { ERROR_CODES, type ErrorCode } from "./types";
 
 describe("errors", () => {
@@ -164,6 +165,49 @@ describe("errors", () => {
         );
         const result = createTransactionError(error);
         expect(result.code).toBe(ERROR_CODES.SWAP_ROUTE_FAILED);
+        expect(result.recoverable).toBe(true);
+      });
+
+      it("should detect SWAP_ROUTE_FAILED from a simulated Settler route revert", () => {
+        const error = new Error(
+          'Route simulation reverted: The contract function "execute" reverted with the following signature:\n0x97a6f3b9',
+        );
+        const result = createTransactionError(error);
+        expect(result.code).toBe(ERROR_CODES.SWAP_ROUTE_FAILED);
+        expect(result.recoverable).toBe(true);
+      });
+
+      it("should classify a settler-changed pause as PLAN_OUTDATED, not retryable", () => {
+        const error = Object.assign(
+          new Error(
+            "ExecutionError: The 0x Settler contract this route was planned for is no longer the registered one " +
+              "(or the registry can't be read right now). Nothing was sent. Plan again to route through the current contract.",
+          ),
+          { name: "QuoteDriftError", reason: "settler-changed" },
+        );
+        const result = createTransactionError(error);
+        expect(result.code).toBe(ERROR_CODES.PLAN_OUTDATED);
+        expect(result.recoverable).toBe(false);
+      });
+
+      it("should classify an execution-time leg cycle (RouteLegConflictError) as PLAN_OUTDATED, not retryable", () => {
+        const error = new RouteLegConflictError([
+          "0x1111111111111111111111111111111111111111",
+          "0x2222222222222222222222222222222222222222",
+        ]);
+        const result = createTransactionError(error);
+        expect(result.code).toBe(ERROR_CODES.PLAN_OUTDATED);
+        expect(result.recoverable).toBe(false);
+        expect(result.message).toMatch(/Plan again/);
+      });
+
+      it("should keep a no-route pause retryable", () => {
+        const error = Object.assign(
+          new Error("ExecutionError: A fresh search found no route for part of this swap right now. Nothing was sent."),
+          { name: "QuoteDriftError", reason: "no-route" },
+        );
+        const result = createTransactionError(error);
+        expect(result.code).toBe(ERROR_CODES.EXECUTION_ERROR);
         expect(result.recoverable).toBe(true);
       });
 
