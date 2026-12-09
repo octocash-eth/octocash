@@ -10,6 +10,7 @@ import { usePrice } from "~/context/token-price-provider";
 import { safeAppQueueUrl } from "~/data/safe-contracts";
 import { chains } from "~/data/supported-chains";
 import type { StepLiveProgress } from "~/hooks/use-consolidation-execution";
+import type { Venue } from "~/lib/routing/types";
 import { consolidateTokenAmounts } from "~/lib/tokens";
 import type { StepGasEstimate, StepResult, TokenAmount, TransactionStep } from "~/lib/types";
 import { formatAddress } from "~/lib/utils";
@@ -151,13 +152,39 @@ function TokenAmountInlineFor({ token, amount }: { token: TokenAmount; amount?: 
   );
 }
 
+const VENUE_NAMES: Record<Venue, string> = {
+  "uniswap-v2": "Uniswap V2",
+  "uniswap-v3": "Uniswap V3",
+  "pancake-v3": "PancakeSwap V3",
+  "uniswap-v4": "Uniswap V4",
+  curve: "Curve",
+};
+
+/** Distinct venues across a route step's legs, in first-seen order. */
+function routeVenueLabel(step: TransactionStep): string {
+  const venues = new Set<Venue>();
+  for (const leg of step.route?.legs ?? []) for (const hop of leg.route.hops) venues.add(hop.venue);
+  return [...venues].map((v) => VENUE_NAMES[v]).join(" → ");
+}
+
+function providerLabel(step: TransactionStep): string | null {
+  if (step.type === "swap") return "via Delora";
+  if (step.type === "route") {
+    const venues = routeVenueLabel(step);
+    return venues ? `via Octocash route (${venues})` : "via Octocash route";
+  }
+  return null;
+}
+
 function ActionContent({ step, result }: { step: TransactionStep; result?: StepResult }) {
   const chainName = chains[step.chainId as keyof typeof chains]?.name || `Chain ${step.chainId}`;
   const isPast = step.status === "success";
   const isExecuting = step.status === "executing";
 
   switch (step.type) {
+    case "route":
     case "swap": {
+      const provider = providerLabel(step);
       const outputToken = result?.actualOutput ?? step.outputToken;
       const inputWallets = [...new Set(step.inputTokens.map((t) => t.walletAddress))];
 
@@ -178,6 +205,7 @@ function ActionContent({ step, result }: { step: TransactionStep; result?: StepR
           })}{" "}
           <span className="text-muted-foreground">→</span> <TokenAmountInlineFor token={outputToken} />{" "}
           <span className="text-muted-foreground">on</span> <ChainBadge chainId={step.chainId} name={chainName} />{" "}
+          {provider && <span className="text-xs text-muted-foreground">{provider}</span>}{" "}
           <span className="text-xs text-muted-foreground/80 inline-flex items-center gap-1">
             (
             {inputWallets.map((wallet) => (

@@ -218,6 +218,21 @@ interface SimulatedCallResult {
 }
 
 /**
+ * Simulates `calls` from `wallet` and returns every emitted log, or the first revert reason.
+ * Throws when simulation itself is unavailable (callers decide the fail-open policy).
+ */
+export async function simulateCallLogs(
+  chainId: number,
+  wallet: Address,
+  calls: Call[],
+): Promise<{ logs: Log[] } | { revertReason: string }> {
+  const { results } = await getPublicClient(chainId).simulateCalls({ account: wallet, calls });
+  const failed = (results as readonly SimulatedCallResult[]).find((r) => r.status === "failure");
+  if (failed) return { revertReason: failed.error?.message ?? "execution reverted" };
+  return { logs: (results as readonly SimulatedCallResult[]).flatMap((r) => r.logs ?? []) };
+}
+
+/**
  * Pre-flight delivery check: simulate the full `[approval?, swap]+` sequence
  * via `eth_simulateV1` and verify the user's wallet would actually receive at
  * least the quotes' combined `minOutputAmount`.
@@ -271,14 +286,8 @@ export async function simulateSwapDelivery(
         if (native) outcome = { simulatedOutput: native.value.diff };
       }
     } else {
-      const { results } = await client.simulateCalls({ account: wallet, calls });
-      const failed = (results as readonly SimulatedCallResult[]).find((r) => r.status === "failure");
-      if (failed) {
-        outcome = { revertReason: failed.error?.message ?? "execution reverted" };
-      } else {
-        const logs = (results as readonly SimulatedCallResult[]).flatMap((r) => r.logs ?? []);
-        outcome = { simulatedOutput: sumTransfersToWallet(logs, tokenOut) };
-      }
+      const sim = await simulateCallLogs(chainId, wallet, calls);
+      outcome = "revertReason" in sim ? sim : { simulatedOutput: sumTransfersToWallet(sim.logs, tokenOut) };
     }
   } catch (error) {
     console.warn("[delora] Pre-flight simulation unavailable; relying on on-chain minOutputAmount.", error);
@@ -376,7 +385,7 @@ export function deriveSwapOutputAmount(logs: Log[], tokenOut: TokenAmount): bigi
  * unlike `deriveSwapOutputAmount` there is no quoted-amount fallback, so a
  * zero here genuinely means "nothing delivered".
  */
-function sumTransfersToWallet(logs: Log[], tokenOut: TokenAmount): bigint {
+export function sumTransfersToWallet(logs: Log[], tokenOut: TokenAmount): bigint {
   const transfers = parseEventLogs({
     abi: erc20Abi,
     eventName: "Transfer",

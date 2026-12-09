@@ -3619,7 +3619,10 @@ describe("planning/execution op estimator equivalence", () => {
 
   const NATIVE = "0x0000000000000000000000000000000000000000" as Address;
   const SRC_USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
-  const SRC_CHAIN = 1;
+  // A chain without Settler routes: on Settler route chains planning reserves
+  // the larger `settler-route` budget before the race on purpose (R15), so the
+  // op multisets for Delora-only plans are compared where no race happens.
+  const SRC_CHAIN = 100;
   const DST_CHAIN = 10;
 
   // Distinct ERC20 addresses for swap inputs (1..N).

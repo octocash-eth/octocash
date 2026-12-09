@@ -6,6 +6,8 @@ import type { TokenAmount, TransactionStep } from "./types";
 // Mock external dependencies BEFORE imports
 vi.mock("./delora");
 vi.mock("./cctp");
+// Own Settler routes never quote here, so every swap stays on Delora as before.
+vi.mock("./routing", () => ({ getOwnQuote: vi.fn().mockResolvedValue(null) }));
 vi.mock("./public-client", () => ({
   getPublicClient: vi.fn(() => ({
     getCode: vi.fn().mockResolvedValue("0x"),
@@ -73,7 +75,7 @@ vi.mock("./gas-estimation", () => ({
   buildSwapLegSimOps: vi.fn(() => []),
   buildBridgeSimOps: vi.fn(() => []),
   buildOmnibridgeSimOps: vi.fn(() => []),
-  emptyPlanArtifacts: () => ({ swapLegs: new Map(), unroutable: [] }),
+  emptyPlanArtifacts: () => ({ swapLegs: new Map(), unroutable: [], unquoted: [], routeDecisions: [] }),
   formatGasCostNative: vi.fn((wei: bigint) => (Number(wei) / 1e18).toString()),
 }));
 

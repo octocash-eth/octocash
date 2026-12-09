@@ -77,7 +77,7 @@ type ReconcileOutcome =
  *              else pause recoverably — never blind-resend.
  * ATOMIC     — all calls in one `forceAtomic` bundle; if the wallet refuses
  *              atomicity (stale capability snapshot), degrade once to
- *              SEQUENTIAL.
+ *              SEQUENTIAL — except in `atomic-batch` mode, which fails instead.
  * SEQUENTIAL — one single-call bundle per call, record overwritten per
  *              sub-bundle (callIndex), stop on first failure with
  *              per-iteration error scoping.
@@ -88,6 +88,13 @@ export async function sendCallsViaSmart(context: SmartSendContext): Promise<[str
   // CCTP mints keep their Multicall3 wrapper: `destinationCaller` was pinned
   // to Multicall3 at burn time, so the smart account must call aggregate3.
   const calls = context.mode === "atomic-multicall" ? [encodeMulticall3Call(context.calls)] : context.calls;
+
+  // `atomic-batch` calls must land together or not at all (e.g. transfers
+  // into Settler followed by its execute): never split them into sub-bundles.
+  const atomicOnly = context.mode === "atomic-batch";
+  if (atomicOnly && !execution.atomic) {
+    throw new Error(`Smart wallet ${execution.smartAddress} can't batch atomically on chain ${chainId}`);
+  }
 
   let startIndex = 0;
   const existing = hooks.getBundle();
@@ -113,7 +120,7 @@ export async function sendCallsViaSmart(context: SmartSendContext): Promise<[str
         hooks: bundleHooks(context, undefined),
       });
     } catch (error) {
-      if (!isAtomicityUnsupported(error)) throw error;
+      if (!isAtomicityUnsupported(error) || atomicOnly) throw error;
       // Stale capability snapshot — the wallet can't batch atomically after
       // all. Nothing was accepted, so degrading to sequential is safe.
     }

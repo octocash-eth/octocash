@@ -88,7 +88,7 @@ export const FAQ_ITEMS = [
   {
     question: "Are there fees when consolidating?",
     answer:
-      "Yes. On top of gas fees, you'll pay: 0.25% on token swaps (0.15% Delora protocol fee + 0.1% supporting Octo), around 0.01-0.02% for USDC bridges (0.13% when bridging out of Linea), as quoted live from Circle, and 0.25% when shielding into Railgun (charged by the Railgun protocol). These fees go to the protocols (Delora, CCTP, and Railgun), with a small portion supporting Octo. All costs are shown upfront.",
+      "Yes. On top of gas fees, you'll pay: 0.1% on token swaps supporting Octocash, plus a 0.15% Delora protocol fee only when a swap is routed through Delora, around 0.01-0.02% for USDC bridges (0.13% when bridging out of Linea), as quoted live from Circle, and 0.25% when shielding into Railgun (charged by the Railgun protocol). These fees go to the protocols (Delora, CCTP, and Railgun), with a small portion supporting Octo. All costs are shown upfront.",
   },
   {
     question: "Is it safe?",

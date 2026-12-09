@@ -1,6 +1,7 @@
 import { type Address, formatUnits, getAddress, isAddressEqual, zeroAddress } from "viem";
 import { gnosis, mainnet } from "viem/chains";
 import { RAILGUN_SUPPORTED_CHAINS } from "~/data/railgun";
+import { SETTLER_ROUTE_CHAINS } from "~/data/settler";
 import { chains, transports } from "~/data/supported-chains";
 import { USDC as USDC_ADDRESSES } from "~/data/token-contracts";
 import {
@@ -31,15 +32,30 @@ import {
   measureOpsGas,
   type OperationType,
   type PlanArtifacts,
+  type RouteDecision,
   type SimOp,
+  simulateRouteSteps,
 } from "./gas-estimation";
 import { flooredDeloraTarget, getGasRefuelQuote } from "./gas-refuel";
 import { getOmnibridgeMinPerTx, type OmnibridgeTokenPair, resolveOmnibridgeTokenPair } from "./omnibridge";
 import type { OnPlanningProgress } from "./planning-progress";
 import { getPublicClient } from "./public-client";
 import { decodeRailgunAddress, getShieldedAmountAfterFee, isRailgunAddress } from "./railgun";
+import { routeShapeDestinationGas, routeShapeGasBudget } from "./route-shape-gas";
+import { getOwnQuote, type OwnQuote } from "./routing";
+import { orderRouteLegs, RouteLegConflictError } from "./routing/route-calls";
+import {
+  chooseGroupShape,
+  decisionFor,
+  type GasCostInOut,
+  type GroupShape,
+  raceTokens,
+  stageOneWinner,
+  type TokenRace,
+} from "./swap-race";
 import { groupTokensByChainAndWallet } from "./tokens";
-import type { DestinationToken, TokenAmount, TransactionStep } from "./types";
+import type { DestinationToken, RouteEnding, RouteStepData, TokenAmount, TransactionStep } from "./types";
+import { isUnroutableTokenError } from "./unroutable";
 
 const SUPPORTED_CHAINS = Object.keys(chains).map(Number);
 
@@ -795,23 +811,125 @@ function validateInputs(
 
 /**
  * One quoted same-address swap group awaiting step creation: the inputs it
- * consumes, the summed quote output (no provenance yet), and the retained
- * Delora legs for gas simulation.
+ * consumes, the summed output of the provider that won it (no provenance
+ * yet), and that provider's quote — Delora legs for gas simulation, or our
+ * own Settler route.
  */
 interface QuotedSwapGroup {
   group: TokenAmount[];
   output: TokenAmount;
+  /** Delora legs; empty when `provider` is "own". */
   legs: DeloraSwapLeg[];
+  provider: "own" | "delora";
+  /** Present when `provider` is "own". */
+  own?: OwnQuote;
+}
+
+/** How a (chain, wallet) group's swaps race and which onward bridge they feed. */
+interface RaceOptions {
+  maxFeePerGas: bigint;
+  /** The destination chain's gas price, for the extra CCTP mints a per-token-burn group pays there. */
+  destinationMaxFeePerGas: bigint;
+  account: "eoa" | "safe" | "smart-atomic" | "smart-nonatomic";
+  /** Where the group's value goes next (the CCTP destination, or this chain). */
+  destinationChainId: number;
+  bridge: "cctp" | "none";
+}
+
+/** Whether the account kind can run route legs as one atomic batch. */
+const isAtomicAccount = (kind: RaceOptions["account"]): boolean => kind === "safe" || kind === "smart-atomic";
+
+/** Account kind for shape selection: only Safes and atomic smart wallets batch atomically. */
+function routeAccountKind(accounts: AccountsMap | undefined, wallet: Address, chainId: number): RaceOptions["account"] {
+  const account = accountFor(accounts, wallet);
+  if (account.kind === "safe") return "safe";
+  if (account.kind === "smart") return atomicOn(account, chainId) ? "smart-atomic" : "smart-nonatomic";
+  return "eoa";
 }
 
 /**
- * Quotes a list of tokens toward `targetToken`, one Delora request per
- * on-chain token address (Delora quotes are single-input). A group can
- * contain multiple `TokenAmount`s for the same address (different
- * `provenance`, e.g. the user's pre-existing USDC plus a CCTP claim output) —
- * those legitimately share a quote. A token that Delora can't route to
- * `targetToken` is skipped (logged, and recorded in `artifacts.unroutable`)
- * so the rest of the wallet can still be consolidated; any other failure propagates so the plan fails loudly.
+ * Values gas spent on `gasChainId` in the output token: units × maxFeePerGas,
+ * converted through Delora's USD prices for that chain's native coin and the
+ * output token (on its own chain). Without either price it returns 0, so the
+ * race scores on outputs alone.
+ */
+async function gasCostInOutFor(
+  gasChainId: number,
+  target: Omit<TokenAmount, "amount">,
+  maxFeePerGas: bigint,
+): Promise<GasCostInOut> {
+  const zero: GasCostInOut = () => 0n;
+  if (!maxFeePerGas) return zero;
+  const prices = await fetchDeloraPrices([
+    { chainId: gasChainId, token: zeroAddress },
+    { chainId: target.chainId, token: target.token },
+  ]).catch(() => new Map<string, number>());
+  const nativeUsd = prices.get(deloraPriceKey(gasChainId, zeroAddress));
+  const outUsd = prices.get(deloraPriceKey(target.chainId, target.token));
+  if (!nativeUsd || !outUsd) return zero;
+  const nativeDecimals = chains[gasChainId as keyof typeof chains]?.nativeCurrency.decimals ?? 18;
+  const RATIO_SCALE = 10n ** 18n;
+  const ratio = BigInt(Math.round((nativeUsd / outUsd) * 1e18));
+  return (gasUnits) =>
+    (gasUnits * maxFeePerGas * ratio * 10n ** BigInt(target.decimals)) / (10n ** BigInt(nativeDecimals) * RATIO_SCALE);
+}
+
+/** The quote a race's chosen provider gives, as a step-ready group. */
+function quotedFromRace(
+  race: TokenRace,
+  provider: "own" | "delora",
+  target: Omit<TokenAmount, "amount">,
+): QuotedSwapGroup {
+  if (provider === "own" && race.own) {
+    // Our route pays out to the target wallet (or burns toward it), like Delora's quote does.
+    return {
+      group: race.group,
+      output: { ...race.own.output, walletAddress: target.walletAddress },
+      legs: [],
+      provider: "own",
+      own: race.own,
+    };
+  }
+  if (!race.delora) throw new Error("Race has no Delora quote for the chosen provider");
+  return { group: race.group, output: race.delora.output, legs: race.delora.legs, provider: "delora" };
+}
+
+/** Why a raced token has no own route: a failed Settler guard, or no route found. */
+const noOwnReason = (r: TokenRace): RouteDecision["reason"] =>
+  r.settlerUnavailable ? "settler-unavailable" : "no-own-route";
+
+/**
+ * One `console.info` line per plan with every token's route decision, amounts
+ * as strings, so a plan's routing can be read back from the console.
+ */
+function logRouteDecisions(decisions: RouteDecision[]): void {
+  if (decisions.length === 0) return;
+  console.info(
+    "[routing] decisions",
+    decisions.map(({ ownOut, deloraOut, ...d }) => ({
+      ...d,
+      ...(ownOut !== undefined ? { ownOut: ownOut.toString() } : {}),
+      ...(deloraOut !== undefined ? { deloraOut: deloraOut.toString() } : {}),
+    })),
+  );
+}
+
+/**
+ * Quotes a list of tokens toward `targetToken`, one quote per on-chain token
+ * address (quotes are single-input). A group can contain multiple
+ * `TokenAmount`s for the same address (different `provenance`, e.g. the
+ * user's pre-existing USDC plus a CCTP claim output) — those legitimately
+ * share a quote.
+ *
+ * With `race`, each group is quoted by our own Settler router and by Delora
+ * ({@link raceTokens}); `chooseGroupShape` then picks every token's provider
+ * and the group's execution shape, and each choice is logged in
+ * `artifacts.routeDecisions`. Chains without Settler routes (Gnosis), and
+ * callers without `race` (the Omnibridge legs), quote Delora only, as before.
+ *
+ * A token no provider can route to `targetToken` is skipped (logged, and
+ * recorded in `artifacts.unroutable`) so the rest of the wallet can still be
+ * consolidated; any other failure propagates so the plan fails loudly.
  *
  * Quoting is separated from step creation so planning can MEASURE the gas of
  * the quoted calls (via `eth_simulateV1`) and cap/drop native inputs before
@@ -822,9 +940,10 @@ async function fetchSwapQuoteGroups(
   targetToken: Omit<TokenAmount, "amount">,
   artifacts: PlanArtifacts,
   log: (...args: unknown[]) => void,
-): Promise<QuotedSwapGroup[]> {
+  race?: RaceOptions,
+): Promise<{ quoted: QuotedSwapGroup[]; shape: GroupShape }> {
   const quoted: QuotedSwapGroup[] = [];
-  if (tokensToSwap.length === 0) return quoted;
+  if (tokensToSwap.length === 0) return { quoted, shape: "mixed" };
 
   // Group same-address entries (EIP-55 normalised) into a single quote/step.
   const groups = new Map<Address, TokenAmount[]>();
@@ -838,30 +957,107 @@ async function fetchSwapQuoteGroups(
     }
   }
 
-  for (const group of groups.values()) {
-    try {
-      const { output, legs } = await getSwapQuoteWithLegs(group, targetToken);
-      quoted.push({ group, output, legs });
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : "quote failed";
-      if (isUnroutableTokenError(error)) {
-        log(
-          `⚠️ [DEBUG] Skipping unroutable token ${group[0].symbol ?? group[0].token} -> ${targetToken.symbol}: ${reason}`,
-        );
-        artifacts.unroutable.push(...group);
-        continue;
+  const skipUnroutable = (group: TokenAmount[], reason: string) => {
+    log(`⚠️ [DEBUG] Skipping unroutable token ${group[0].symbol ?? group[0].token} -> ${targetToken.symbol}: ${reason}`);
+    artifacts.unroutable.push(...group);
+  };
+  const { chainId, walletAddress } = tokensToSwap[0];
+
+  if (!race || !SETTLER_ROUTE_CHAINS.includes(targetToken.chainId)) {
+    for (const group of groups.values()) {
+      try {
+        const { output, legs } = await getSwapQuoteWithLegs(group, targetToken);
+        quoted.push({ group, output, legs, provider: "delora" });
+        if (race) {
+          artifacts.routeDecisions.push({
+            chainId,
+            wallet: walletAddress,
+            token: group[0].token,
+            provider: "delora",
+            deloraOut: output.amount,
+            reason: "chain-unsupported",
+          });
+        }
+      } catch (error) {
+        if (isUnroutableTokenError(error)) {
+          skipUnroutable(group, error instanceof Error ? error.message : "quote failed");
+          if (race) {
+            artifacts.routeDecisions.push({
+              chainId,
+              wallet: walletAddress,
+              token: group[0].token,
+              provider: "none",
+              reason: "chain-unsupported",
+            });
+          }
+          continue;
+        }
+        throw error;
       }
-      throw error;
     }
+    return { quoted, shape: "mixed" };
   }
 
-  return quoted;
+  const races = await raceTokens([...groups.values()], targetToken, { maxFeePerGas: race.maxFeePerGas });
+  const routable: TokenRace[] = [];
+  for (const r of races) {
+    if (r.own || r.delora) {
+      routable.push(r);
+      continue;
+    }
+    skipUnroutable(r.group, r.ownError ?? "no route from either provider");
+    artifacts.routeDecisions.push(decisionFor(r, chainId, walletAddress, "none", noOwnReason(r)));
+  }
+  if (routable.length === 0) return { quoted, shape: "mixed" };
+
+  const gasCostInOut = routable.some((r) => r.own)
+    ? await gasCostInOutFor(targetToken.chainId, targetToken, race.maxFeePerGas)
+    : () => 0n;
+  // Extra CCTP mints only matter when an EOA-like group could burn per token.
+  const destinationGasCostInOut =
+    race.bridge === "cctp" && !isAtomicAccount(race.account) && routable.length > 1 && routable.every((r) => r.own)
+      ? await gasCostInOutFor(race.destinationChainId, targetToken, race.destinationMaxFeePerGas)
+      : () => 0n;
+  const { shape, perToken } = chooseGroupShape({
+    races: routable,
+    account: race.account,
+    chainId: targetToken.chainId,
+    destinationChainId: race.destinationChainId,
+    bridge: race.bridge,
+    gasCostInOut,
+    gasBudget: routeShapeGasBudget({
+      bridge: race.bridge,
+      gasCostInOut,
+      atomicAccount: isAtomicAccount(race.account),
+    }),
+    destinationGasBudget: routeShapeDestinationGas(race.bridge),
+    destinationGasCostInOut,
+  });
+
+  routable.forEach((r, i) => {
+    const chosen = perToken[i];
+    const stageOne = stageOneWinner(r, gasCostInOut);
+    const reason: RouteDecision["reason"] = !r.own
+      ? noOwnReason(r)
+      : chosen !== stageOne
+        ? "group-shape"
+        : chosen === "own"
+          ? "own-better"
+          : "delora-better";
+    artifacts.routeDecisions.push(decisionFor(r, chainId, walletAddress, chosen, reason));
+    quoted.push(quotedFromRace(r, chosen, targetToken));
+  });
+  log(
+    `🔍 [DEBUG] Route race on chain ${chainId} for ${walletAddress}: shape=${shape}, providers=${perToken.join(",")}`,
+  );
+
+  return { quoted, shape };
 }
 
 /**
- * Turns quoted swap groups into swap steps, retaining each step's Delora legs
- * in {@link PlanArtifacts} so `attachGasEstimates` can batch-simulate the
- * approval + verbatim quote calldata.
+ * Turns Delora-quoted swap groups into swap steps, retaining each step's
+ * Delora legs in {@link PlanArtifacts} so `attachGasEstimates` can
+ * batch-simulate the approval + verbatim quote calldata.
  *
  * @returns Output tokens (provenance-tagged) of the created steps
  */
@@ -900,13 +1096,318 @@ function createSwapStepsFromQuotes(
   return outputTokens;
 }
 
+/** CCTP burn target of a route step that ends in a burn. */
+type RouteBurn = { destinationChainId: number; mintRecipient: Address };
+
+/** The own-quoted groups one route step will carry, and how it runs and ends. */
+interface RouteUnit {
+  entries: QuotedSwapGroup[];
+  mode: RouteStepData["mode"];
+  burn: RouteBurn | null;
+}
+
+/** A route step drafted from a {@link RouteUnit}, not yet numbered or added to the plan. */
+type DraftRouteStep = TransactionStep & { route: RouteStepData };
+
+/**
+ * Drafts one `route` step over own-quoted groups (several only in `atomic`
+ * mode, one leg per input token). A burn ending outputs the destination-chain
+ * USDC after the CCTP fee, shaped like a bridge step's output so the
+ * attestation and claim consume it the same way; a payout ending outputs the
+ * route's output at the target wallet. {@link commitRouteStep} numbers it.
+ */
+async function draftRouteStep({ entries, mode, burn }: RouteUnit): Promise<DraftRouteStep> {
+  const own = entries[0].own;
+  if (!own) throw new Error("Route step needs an own quote");
+  const chainId = entries[0].output.chainId;
+  const total = entries.reduce((sum, q) => sum + q.output.amount, 0n);
+
+  const legs: RouteStepData["legs"] = entries.map((q) => {
+    if (!q.own) throw new Error("Route step needs an own quote");
+    // Same-token entries (different provenance) share one leg quoted for their sum.
+    const { provenance: _provenance, ...input } = q.group[0];
+    return { input: { ...input, amount: q.group.reduce((sum, t) => sum + t.amount, 0n) }, route: q.own.route };
+  });
+
+  let outputToken: TokenAmount;
+  let ending: RouteEnding;
+  if (burn) {
+    const bridgeFee = await getBridgeFee(total, chainId, burn.destinationChainId);
+    outputToken = {
+      token: USDC_ADDRESSES[burn.destinationChainId as keyof typeof USDC_ADDRESSES] as Address,
+      amount: total - bridgeFee,
+      chainId: burn.destinationChainId,
+      walletAddress: burn.mintRecipient,
+      symbol: "USDC",
+      decimals: 6,
+    };
+    ending = { kind: "burn", ...burn };
+  } else {
+    const { provenance: _provenance, ...output } = entries[0].output;
+    outputToken = { ...output, amount: total };
+    ending = { kind: "payout", recipient: entries[0].output.walletAddress };
+  }
+
+  return {
+    id: "",
+    type: "route",
+    status: "pending",
+    chainId,
+    inputTokens: entries.flatMap((q) => q.group) as [TokenAmount, ...TokenAmount[]],
+    outputToken,
+    quotedAt: Date.now(),
+    route: { mode, settler: own.settler, legs, outputToken: own.route.tokenOut, ending },
+  };
+}
+
+/** Numbers a drafted route step, tags its output's provenance and adds it to the plan. */
+function commitRouteStep(
+  draft: DraftRouteStep,
+  steps: TransactionStep[],
+  log: (...args: unknown[]) => void,
+): TokenAmount {
+  const stepId = `step-${steps.length + 1}`;
+  const outputToken = { ...draft.outputToken, provenance: stepId };
+  steps.push({ ...draft, id: stepId, outputToken });
+  const { mode, ending } = draft.route;
+  log(
+    `🔍 [DEBUG] Added ${mode} route step ${stepId} (${ending.kind}) for ${draft.inputTokens.map((t) => t.symbol ?? t.token).join(", ")} -> ${outputToken.symbol}`,
+  );
+  return outputToken;
+}
+
+/**
+ * Splits own-quoted groups bound for one atomic step so every step can order
+ * its legs ({@link orderRouteLegs}): legs that route through each other's
+ * input tokens move to their own single-leg atomic steps.
+ */
+function splitConflictingLegs(entries: QuotedSwapGroup[], log: (...args: unknown[]) => void): QuotedSwapGroup[][] {
+  let rest = entries;
+  const standalone: QuotedSwapGroup[][] = [];
+  while (rest.length > 1) {
+    try {
+      orderRouteLegs(rest.map((q) => ({ token: q.group[0].token, hops: q.own?.route.hops ?? [] })));
+      break;
+    } catch (error) {
+      if (!(error instanceof RouteLegConflictError)) throw error;
+      const conflicting = (q: QuotedSwapGroup) => error.tokens.some((t) => isAddressEqual(t, q.group[0].token));
+      log(`⚠️ [DEBUG] Atomic route legs conflict over ${error.tokens.join(", ")}; giving them their own route steps`);
+      standalone.push(...rest.filter(conflicting).map((q) => [q]));
+      rest = rest.filter((q) => !conflicting(q));
+    }
+  }
+  return [...(rest.length > 0 ? [rest] : []), ...standalone];
+}
+
+/**
+ * Checks the planned route steps by simulation before they join the plan: a
+ * token that quotes but can't execute through Settler (transfer taxes,
+ * transfer rules) is re-raced on Delora alone ({@link rerouteThroughDelora}).
+ * A multi-leg step that reverts is simulated leg by leg, and only the legs
+ * that revert alone leave it; if the rest still reverts together, each keeps a
+ * single-leg step (each simulated fine alone). An RPC without `eth_simulateV1`
+ * leaves the steps as planned.
+ *
+ * @returns The units with their drafts, reverting legs removed
+ */
+async function verifyRouteUnits(
+  units: RouteUnit[],
+  quoted: QuotedSwapGroup[],
+  artifacts: PlanArtifacts,
+  log: (...args: unknown[]) => void,
+): Promise<{ unit: RouteUnit; draft: DraftRouteStep }[]> {
+  if (units.length === 0) return [];
+  const drafts = await Promise.all(units.map(draftRouteStep));
+  const results = await simulateRouteSteps(drafts);
+
+  const verified: { unit: RouteUnit; draft: DraftRouteStep }[] = [];
+  const reverting: QuotedSwapGroup[] = [];
+  for (const [i, unit] of units.entries()) {
+    if (results[i] !== "reverted") {
+      verified.push({ unit, draft: drafts[i] });
+      continue;
+    }
+    if (unit.entries.length === 1) {
+      reverting.push(unit.entries[0]);
+      continue;
+    }
+    const singles = unit.entries.map((q): RouteUnit => ({ ...unit, entries: [q] }));
+    const singleDrafts = await Promise.all(singles.map(draftRouteStep));
+    const singleResults = await simulateRouteSteps(singleDrafts);
+    reverting.push(...unit.entries.filter((_, j) => singleResults[j] === "reverted"));
+    const kept = singles.flatMap((single, j) =>
+      singleResults[j] === "reverted" ? [] : [{ unit: single, draft: singleDrafts[j] }],
+    );
+    if (kept.length > 1) {
+      const together: RouteUnit = { ...unit, entries: kept.map(({ unit: u }) => u.entries[0]) };
+      const draft = await draftRouteStep(together);
+      const [result] = await simulateRouteSteps([draft]);
+      if (result !== "reverted") {
+        verified.push({ unit: together, draft });
+        continue;
+      }
+      log("⚠️ [DEBUG] Atomic route legs revert only together; giving each its own route step");
+    }
+    verified.push(...kept);
+  }
+
+  for (const entry of reverting) await rerouteThroughDelora(entry, quoted, artifacts, log);
+  return verified;
+}
+
+/**
+ * Re-races an own-quoted group whose route reverted in simulation on Delora
+ * alone, replacing it in `quoted` (or dropping it as unroutable), and records
+ * the token's decision as `own-sim-reverted`. A transient Delora failure also
+ * drops the token (as `unquoted`, with a try-again warning) instead of failing the plan.
+ */
+async function rerouteThroughDelora(
+  entry: QuotedSwapGroup,
+  quoted: QuotedSwapGroup[],
+  artifacts: PlanArtifacts,
+  log: (...args: unknown[]) => void,
+): Promise<void> {
+  const index = quoted.indexOf(entry);
+  const first = entry.group[0];
+  const { amount: _amount, provenance: _provenance, ...target } = entry.output;
+  log(`⚠️ [DEBUG] Own route for ${first.symbol ?? first.token} reverts in simulation; re-quoting through Delora`);
+  const decision = [...artifacts.routeDecisions]
+    .reverse()
+    .find(
+      (d) =>
+        d.chainId === first.chainId &&
+        isAddressEqual(d.wallet, first.walletAddress) &&
+        isAddressEqual(d.token, first.token) &&
+        d.provider === "own",
+    );
+  const record = (provider: RouteDecision["provider"], deloraOut?: bigint) => {
+    const update = { provider, reason: "own-sim-reverted" as const, ...(deloraOut !== undefined ? { deloraOut } : {}) };
+    if (decision) Object.assign(decision, update);
+    else {
+      artifacts.routeDecisions.push({
+        chainId: first.chainId,
+        wallet: first.walletAddress,
+        token: first.token,
+        ownOut: entry.output.amount,
+        ...update,
+      });
+    }
+  };
+  try {
+    const { output, legs } = await getSwapQuoteWithLegs(entry.group, target);
+    quoted[index] = { group: entry.group, output, legs, provider: "delora" };
+    record("delora", output.amount);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "quote failed";
+    if (isUnroutableTokenError(error)) {
+      log(
+        `⚠️ [DEBUG] Skipping unroutable token ${first.symbol ?? first.token} -> ${target.symbol}: own route reverts, Delora: ${reason}`,
+      );
+      artifacts.unroutable.push(...entry.group);
+    } else {
+      // A transient Delora failure (5xx, rate limit) here would otherwise fail
+      // the whole plan over one token our route can't execute anyway. It isn't
+      // a liquidity problem, so the user is told to retry instead.
+      console.warn(
+        `[routing] Dropping ${first.symbol ?? first.token} on chain ${first.chainId}: own route reverts in simulation and the Delora re-quote failed`,
+        reason,
+      );
+      artifacts.unquoted.push(...entry.group);
+    }
+    quoted.splice(index, 1);
+    record("none");
+  }
+}
+
+/**
+ * Creates a (chain, wallet) group's steps in its chosen shape:
+ * - `atomic`: one atomic route step over every own-quoted token.
+ * - `per-token-burn`: one allowance-holder route step per token, each burning.
+ * - `swap-then-bridge` / `mixed`: own winners pay out to the wallet, Delora
+ *   winners become swap steps. On an atomic account (`atomicAccount`) the own
+ *   winners share one atomic payout step; otherwise each gets an
+ *   allowance-holder route step.
+ * Delora-quoted groups always become swap steps (a capped native can fall
+ * back to Delora even inside an all-own shape). `burn` is the CCTP target
+ * for the burning shapes, or null when the value stays on this chain.
+ *
+ * An atomic step's legs that route through each other's inputs get their own
+ * single-leg steps ({@link splitConflictingLegs}), and every route step is
+ * simulated first ({@link verifyRouteUnits}): an own route that reverts moves
+ * to Delora.
+ *
+ * @returns Output tokens (provenance-tagged) of the created steps
+ */
+async function createStepsFromQuotes(
+  quoted: QuotedSwapGroup[],
+  shape: GroupShape,
+  burn: RouteBurn | null,
+  atomicAccount: boolean,
+  steps: TransactionStep[],
+  artifacts: PlanArtifacts,
+  log: (...args: unknown[]) => void,
+): Promise<TokenAmount[]> {
+  const atomicShape = shape === "atomic" || (shape === "mixed" && atomicAccount);
+  const ownQuoted = quoted.filter((q) => q.provider === "own");
+  const units: RouteUnit[] = atomicShape
+    ? splitConflictingLegs(ownQuoted, log).map((entries) => ({
+        entries,
+        mode: "atomic",
+        burn: shape === "atomic" ? burn : null,
+      }))
+    : ownQuoted.map((q) => ({
+        entries: [q],
+        mode: "allowance-holder",
+        burn: shape === "per-token-burn" ? burn : null,
+      }));
+  const verified = await verifyRouteUnits(units, quoted, artifacts, log);
+
+  const outputs: TokenAmount[] = [];
+  if (atomicShape) {
+    for (const { draft } of verified) outputs.push(commitRouteStep(draft, steps, log));
+    outputs.push(
+      ...createSwapStepsFromQuotes(
+        quoted.filter((q) => q.provider === "delora"),
+        steps,
+        artifacts,
+        log,
+      ),
+    );
+    return outputs;
+  }
+  for (const q of quoted) {
+    if (q.provider === "own") {
+      const route = verified.find(({ unit }) => unit.entries[0] === q);
+      if (route) outputs.push(commitRouteStep(route.draft, steps, log));
+    } else {
+      outputs.push(...createSwapStepsFromQuotes([q], steps, artifacts, log));
+    }
+  }
+  return outputs;
+}
+
+/**
+ * Sim ops for a quoted group, for native-capping gas measurement. Own routes
+ * have no calldata at planning time, so they resolve through the budget
+ * ladder, on the same `settler-route` budget execution reserves.
+ */
+function quotedSimOps(q: QuotedSwapGroup): SimOp[] {
+  if (q.provider === "delora") return buildSwapLegSimOps(q.legs);
+  return [
+    ...(isAddressEqual(q.group[0].token, zeroAddress) ? [] : [{ op: "erc20-approval" as const }]),
+    { op: "settler-route" },
+  ];
+}
+
 /**
  * Applies the measured-gas native capping policy to a wallet's quoted swap
  * groups, mutating `quoted` in place:
  * - balance covers gas: cap the native input to `balance − measuredGas` when
  *   the selected amount would eat into the reserve, re-quoting that single
- *   leg once (gas units for the same route are amount-insensitive, so the
- *   measured cost is NOT re-simulated — the unit buffer absorbs the delta).
+ *   leg once with the provider that won it (gas units for the same route are
+ *   amount-insensitive, so the measured cost is NOT re-simulated — the unit
+ *   buffer absorbs the delta). An own route that no longer quotes at the
+ *   capped amount falls back to Delora.
  * - balance can't cover gas: refuse when the native is worthless dust and the
  *   wallet's only value ({@link throwNativeAmountTooSmall}); drop the dust
  *   when other value is present; keep the user's full amount otherwise —
@@ -921,6 +1422,8 @@ async function capNativeQuoteForGas(
   measuredGasWei: bigint,
   nativeBalance: bigint,
   hasOtherValue: boolean,
+  maxFeePerGas: bigint,
+  artifacts: PlanArtifacts,
   log: (...args: unknown[]) => void,
 ): Promise<TokenAmount | null> {
   const nativeIdx = quoted.findIndex((q) => q.group.some((t) => isAddressEqual(t.token, zeroAddress)));
@@ -960,9 +1463,37 @@ async function capNativeQuoteForGas(
     `🔍 [DEBUG] Adjusting native token on chain ${chainId}: selected=${nativeToken.amount.toString()}, maxAffordable=${maxAffordable.toString()}, gasCost=${measuredGasWei.toString()}`,
   );
   const cappedToken = { ...nativeToken, amount: maxAffordable };
+  if (entry.provider === "own") {
+    const own = await getOwnQuote(cappedToken, targetToken, { maxFeePerGas }).catch(() => null);
+    if (own) {
+      quoted[nativeIdx] = {
+        group: [cappedToken],
+        output: { ...own.output, walletAddress: targetToken.walletAddress },
+        legs: [],
+        provider: "own",
+        own,
+      };
+      return cappedToken;
+    }
+    log(`⚠️ [DEBUG] Capped native amount has no own route on chain ${chainId}; re-quoting through Delora`);
+  }
+  // The race logged our route for this token; correct the log when it falls back.
+  const decision =
+    entry.provider === "own"
+      ? [...artifacts.routeDecisions]
+          .reverse()
+          .find(
+            (d) =>
+              d.chainId === chainId &&
+              isAddressEqual(d.wallet, walletAddress) &&
+              isAddressEqual(d.token, zeroAddress) &&
+              d.provider === "own",
+          )
+      : undefined;
   try {
     const { output, legs } = await getSwapQuoteWithLegs([cappedToken], targetToken);
-    quoted[nativeIdx] = { group: [cappedToken], output, legs };
+    quoted[nativeIdx] = { group: [cappedToken], output, legs, provider: "delora" };
+    if (decision) Object.assign(decision, { provider: "delora", reason: "no-own-route" });
     return cappedToken;
   } catch (error) {
     if (isUnroutableTokenError(error)) {
@@ -970,27 +1501,11 @@ async function capNativeQuoteForGas(
       // treat like dust and drop it.
       log(`⚠️ [DEBUG] Capped native amount unroutable on chain ${chainId}; dropping native from the swap`);
       quoted.splice(nativeIdx, 1);
+      if (decision) Object.assign(decision, { provider: "none", reason: "no-own-route" });
       return null;
     }
     throw error;
   }
-}
-
-/**
- * Whether a Delora quote error means the token genuinely has no route to the
- * target, as opposed to a transient/server failure. Only the former is safe
- * to skip; the latter must propagate.
- *
- * Delora reports "no route" as HTTP 500 with `code: "UNKNOWN"` and message
- * "No adapters available for this request" (verified live), so the HTTP
- * status can't discriminate — we match on the message/code text embedded in
- * the error instead. `NO_AVAILABLE_QUOTES` is the documented code for the
- * same condition. If Delora ever rewords these, unroutable tokens will fail
- * plans loudly instead of being silently dropped — the safe direction.
- */
-function isUnroutableTokenError(error: unknown): boolean {
-  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
-  return msg.includes("no adapters available") || msg.includes("no_available_quotes");
 }
 
 /**
@@ -1005,9 +1520,8 @@ function isUnroutableTokenError(error: unknown): boolean {
  * @param targetToken - Target token specification including wallet address
  * @param steps - Existing steps array to append to
  * @param log - Logging function for debug output
+ * @param quotedSwaps - The tokens' quoted swap groups and the shape chosen for them
  * @returns Array of output tokens (swapped + transferred + staying)
- *
- * @throws {Error} ExternalAPIError if any swap quote fails
  */
 async function createSwapsAndTransfers(
   tokens: TokenAmount[],
@@ -1015,22 +1529,21 @@ async function createSwapsAndTransfers(
   steps: TransactionStep[],
   artifacts: PlanArtifacts,
   log: (...args: unknown[]) => void,
-  quotedSwaps?: QuotedSwapGroup[],
+  quotedSwaps: { quoted: QuotedSwapGroup[]; shape: GroupShape; atomicAccount: boolean },
 ): Promise<TokenAmount[]> {
   const outputTokens: TokenAmount[] = [];
 
-  // Separate tokens that need swapping from those already at destination token
-  const tokensToSwap = tokens.filter((token) => !isAddressEqual(token.token, targetToken.token));
+  // Tokens already at the destination token; the rest were quoted (and
+  // gas-capped) by the caller.
   const alreadyTargetToken = tokens.filter((token) => isAddressEqual(token.token, targetToken.token));
 
-  // Swap tokens to target token (quotes may have been pre-fetched by the
-  // caller for gas measurement/capping — reuse them instead of re-quoting)
-  const quoted = quotedSwaps ?? (await fetchSwapQuoteGroups(tokensToSwap, targetToken, artifacts, log));
+  const { quoted, shape, atomicAccount } = quotedSwaps;
   if (quoted.length > 0) {
     log(
       `🔍 [DEBUG] Creating swap steps for ${quoted.length} token groups to ${targetToken.symbol} at wallet ${targetToken.walletAddress}`,
     );
-    outputTokens.push(...createSwapStepsFromQuotes(quoted, steps, artifacts, log));
+    // The value stays on this chain: own routes pay out to the target wallet.
+    outputTokens.push(...(await createStepsFromQuotes(quoted, shape, null, atomicAccount, steps, artifacts, log)));
   }
 
   // Handle tokens already at target token
@@ -1074,6 +1587,11 @@ async function createSwapsAndTransfers(
  *    USDC by default (CCTP), or the destination token's Omnibridge twin on a
  *    direct Gnosis route (`bridgeTargets` override)
  * 2. Collects tokens already at the bridge target
+ *
+ * On CCTP legs the swaps race our own Settler routes against Delora. The
+ * winning shape may burn inside the route (`atomic`, `per-token-burn`): those
+ * route steps output USDC already on the CCTP destination chain, so
+ * `createBridgeSteps` passes them straight to the attestation.
  *
  * This function orchestrates the first phase of consolidation where tokens are
  * swapped to the bridgeable token before bridging.
@@ -1163,22 +1681,44 @@ async function processChainWalletSwaps(
     if (!isDestChain && tokensToSwapToBridgeTarget.length > 0) {
       const bridgeTargetToken: Omit<TokenAmount, "amount"> = { ...bridgeTarget, walletAddress };
 
-      const quoted = await fetchSwapQuoteGroups(tokensToSwapToBridgeTarget, bridgeTargetToken, artifacts, log);
+      // Omnibridge legs (Gnosis sources, and mainnet sources feeding a
+      // Gnosis destination) relay through the Omnibridge, not CCTP.
+      const isOmnibridgeLeg =
+        chainId === gnosis.id || (chainId === mainnet.id && destinationToken.chainId === gnosis.id);
+      // CCTP carries the value to the destination chain, or to the mainnet
+      // hub when the destination is Gnosis.
+      const cctpDestinationChainId = destinationToken.chainId === gnosis.id ? mainnet.id : destinationToken.chainId;
+      // Own routes race Delora on CCTP legs. The mainnet swaps feeding the
+      // Omnibridge stay on Delora; Gnosis itself has no Settler routes (and
+      // logs as such).
+      const race: RaceOptions | undefined =
+        isOmnibridgeLeg && chainId !== gnosis.id
+          ? undefined
+          : {
+              maxFeePerGas: gasCtx.maxFeePerGas[chainId] ?? 0n,
+              destinationMaxFeePerGas: gasCtx.maxFeePerGas[cctpDestinationChainId] ?? 0n,
+              account: routeAccountKind(accounts, walletAddress, chainId),
+              destinationChainId: cctpDestinationChainId,
+              bridge: "cctp",
+            };
+      const { quoted, shape } = await fetchSwapQuoteGroups(
+        tokensToSwapToBridgeTarget,
+        bridgeTargetToken,
+        artifacts,
+        log,
+        race,
+      );
 
       // Native capping runs on MEASURED gas: simulate the quoted swap calls
       // plus the upcoming bridge deposit (its amount is the quoted total) in
       // one eth_simulateV1 batch instead of trusting static budgets.
       const hasNative = quoted.some((q) => q.group.some((t) => isAddressEqual(t.token, zeroAddress)));
       if (hasNative) {
-        const simOps: SimOp[] = quoted.flatMap((q) => buildSwapLegSimOps(q.legs));
+        const simOps: SimOp[] = quoted.flatMap(quotedSimOps);
         const totalBridged =
           quoted.reduce((sum, q) => sum + q.output.amount, 0n) +
           bridgeTargetAlreadyHere.reduce((sum, t) => sum + t.amount, 0n);
         if (totalBridged > 0n) {
-          // Omnibridge legs (Gnosis sources, and mainnet sources feeding a
-          // Gnosis destination) relay through the Omnibridge, not CCTP.
-          const isOmnibridgeLeg =
-            chainId === gnosis.id || (chainId === mainnet.id && destinationToken.chainId === gnosis.id);
           simOps.push(
             ...(isOmnibridgeLeg
               ? buildOmnibridgeSimOps(chainId, destinationToken.walletAddress, totalBridged, bridgeTarget.token)
@@ -1193,12 +1733,36 @@ async function processChainWalletSwaps(
           : await measureOpsGas(chainId, walletAddress, simOps, gasCtx.maxFeePerGas[chainId]);
         const nativeBalance = await getCachedNativeBalance(balances, chainId, walletAddress);
         const hasOtherValue = quoted.length > 1 || bridgeTargetAlreadyHere.length > 0;
-        await capNativeQuoteForGas(quoted, bridgeTargetToken, gasReserveWei, nativeBalance, hasOtherValue, log);
+        await capNativeQuoteForGas(
+          quoted,
+          bridgeTargetToken,
+          gasReserveWei,
+          nativeBalance,
+          hasOtherValue,
+          gasCtx.maxFeePerGas[chainId] ?? 0n,
+          artifacts,
+          log,
+        );
       }
       // Wallets that can't cover their gas (native or not) are handled by
       // reconcileGasGaps after estimates are attached.
 
-      const swapOutputs = createSwapStepsFromQuotes(quoted, steps, artifacts, log);
+      // Burning shapes send the value straight to the CCTP destination, where
+      // the outputs skip createBridgeSteps and join the attestation; the other
+      // shapes leave it here for the wallet's bridge step.
+      const burn: RouteBurn | null =
+        shape === "atomic" || shape === "per-token-burn"
+          ? { destinationChainId: cctpDestinationChainId, mintRecipient: destinationToken.walletAddress }
+          : null;
+      const swapOutputs = await createStepsFromQuotes(
+        quoted,
+        shape,
+        burn,
+        race ? isAtomicAccount(race.account) : false,
+        steps,
+        artifacts,
+        log,
+      );
       swappedTokens.push(...swapOutputs);
     }
   }
@@ -1295,6 +1859,11 @@ async function createBridgeSteps(
   return { steps, tokens: [...bridgedTokens, ...destinationChainTokens] };
 }
 
+/** Whether a step sends a CCTP message: a bridge step, or a route step ending in a burn. */
+function isCctpBurnStep(step: TransactionStep): boolean {
+  return step.type === "bridge" || (step.type === "route" && step.route?.ending.kind === "burn");
+}
+
 /**
  * Creates CCTP attestation and claim steps for bridged USDC
  *
@@ -1319,7 +1888,8 @@ function createAttestationAndClaimSteps(
   tokens: TokenAmount[],
   destinationToken: DestinationToken,
 ): { steps: TransactionStep[]; tokens: TokenAmount[] } {
-  const bridgeSteps = steps.filter((s) => s.type === "bridge");
+  // Burn-ending route steps send their own CCTP message, exactly like a bridge step.
+  const bridgeSteps = steps.filter(isCctpBurnStep);
 
   if (bridgeSteps.length === 0) {
     return { steps, tokens };
@@ -1545,7 +2115,7 @@ async function createGnosisIngressSteps(
   const usdcWalletGroups = groupTokensByChainAndWallet(usdcToHubSwap);
   const walletCount = new Set(mainnetTokens.map((t) => getAddress(t.walletAddress))).size;
 
-  const hadCctpBridges = steps.some((s) => s.type === "bridge");
+  const hadCctpBridges = steps.some(isCctpBurnStep);
   const hopOps: OperationType[] = [
     ...(hadCctpBridges ? (["cctp-claim"] as OperationType[]) : []),
     ...usdcWalletGroups.flatMap(() => ["erc20-approval", "swap"] as OperationType[]),
@@ -1594,7 +2164,8 @@ async function createGnosisIngressSteps(
         chainId: mainnet.id,
         walletAddress: walletTokens[0].walletAddress,
       };
-      const quoted = await fetchSwapQuoteGroups(walletTokens, target, artifacts, log);
+      // The hub swap feeds the Omnibridge: Delora only, as before.
+      const { quoted } = await fetchSwapQuoteGroups(walletTokens, target, artifacts, log);
       if (quoted.length === 0) {
         throw new Error(
           `PlanningError: No route to swap the bridged USDC to ${route.symbol} on Ethereum mainnet. Please try again later.`,
@@ -1757,7 +2328,15 @@ async function createFinalSwaps(
     const shieldsHere = needsShield && isIntermediateWallet;
 
     const tokensToSwap = tokensToProcess.filter((t) => !isAddressEqual(t.token, destinationToken.token));
-    const quoted = await fetchSwapQuoteGroups(tokensToSwap, destinationToken, artifacts, log);
+    // Own routes race Delora here too, paying out to the destination wallet.
+    const account = routeAccountKind(accounts, walletAddress, destChainId);
+    const { quoted, shape } = await fetchSwapQuoteGroups(tokensToSwap, destinationToken, artifacts, log, {
+      maxFeePerGas: gasCtx.maxFeePerGas[destChainId] ?? 0n,
+      destinationMaxFeePerGas: gasCtx.maxFeePerGas[destChainId] ?? 0n,
+      account,
+      destinationChainId: destChainId,
+      bridge: "none",
+    });
 
     const hasNativeToCap =
       !destIsNative && quoted.some((q) => q.group.some((t) => isAddressEqual(t.token, zeroAddress)));
@@ -1771,7 +2350,7 @@ async function createFinalSwaps(
       if (isIntermediateWallet && steps.some((s) => s.type === "gnosis-claim" && s.chainId === destChainId)) {
         simOps.push({ op: "omnibridge-claim" });
       }
-      simOps.push(...quoted.flatMap((q) => buildSwapLegSimOps(q.legs)));
+      simOps.push(...quoted.flatMap(quotedSimOps));
       if (needsFinalTransfer && isIntermediateWallet) {
         simOps.push({ op: destIsNative ? "transfer-native" : "transfer-erc20" });
       }
@@ -1792,6 +2371,8 @@ async function createFinalSwaps(
         gasReserveWei,
         nativeBalance,
         hasOtherValue,
+        gasCtx.maxFeePerGas[destChainId] ?? 0n,
+        artifacts,
         log,
       );
 
@@ -1808,14 +2389,11 @@ async function createFinalSwaps(
     }
 
     // Use shared logic to create swaps and transfers
-    const walletOutputs = await createSwapsAndTransfers(
-      tokensToProcess,
-      destinationToken,
-      steps,
-      artifacts,
-      log,
+    const walletOutputs = await createSwapsAndTransfers(tokensToProcess, destinationToken, steps, artifacts, log, {
       quoted,
-    );
+      shape,
+      atomicAccount: isAtomicAccount(account),
+    });
 
     allOutputTokens.push(...walletOutputs);
   }
@@ -2240,6 +2818,7 @@ async function createGasTopUpSteps(
 /** Step types whose calls the step wallet itself signs (Safe path candidates). */
 const SAFE_EXECUTABLE_TYPES = new Set<TransactionStep["type"]>([
   "swap",
+  "route",
   "bridge",
   "transfer",
   "gnosis-bridge",
@@ -2301,8 +2880,9 @@ function tagExecutionSteps(steps: TransactionStep[], accounts: AccountsMap | und
     // Only swaps and transfers share a batch: their calls are pure and their
     // outputs attributable from one receipt's logs. Bridge and Omnibridge
     // steps persist per-step side effects (burn tx hashes feeding the
-    // attestation, delivery baselines) and shield is gated off — each gets a
-    // singleton group. (Final swaps never feed a transfer: they pay out
+    // attestation, delivery baselines), route steps are one Settler
+    // transaction each (an atomic one is already the whole group's batch),
+    // and shield is gated off — each gets a singleton group. (Final swaps never feed a transfer: they pay out
     // directly to the destination wallet, so intra-group dependencies simply
     // don't arise between swaps and transfers.)
     const atomicCapable = account.kind === "safe" || atomicOn(account, step.chainId);
@@ -2861,7 +3441,7 @@ export async function planConsolidation(
 
   // Whether the intermediate wallet performs a CCTP claim on the destination
   // chain (false when the destination is Gnosis — that claim runs on mainnet).
-  const hasBridges = !isGnosisDest && steps.some((s) => s.type === "bridge");
+  const hasBridges = !isGnosisDest && steps.some(isCctpBurnStep);
   const needsFinalTransfer = !isRailgun && !isAddressEqual(intermediateWallet, destinationToken.walletAddress);
 
   // Safe mode with a distinct destination: the final swaps pay out DIRECTLY
@@ -2895,19 +3475,34 @@ export async function planConsolidation(
     ({ steps, tokens } = await createFinalTransfer(steps, tokens, destinationToken, log));
   }
 
-  // Tokens Delora couldn't route were skipped along the way. Say so: as a
-  // note when the rest of the plan stands, as an error when nothing is left
-  // (an empty plan would otherwise render as a blank screen).
-  if (artifacts.unroutable.length > 0) {
-    const symbols = [...new Set(artifacts.unroutable.map((t) => t.symbol ?? t.token))].join(", ");
-    if (steps.length === 0) {
-      throw new Error(
-        `PlanningError: No swap route is available for ${symbols} at the selected amount; liquidity is likely too low. ` +
-          "Try a smaller amount or select other tokens.",
-      );
-    }
-    warnings?.push(`No swap route for ${symbols} at the selected amount; liquidity is likely too low.`);
+  // Tokens no provider could route, or that couldn't be quoted right now, were
+  // skipped along the way. Say so: as a note when the rest of the plan stands,
+  // as an error when nothing is left (an empty plan would otherwise render as
+  // a blank screen).
+  const symbolsOf = (tokens: TokenAmount[]) => [...new Set(tokens.map((t) => t.symbol ?? t.token))].join(", ");
+  if (steps.length === 0 && artifacts.unroutable.length > 0) {
+    throw new Error(
+      `PlanningError: No swap route is available for ${symbolsOf(artifacts.unroutable)} at the selected amount; liquidity is likely too low. ` +
+        "Try a smaller amount or select other tokens.",
+    );
   }
+  if (steps.length === 0 && artifacts.unquoted.length > 0) {
+    throw new Error(
+      `PlanningError: Couldn't get a swap quote for ${symbolsOf(artifacts.unquoted)} right now. Try again shortly.`,
+    );
+  }
+  if (artifacts.unroutable.length > 0) {
+    warnings?.push(
+      `No swap route for ${symbolsOf(artifacts.unroutable)} at the selected amount; liquidity is likely too low.`,
+    );
+  }
+  if (artifacts.unquoted.length > 0) {
+    warnings?.push(
+      `Couldn't get a swap quote for ${symbolsOf(artifacts.unquoted)} right now, so it was left out. Try again shortly.`,
+    );
+  }
+
+  logRouteDecisions(artifacts.routeDecisions);
 
   // Tag Safe-executed steps (and compute their MultiSend batch groups) before
   // estimating so the execTransaction overhead can be layered per group.
