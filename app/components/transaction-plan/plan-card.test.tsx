@@ -170,4 +170,26 @@ describe("PlanCard", () => {
     const fuelIcon = container.querySelector("svg.lucide-fuel");
     expect(fuelIcon).not.toBeInTheDocument();
   });
+  test("plan card labels route steps with their venues", () => {
+    const hop = (venue: string) => ({ venue });
+    const step = {
+      ...mockStep,
+      type: "route",
+      status: "pending",
+      route: {
+        mode: "atomic",
+        legs: [
+          { route: { hops: [hop("curve"), hop("uniswap-v3")] } },
+          { route: { hops: [hop("curve"), hop("pancake-v3")] } },
+        ],
+      },
+    } as unknown as TransactionStep;
+    render(<PlanCard step={step} stepNumber={1} />);
+    expect(screen.getByText("via Octocash route (Curve → Uniswap V3 → PancakeSwap V3)")).toBeInTheDocument();
+  });
+
+  test("labels swap steps as via Delora", () => {
+    render(<PlanCard step={{ ...mockStep, type: "swap", status: "pending" }} stepNumber={1} />);
+    expect(screen.getByText("via Delora")).toBeInTheDocument();
+  });
 });

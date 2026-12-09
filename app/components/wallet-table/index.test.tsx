@@ -18,7 +18,7 @@ vi.mock("~/lib/api", async (importOriginal) => ({
   fetchDeloraTokensForChain: vi.fn(),
   fetchTokenBalances: vi.fn(),
   discoverZerionTokens: vi.fn(),
-  checkDeloraRoutableToUsdc: vi.fn().mockResolvedValue(false),
+  checkRoutableToUsdc: vi.fn().mockResolvedValue(false),
 }));
 vi.mock("~/context/token-price-provider", () => ({
   usePriceMap: () => ({ priceFor: () => 1, isPending: false }),

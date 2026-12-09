@@ -42,8 +42,10 @@ export default function TermsOfService() {
           <p>
             Octocash is a non-custodial, cross-chain token consolidation interface. The Service allows users to view
             token balances across multiple blockchain networks and consolidate them into a single wallet address on a
-            chosen destination chain. The Service coordinates token swaps through Delora (a token routing and swap
-            protocol) and cross-chain bridges through Circle&apos;s Cross-Chain Transfer Protocol v2 (CCTPv2).
+            chosen destination chain. The Service coordinates token swaps, executed through 0x&apos;s Settler contract
+            on routes Octocash computes from on-chain prices, or through Delora (a token routing and swap protocol) when
+            it offers a better price, and cross-chain bridges through Circle&apos;s Cross-Chain Transfer Protocol v2
+            (CCTPv2).
           </p>
           <p>
             When any wallet involved in the consolidation — whether on a source chain or the destination chain — does
@@ -115,6 +117,10 @@ export default function TermsOfService() {
             </li>
             <li>
               <strong>Delora</strong> — a token routing and swap protocol used for token swaps;
+            </li>
+            <li>
+              <strong>0x Settler</strong> — a swap settlement contract used to execute token swaps on routes Octocash
+              computes;
             </li>
             <li>
               <strong>Circle CCTP (Cross-Chain Transfer Protocol)</strong> — used for bridging USDC across blockchain

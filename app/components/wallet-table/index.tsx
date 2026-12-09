@@ -9,7 +9,7 @@ import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
 import { type AccountsMap, accountFor, controlledOn } from "~/lib/accounts";
 import {
   catalogTokenRefs,
-  checkDeloraRoutableToUsdc,
+  checkRoutableToUsdc,
   discoverZerionTokens,
   extraTokenRefs,
   fetchDeloraTokensForChain,
@@ -229,7 +229,7 @@ export function WalletTable({ connectedAddresses = [], accounts, showSafesTab = 
       return {
         queryKey: ["delora-routable-usdc", t.chainId, t.token.toLowerCase()],
         queryFn: ({ signal }: { signal: AbortSignal }) =>
-          checkDeloraRoutableToUsdc(
+          checkRoutableToUsdc(
             {
               chainId: t.chainId,
               token: t.token,
