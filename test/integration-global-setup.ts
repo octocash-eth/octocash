@@ -2,9 +2,85 @@ import { Instance, Server } from 'prool'
 import { createPublicClient, createTestClient, http, type Address, type Chain } from 'viem';
 import { mnemonicToAccount } from 'viem/accounts';
 import { loadEnv } from 'vite';
-import { base, mainnet, optimism } from 'viem/chains';
+import { arbitrum, base, linea, mainnet, optimism, polygon, unichain } from 'viem/chains';
 
 const basePort = 8545;
+
+/** Every chain a test can fork. The global setup forks the first three; files start the rest. */
+const forkChains: Chain[] = [mainnet, optimism, base, arbitrum, polygon, unichain, linea];
+const drpcSlugs: Record<number, string> = {
+  [mainnet.id]: 'ethereum',
+  [optimism.id]: 'optimism',
+  [base.id]: 'base',
+  [arbitrum.id]: 'arbitrum',
+  [polygon.id]: 'polygon',
+  [unichain.id]: 'unichain',
+  [linea.id]: 'linea',
+};
+
+/** A fork's port: basePort + chainId, folded below 65536 for large chain ids (Linea 59144). */
+const forkPort = (chainId: number) => (basePort + chainId <= 65_535 ? basePort + chainId : basePort + (chainId % 10_000));
+
+function drpcRpc(chainId: number): string {
+  // Vitest 5 no longer copies .env into process.env before global setup (or into forked workers).
+  const drpcApiKey = process.env.VITE_DRPC_API_KEY ?? loadEnv('test', process.cwd(), 'VITE_').VITE_DRPC_API_KEY;
+  if (!drpcApiKey) {
+    throw new Error("VITE_DRPC_API_KEY is not set")
+  }
+  return `https://lb.drpc.live/${drpcSlugs[chainId]}/${drpcApiKey}`;
+}
+
+// FORK_BLOCK_<chainId> pins a fork block, so anvil's on-disk RPC cache is reused across runs.
+function forkBlock(chainId: number): Promise<number> {
+  const pinned = process.env[`FORK_BLOCK_${chainId}`];
+  return pinned ? Promise.resolve(Number(pinned)) : getLatestBlockNumber(drpcRpc(chainId));
+}
+
+function forkServer(chainId: number, forkBlockNumber: number) {
+  const chain = forkChains.find((c) => c.id === chainId);
+  if (!chain) throw new Error(`No fork configured for chain ${chainId}`);
+  return Server.create({
+    host: "localhost",
+    port: forkPort(chain.id),
+    instance: Instance.anvil({
+      forkUrl: drpcRpc(chain.id),
+      forkChainId: chain.id,
+      forkBlockNumber,
+      accounts: 2,
+      mnemonic,
+      autoImpersonate: true,
+      // Anvil throttles upstream reads to 330 CU/s by default; quote multicalls on a cold fork
+      // touch thousands of slots and stall for minutes under that limit.
+      noRateLimit: true,
+    }),
+  });
+}
+
+/**
+ * Starts forks of chains the global setup doesn't fork (Arbitrum, Polygon, Unichain, Linea), for
+ * the one test file that needs them, and returns their stop function. Integration files run one
+ * at a time (`fileParallelism: false`), so the ports are free.
+ */
+export async function startForks(chainIds: number[]): Promise<() => Promise<void>> {
+  const blocks = await Promise.all(chainIds.map(forkBlock));
+  console.info(`📦 Extra forks: ${chainIds.map((id, i) => `${id}@${blocks[i]}`).join(', ')}`);
+  const servers = chainIds.map((id, i) => forkServer(id, blocks[i]));
+  const started: typeof servers = [];
+  const stop = async () => {
+    await Promise.allSettled(started.map((s) => s.stop()));
+  };
+  try {
+    for (const [i, server] of servers.entries()) {
+      await server.start();
+      started.push(server);
+      await waitForRpc(`http://localhost:${forkPort(chainIds[i])}/1`);
+    }
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return stop;
+}
 const mnemonic = "memory dream rib champion cradle century antenna purchase smart company spoon reason";
 
 async function getLatestBlockNumber(rpcUrl: string): Promise<number> {
@@ -46,54 +122,21 @@ async function getLatestBlockNumber(rpcUrl: string): Promise<number> {
 }
 
 export default async function setup() {
-  // Vitest 5 no longer copies .env into process.env before global setup.
-  const drpcApiKey = process.env.VITE_DRPC_API_KEY ?? loadEnv('test', process.cwd(), 'VITE_').VITE_DRPC_API_KEY;
-  if (!drpcApiKey) {
-    throw new Error("VITE_DRPC_API_KEY is not set")
-  }
-  
+  drpcRpc(mainnet.id); // fails fast without a dRPC key
+
   console.log('📊 Fetching latest block numbers...');
-  const mainnetRpc = `https://lb.drpc.live/ethereum/${drpcApiKey}`;
-  const optimismRpc = `https://lb.drpc.live/optimism/${drpcApiKey}`;
-  const baseRpc = `https://lb.drpc.live/base/${drpcApiKey}`;
-  
   const [mainnetBlock, optimismBlock, baseBlock] = await Promise.all([
-    getLatestBlockNumber(mainnetRpc),
-    getLatestBlockNumber(optimismRpc),
-    getLatestBlockNumber(baseRpc),
+    forkBlock(mainnet.id),
+    forkBlock(optimism.id),
+    forkBlock(base.id),
   ]);
   console.log(`📦 Latest blocks - Mainnet: ${mainnetBlock}, Optimism: ${optimismBlock}, Base: ${baseBlock}`);
   
   const [proolMainnet, proolOptimism, proolBase] = [
-    {
-      chain: mainnet,
-      forkUrl: mainnetRpc,
-      forkBlockNumber: mainnetBlock,
-    },
-    {
-      chain: optimism,
-      forkUrl: optimismRpc,
-      forkBlockNumber: optimismBlock,
-    },
-    {
-      chain: base,
-      forkUrl: baseRpc,
-      forkBlockNumber: baseBlock,
-    },
-  ].map(({ chain, forkUrl, forkBlockNumber }) =>
-    Server.create({
-      host: "localhost",
-      port: basePort + chain.id,
-      instance: Instance.anvil({
-        forkUrl,
-        forkChainId: chain.id,
-        forkBlockNumber,
-        accounts: 2,
-        mnemonic,
-        autoImpersonate: true,
-      }),
-    })
-  );
+    forkServer(mainnet.id, mainnetBlock),
+    forkServer(optimism.id, optimismBlock),
+    forkServer(base.id, baseBlock),
+  ];
 
   console.log('🚀 Starting Prool server');
   const startedServers: Array<typeof proolMainnet> = [];
@@ -171,15 +214,11 @@ async function waitForRpc(url: string, { attempts = 100, delayMs = 500 }: { atte
 }
 
 export const getTestClients = (chainId: number) => {
-  const url = `http://localhost:${basePort + chainId}/1`;
-  const chain = [mainnet, optimism, base].find((c) => c.id === chainId);
+  const url = `http://localhost:${forkPort(chainId)}/1`;
+  const chain = forkChains.find((c) => c.id === chainId);
   if (!chain) {
     throw new Error(
-      `Unsupported chainId: ${chainId}. Expected one of: ${[
-        mainnet.id,
-        optimism.id,
-        base.id,
-      ].join(', ')}`
+      `Unsupported chainId: ${chainId}. Expected one of: ${forkChains.map((c) => c.id).join(', ')}`
     );
   }
   

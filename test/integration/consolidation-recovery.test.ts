@@ -16,7 +16,11 @@ vi.mock("../../app/lib/public-client", () => ({
     getFeeHistory: vi.fn().mockResolvedValue({ reward: [] }),
     getGasPrice: vi.fn().mockResolvedValue(500_000_000n),
     estimateGas: vi.fn().mockRejectedValue(new Error("revert")),
-    readContract: vi.fn().mockResolvedValue(2n ** 128n),
+    // The 0x registry's ownerOf answers with an address that isn't the pinned Settler, so own
+    // routes stay off and these Delora scenarios are unchanged; every other read is a huge balance.
+    readContract: vi.fn(async ({ functionName }: { functionName: string }) =>
+      functionName === "ownerOf" ? "0x0000000000000000000000000000000000000001" : 2n ** 128n,
+    ),
     getCode: vi.fn().mockResolvedValue("0x"),
   })),
   retryOnRateLimit: <T>(fn: () => Promise<T>) => fn(),

@@ -29,7 +29,11 @@ vi.mock("../../app/lib/api/delora", () => ({
 // (preflight always passes) and no contract code (WALLET treated as a plain EOA).
 vi.mock("../../app/lib/public-client", () => ({
   getPublicClient: vi.fn(() => ({
-    readContract: vi.fn().mockResolvedValue(2n ** 128n),
+    // The 0x registry's ownerOf answers with an address that isn't the pinned Settler, so own
+    // routes stay off and these Delora scenarios are unchanged; every other read is a huge balance.
+    readContract: vi.fn(async ({ functionName }: { functionName: string }) =>
+      functionName === "ownerOf" ? "0x0000000000000000000000000000000000000001" : 2n ** 128n,
+    ),
     getCode: vi.fn().mockResolvedValue(undefined),
   })),
   retryOnRateLimit: vi.fn(<T>(fn: () => Promise<T>) => fn()),

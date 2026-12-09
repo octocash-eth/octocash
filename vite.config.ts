@@ -41,6 +41,8 @@ export default defineConfig({
           setupFiles: ["./test/setup.ts"],
           include: ["test/integration/**/*.test.ts"],
           pool: "forks",
+          // The files share the forks' mutable state (balances, Settler dust), so they run one at a time.
+          fileParallelism: false,
           testTimeout: 0,
           sequence: {
             groupOrder: 2,
