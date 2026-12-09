@@ -7,6 +7,7 @@ import {
   getAddress,
   isAddressEqual,
   keccak256,
+  numberToHex,
   pad,
   parseAbi,
   parseAbiParameters,
@@ -15,10 +16,12 @@ import {
 import { gnosis, mainnet } from "viem/chains";
 import { chainIdToDomain, tokenMessenger } from "~/data/cctp-contracts";
 import { FOREIGN_OMNIBRIDGE, HOME_OMNIBRIDGE, USDC_ON_XDAI, USDC_TRANSMUTER } from "~/data/omnibridge-contracts";
+import { SETTLER_NATIVE, SETTLER_ROUTE_CHAINS } from "~/data/settler";
 import { chains } from "~/data/supported-chains";
 import { USDC as USDC_ADDRESSES } from "~/data/token-contracts";
 import type { DeloraSwapLeg } from "./delora";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
+import { buildPlannedRouteCalls } from "./routing/route-calls";
 import type { GasEstimateSource, StepGasEstimate, TokenAmount, TransactionStep } from "./types";
 
 // Note: native-token USD pricing is intentionally not handled here. Gas costs are
@@ -37,7 +40,8 @@ export type OperationType =
   | "gas-topup-leg"
   | "shield"
   | "omnibridge-relay"
-  | "omnibridge-claim";
+  | "omnibridge-claim"
+  | "settler-route";
 
 /**
  * Per-operation gas unit budgets: the terminal rung of the estimation ladder,
@@ -48,7 +52,7 @@ export type OperationType =
  * from observed mainnet/L2 traces; the unit buffers are the second line of
  * defense.
  */
-const GAS_BUDGETS: Record<OperationType, bigint> = {
+export const GAS_BUDGETS: Record<OperationType, bigint> = {
   "erc20-approval": 65_000n,
   swap: 500_000n,
   "cctp-approval": 65_000n,
@@ -70,6 +74,9 @@ const GAS_BUDGETS: Record<OperationType, bigint> = {
   // executeSignatures on the mainnet AMB (N validator sig checks + the token
   // mediator's unlock). Observed claims run ~220-315k; budget with headroom.
   "omnibridge-claim": 350_000n,
+  // One Settler route transaction: AllowanceHolder `exec` or a direct
+  // `execute`, covering every hop, the fee, an unwrap and an in-route CCTP burn.
+  "settler-route": 600_000n,
 };
 
 /** Multiplier applied to raw gas cost. 130 = +30%. */
@@ -301,6 +308,12 @@ export function estimateOperationsForChainWallet(
 ): OperationType[] {
   const ops: OperationType[] = [];
   const isDestChain = chainId === destinationChainId;
+  // Before the race the provider is unknown: where own Settler routes may win,
+  // reserve the larger of the two budgets.
+  const swapOp: OperationType =
+    SETTLER_ROUTE_CHAINS.includes(chainId) && GAS_BUDGETS["settler-route"] > GAS_BUDGETS.swap
+      ? "settler-route"
+      : "swap";
 
   const nonNativeNonUsdc = tokens.filter(
     (t) => !isAddressEqual(t.token, zeroAddress) && !isAddressEqual(t.token, usdcAddress),
@@ -316,7 +329,7 @@ export function estimateOperationsForChainWallet(
 
     // Delora swaps are single-input: one swap tx per token.
     for (let i = 0; i < totalSwapTokens; i++) {
-      ops.push("swap");
+      ops.push(swapOp);
     }
 
     // CCTP bridge ops are only added when there's at least one token on this chain
@@ -332,7 +345,7 @@ export function estimateOperationsForChainWallet(
 
     // Delora swaps are single-input: one swap tx per token.
     for (let i = 0; i < totalSwapTokens; i++) {
-      ops.push("swap");
+      ops.push(swapOp);
     }
   }
 
@@ -457,6 +470,7 @@ async function simulateOperationGas(
       case "shield":
       case "omnibridge-relay":
       case "omnibridge-claim":
+      case "settler-route":
         // Not simulatable as a lone eth_estimateGas call: swaps need their
         // approval mined first (they're covered by the eth_simulateV1 batch
         // upstream via the retained quote calldata), CCTP claim needs the
@@ -601,10 +615,33 @@ export interface PlanArtifacts {
   swapLegs: Map<string, DeloraSwapLeg[]>;
   /** Source tokens Delora couldn't route, left out of the plan. */
   unroutable: TokenAmount[];
+  /** Source tokens left out because a quote failed transiently (Delora down, rate limited); a retry may route them. */
+  unquoted: TokenAmount[];
+  /** Per-token own-vs-Delora routing outcomes, for the planning log. */
+  routeDecisions: RouteDecision[];
+}
+
+export interface RouteDecision {
+  chainId: number;
+  wallet: Address;
+  token: Address;
+  provider: "own" | "delora" | "none";
+  ownOut?: bigint;
+  deloraOut?: bigint;
+  /** Why the own quote failed, when it threw (RPC error, Settler guard). */
+  ownError?: string;
+  reason:
+    | "own-better"
+    | "delora-better"
+    | "no-own-route"
+    | "group-shape"
+    | "settler-unavailable"
+    | "chain-unsupported"
+    | "own-sim-reverted";
 }
 
 export function emptyPlanArtifacts(): PlanArtifacts {
-  return { swapLegs: new Map(), unroutable: [] };
+  return { swapLegs: new Map(), unroutable: [], unquoted: [], routeDecisions: [] };
 }
 
 /**
@@ -811,6 +848,28 @@ export function buildOmnibridgeSimOps(chainId: number, receiver: Address, amount
 }
 
 /**
+ * Route step SimOps from the step's planned route data (no balance reads, so
+ * they work at planning time): every call before the last is the approval or
+ * an atomic transfer, the last is the Settler route itself. A step whose
+ * calls can't be built resolves through the ladder/budgets.
+ */
+function buildRouteSimOps(step: TransactionStep): SimOp[] {
+  const ops = getStepOperations(step);
+  let calls: ReturnType<typeof buildPlannedRouteCalls>;
+  try {
+    calls = buildPlannedRouteCalls(step);
+  } catch (error) {
+    console.warn(`[gas] Cannot build route step ${step.id} calls for simulation; using budgets.`, error);
+    return ops.map((op) => ({ op }));
+  }
+  if (calls.length !== ops.length) return ops.map((op) => ({ op }));
+  return calls.map((call, i) => ({
+    op: ops[i],
+    call: { to: call.to as Address, data: call.data, ...(call.value ? { value: call.value } : {}) },
+  }));
+}
+
+/**
  * Builds the ordered simulate-able operations for one step. Swap steps use the
  * Delora legs retained in {@link PlanArtifacts} (approval + verbatim quote
  * calldata); bridge steps encode approve + `depositForBurn`; transfers and the
@@ -862,6 +921,9 @@ function buildStepSimOps(step: TransactionStep, artifacts: PlanArtifacts): SimOp
       ];
     }
 
+    case "route":
+      return buildRouteSimOps(step);
+
     case "shield": {
       const first = step.inputTokens[0];
       if (!first) return [];
@@ -889,6 +951,115 @@ function buildStepSimOps(step: TransactionStep, artifacts: PlanArtifacts): SimOp
       // ladder/budget only.
       return getStepOperations(step).map((op) => ({ op }));
   }
+}
+
+/**
+ * USDC balance forced onto the wallet in planning simulations: far above any
+ * real amount, yet far below FiatToken's 2^255 − 1 balance cap, so steps that
+ * pay USDC TO the wallet (same-chain route payouts) don't overflow it.
+ */
+const SIM_USDC_BALANCE_HEX: Hex = pad(numberToHex(2n ** 128n));
+
+/**
+ * Planning-time simulation overrides for `wallet`: its native balance forced
+ * high, and its USDC balance forced high (mid-plan USDC, see
+ * {@link resolveGroupOpGas}).
+ */
+function simStateOverrides(chainId: number, wallet: Address): StateOverride {
+  const stateOverrides: StateOverride = [{ address: wallet, balance: SIM_NATIVE_BALANCE }];
+  const usdc = USDC_ADDRESSES[chainId as keyof typeof USDC_ADDRESSES];
+  if (usdc) {
+    stateOverrides.push({
+      address: usdc,
+      stateDiff: [{ slot: erc20BalanceSlot(wallet, USDC_BALANCES_SLOT), value: SIM_USDC_BALANCE_HEX }],
+    });
+  }
+  return stateOverrides;
+}
+
+/** Outcome of a planning simulation of a route step: "unknown" when it couldn't run. */
+export type RouteSimResult = "ok" | "reverted" | "unknown";
+
+/**
+ * Simulates drafted route steps at their planned amounts, each in its own
+ * `eth_simulateV1` call (so one step's leftovers can't feed another), with the
+ * same overrides as the gas batch. A step reverts when any of its calls fails,
+ * except an allowance-holder step's leading approval: a token like USDT
+ * rejects a plain re-approval that execution's approval calls would handle,
+ * so a failed approval makes the step "unknown". A revert while the wallet
+ * holds less of an input than planned is "unknown" too (a stale balance, not
+ * a route that can't execute).
+ * Quotes ignore transfer taxes and transfer rules, so this catches tokens that
+ * quote but can't execute through Settler. An RPC without `eth_simulateV1`, or
+ * calls that can't be built, give "unknown" (fail open: execution's pre-flight
+ * still checks).
+ */
+export async function simulateRouteSteps(steps: TransactionStep[]): Promise<RouteSimResult[]> {
+  return Promise.all(
+    steps.map(async (step): Promise<RouteSimResult> => {
+      const wallet = step.inputTokens[0]?.walletAddress;
+      if (!wallet) return "unknown";
+      let calls: ReturnType<typeof buildPlannedRouteCalls>;
+      try {
+        calls = buildPlannedRouteCalls(step);
+      } catch (error) {
+        console.warn(`[gas] Cannot build route step ${step.id} calls for simulation.`, error);
+        return "unknown";
+      }
+      const approvals = step.route?.mode === "allowance-holder" ? calls.length - 1 : 0;
+      try {
+        const { results } = await retryOnRateLimit(() =>
+          getPublicClient(step.chainId).simulateCalls({
+            account: wallet,
+            calls: calls.map((c) => ({ to: c.to as Address, data: c.data, ...(c.value ? { value: c.value } : {}) })),
+            stateOverrides: simStateOverrides(step.chainId, wallet),
+          }),
+        );
+        if (!results.slice(approvals).some((r) => r.status !== "success")) return "ok";
+        // A failed leading approval (USDT-style re-approval) may be what failed the exec: no verdict.
+        if (results.slice(0, approvals).some((r) => r.status !== "success")) return "unknown";
+      } catch (error) {
+        console.warn(`[gas] Route step ${step.id} simulation unavailable on chain ${step.chainId}.`, error);
+        return "unknown";
+      }
+      // A wallet that no longer holds the planned input reverts for that reason alone: the step stays
+      // as planned and execution's balance pre-flight reports it, rather than a reroute to Delora.
+      const short = await heldInputShortfall(step, wallet);
+      if (short) {
+        console.warn(
+          `[gas] Route step ${step.id} reverts in simulation, but the wallet holds less ${short.symbol ?? short.token} than planned; keeping the route.`,
+        );
+        return "unknown";
+      }
+      return "reverted";
+    }),
+  );
+}
+
+/**
+ * The first wallet-held ERC-20 input of a route step whose live balance is below its planned
+ * amount. Native inputs and USDC are forced high in the simulation, and inputs delivered by an
+ * earlier step (provenance) aren't in the wallet yet, so neither is checked. A failed read counts
+ * as held: the simulation's revert stands.
+ */
+async function heldInputShortfall(step: TransactionStep, wallet: Address): Promise<TokenAmount | undefined> {
+  const usdc = USDC_ADDRESSES[step.chainId as keyof typeof USDC_ADDRESSES];
+  const client = getPublicClient(step.chainId);
+  const checked = step.inputTokens.filter(
+    (t) =>
+      !t.provenance &&
+      !isAddressEqual(t.token, zeroAddress) &&
+      !isAddressEqual(t.token, SETTLER_NATIVE) &&
+      !(usdc && isAddressEqual(t.token, usdc)),
+  );
+  const balances = await Promise.all(
+    checked.map((t) =>
+      client
+        .readContract({ address: t.token, abi: erc20Abi, functionName: "balanceOf", args: [wallet] })
+        .catch(() => undefined),
+    ),
+  );
+  return checked.find((t, i) => balances[i] !== undefined && (balances[i] as bigint) < t.amount);
 }
 
 /**
@@ -934,14 +1105,7 @@ async function resolveGroupOpGas(
   if (calls.length > 0) {
     try {
       const client = getPublicClient(chainId);
-      const stateOverrides: StateOverride = [{ address: wallet, balance: SIM_NATIVE_BALANCE }];
-      const usdc = USDC_ADDRESSES[chainId as keyof typeof USDC_ADDRESSES];
-      if (usdc) {
-        stateOverrides.push({
-          address: usdc,
-          stateDiff: [{ slot: erc20BalanceSlot(wallet, USDC_BALANCES_SLOT), value: MAX_BALANCE_HEX }],
-        });
-      }
+      const stateOverrides = simStateOverrides(chainId, wallet);
       const { results } = await retryOnRateLimit(() =>
         client.simulateCalls({ account: wallet, calls, stateOverrides }),
       );
@@ -1146,6 +1310,19 @@ export async function attachGasEstimates(
   );
 }
 
+/**
+ * A route step's operations: `allowance-holder` approves AllowanceHolder (ERC-20
+ * only) then runs the route; `atomic` transfers each ERC-20 leg into Settler
+ * then runs the route, all in one batch.
+ */
+export function routeStepOperations(step: TransactionStep): OperationType[] {
+  const data = step.route;
+  if (!data) return [];
+  const erc20Legs = data.legs.filter((leg) => !isAddressEqual(leg.input.token, zeroAddress));
+  const prefix: OperationType = data.mode === "atomic" ? "transfer-erc20" : "erc20-approval";
+  return [...erc20Legs.map(() => prefix), "settler-route"];
+}
+
 function getStepOperations(step: TransactionStep): OperationType[] {
   switch (step.type) {
     case "swap": {
@@ -1164,6 +1341,8 @@ function getStepOperations(step: TransactionStep): OperationType[] {
     }
     case "bridge":
       return ["cctp-approval", "cctp-burn"];
+    case "route":
+      return routeStepOperations(step);
     case "claim":
       return ["cctp-claim"];
     case "gnosis-bridge": {

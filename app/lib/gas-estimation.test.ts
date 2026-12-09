@@ -1,5 +1,5 @@
 import type { Address } from "viem";
-import { zeroAddress } from "viem";
+import { numberToHex, pad, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 // Default mock setup. Each test that needs different values calls
@@ -32,6 +32,8 @@ const makeMockClient = () => ({
   // fallback ladder is exercised; batch tests override per call.
   simulateCalls: vi.fn().mockRejectedValue(new Error("method eth_simulateV1 not supported")),
   getGasPrice: vi.fn().mockResolvedValue(5_000_000_000n),
+  // ERC-20 balance reads (route simulation re-checks input balances on a revert).
+  readContract: vi.fn().mockResolvedValue(2n ** 200n),
 });
 
 const mockClient = makeMockClient();
@@ -69,6 +71,7 @@ import {
   fetchFastFees,
   formatGasCostNative,
   getNativeSymbol,
+  simulateRouteSteps,
 } from "./gas-estimation";
 import type { TokenAmount, TransactionStep } from "./types";
 
@@ -86,6 +89,7 @@ beforeEach(() => {
   mockClient.estimateGas.mockReset().mockRejectedValue(new Error("revert"));
   mockClient.simulateCalls.mockReset().mockRejectedValue(new Error("method eth_simulateV1 not supported"));
   mockClient.getGasPrice.mockReset().mockResolvedValue(5_000_000_000n);
+  mockClient.readContract.mockReset().mockResolvedValue(2n ** 200n);
   mockGetPublicClient.mockReturnValue(mockClient as unknown as ReturnType<typeof getPublicClient>);
 });
 
@@ -195,6 +199,7 @@ describe("gas-estimation", () => {
   });
 
   describe("estimateOperationsForChainWallet", () => {
+    // Gnosis (100) never routes through Settler, so these see the Delora swap ops.
     const USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
 
     test("source chain with mixed tokens generates approvals + swap + bridge ops", () => {
@@ -203,7 +208,7 @@ describe("gas-estimation", () => {
         { token: zeroAddress, symbol: "ETH", decimals: 18, amount: 1n },
       ];
 
-      const ops = estimateOperationsForChainWallet(tokens, 1, 8453, USDC);
+      const ops = estimateOperationsForChainWallet(tokens, 100, 8453, USDC);
 
       expect(ops).toContain("erc20-approval");
       // One single-input swap per token (WETH + native).
@@ -217,7 +222,7 @@ describe("gas-estimation", () => {
         { token: "0x1111111111111111111111111111111111111111" as Address, symbol: "WETH", decimals: 18, amount: 1n },
       ];
 
-      const ops = estimateOperationsForChainWallet(tokens, 1, 1, USDC);
+      const ops = estimateOperationsForChainWallet(tokens, 100, 100, USDC);
 
       expect(ops).toContain("erc20-approval");
       expect(ops).toContain("swap");
@@ -228,12 +233,32 @@ describe("gas-estimation", () => {
     test("single native token on source chain generates swap + bridge ops", () => {
       const tokens = [{ token: zeroAddress, symbol: "ETH", decimals: 18, amount: 1n }];
 
-      const ops = estimateOperationsForChainWallet(tokens, 1, 8453, USDC);
+      const ops = estimateOperationsForChainWallet(tokens, 100, 8453, USDC);
 
       expect(ops).toContain("swap");
       expect(ops).not.toContain("erc20-approval");
       expect(ops).toContain("cctp-approval");
       expect(ops).toContain("cctp-burn");
+    });
+  });
+
+  describe("estimateOperationsForChainWallet on Settler route chains", () => {
+    test("reserves the settler-route budget instead of swap where own routes may win", () => {
+      const tokens = [
+        { token: "0x1111111111111111111111111111111111111111" as Address, symbol: "WETH", decimals: 18, amount: 1n },
+        { token: zeroAddress, symbol: "ETH", decimals: 18, amount: 1n },
+      ];
+      const USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
+      // Mainnet is a Settler route chain: both swaps reserve the larger settler-route budget.
+      const routed = estimateOperationsForChainWallet(tokens, 1, 8453, USDC);
+      expect(routed.filter((op) => op === "settler-route")).toHaveLength(2);
+      expect(routed).not.toContain("swap");
+      expect(routed).toContain("erc20-approval");
+      expect(routed).toContain("cctp-burn");
+      // Gnosis never routes through Settler: Delora swaps only.
+      const gnosisOps = estimateOperationsForChainWallet(tokens, 100, 100, USDC);
+      expect(gnosisOps.filter((op) => op === "swap")).toHaveLength(2);
+      expect(gnosisOps).not.toContain("settler-route");
     });
   });
 
@@ -675,9 +700,10 @@ describe("gas-estimation", () => {
       const params = mockClient.simulateCalls.mock.calls[0][0];
       expect(params.account).toBe(WALLET);
       expect(params.stateOverrides[0]).toMatchObject({ address: WALLET, balance: 2n ** 96n });
-      // Mainnet USDC balance slot forced to max (bit 255 kept clear).
+      // Mainnet USDC balance slot forced to 2^128: far above any amount, with room to RECEIVE USDC
+      // (a payout to the wallet would pass FiatToken's 2^255 - 1 balance cap from a max balance).
       expect(params.stateOverrides[1].address).toBe(USDC);
-      expect(params.stateOverrides[1].stateDiff[0].value).toBe(`0x7${"f".repeat(63)}`);
+      expect(params.stateOverrides[1].stateDiff[0].value).toBe(pad(numberToHex(2n ** 128n)));
     });
 
     test("measureOpsGas prices buffered batch units at the given fee", async () => {
@@ -723,6 +749,173 @@ describe("gas-estimation", () => {
 
       expect(steps[0].estimatedGas?.gasUnits).toBe(27_300n); // 21_000 × 1.3
       expect(steps[0].estimatedGas?.source).toBe("estimate-gas");
+    });
+  });
+
+  describe("route steps", () => {
+    const ctx = { maxFeePerGas: { 1: 20_000_000_000n }, nativeSymbol: { 1: "ETH" } };
+    const WETH = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" as Address;
+    const DAI = "0x6B175474E89094C44Da98b954EedeAC495271d0F" as Address;
+    const SETTLER = "0xD2666EF1f105e504034cf87af517a121C59f46f4" as Address;
+    const ALLOWANCE_HOLDER = "0x0000000000001fF3684f28c67538d4D072C22734" as Address;
+    const leg = (token: Address, amount: bigint, out: bigint) => {
+      const tokenIn = token === ETH ? WETH : token;
+      const hops = [
+        {
+          venue: "uniswap-v3" as const,
+          tokenIn,
+          tokenOut: USDC,
+          fee: 500,
+          forkId: 0,
+          amountIn: amount,
+          amountOut: out,
+          gasUnits: 100_000n,
+        },
+      ];
+      return {
+        input: baseToken({ token, amount }),
+        route: {
+          chainId: 1,
+          tokenIn: token,
+          tokenOut: USDC,
+          amountIn: amount,
+          amountOut: out,
+          hops,
+          gasUnits: 100_000n,
+        },
+      };
+    };
+    const routeStep = (mode: "allowance-holder" | "atomic", legs: ReturnType<typeof leg>[]): TransactionStep => ({
+      id: "r1",
+      type: "route",
+      status: "pending",
+      chainId: 1,
+      inputTokens: legs.map((l) => l.input) as [TokenAmount, ...TokenAmount[]],
+      outputToken: baseToken({ amount: 2_997_000_000n }),
+      route: { mode, settler: SETTLER, legs, outputToken: USDC, ending: { kind: "payout", recipient: WALLET } },
+    });
+
+    test("route step sim ops follow mode", async () => {
+      // allowance-holder: approve AllowanceHolder, then exec.
+      mockClient.simulateCalls.mockResolvedValueOnce({
+        results: [
+          { status: "success", gasUsed: 46_000n },
+          { status: "success", gasUsed: 300_000n },
+        ],
+      });
+      const ah = [routeStep("allowance-holder", [leg(WETH, 10n ** 18n, 3_000_000_000n)])];
+      await attachGasEstimates(ah, ctx);
+      const ahCalls = mockClient.simulateCalls.mock.calls[0][0].calls;
+      expect(ahCalls.map((c: { to: Address }) => c.to)).toEqual([WETH, ALLOWANCE_HOLDER]);
+      expect(ah[0].estimatedGas?.gasUnits).toBe(((46_000n + 300_000n) * 125n) / 100n);
+
+      // atomic: one transfer per ERC-20 leg into Settler, then execute (native rides as value).
+      mockClient.simulateCalls.mockResolvedValueOnce({
+        results: [
+          { status: "success", gasUsed: 30_000n },
+          { status: "success", gasUsed: 400_000n },
+        ],
+      });
+      const atomic = [routeStep("atomic", [leg(DAI, 10n ** 21n, 999_000_000n), leg(ETH, 10n ** 17n, 300_000_000n)])];
+      await attachGasEstimates(atomic, ctx);
+      const atomicCalls = mockClient.simulateCalls.mock.calls[1][0].calls;
+      expect(atomicCalls.map((c: { to: Address }) => c.to)).toEqual([DAI, SETTLER]);
+      expect(atomicCalls[1].value).toBe(10n ** 17n);
+      expect(atomic[0].estimatedGas?.gasUnits).toBe(((30_000n + 400_000n) * 125n) / 100n);
+    });
+
+    describe("simulateRouteSteps (planning check that a route step executes)", () => {
+      const ok = { status: "success", gasUsed: 1n };
+      const failed = { status: "failure", gasUsed: 1n, error: new Error("execution reverted") };
+
+      test("simulates each step alone, as its wallet, with forced native balance", async () => {
+        mockClient.simulateCalls.mockResolvedValueOnce({ results: [ok, ok] });
+        mockClient.simulateCalls.mockResolvedValueOnce({ results: [ok, failed] });
+        const steps = [
+          routeStep("allowance-holder", [leg(WETH, 10n ** 18n, 3_000_000_000n)]),
+          routeStep("atomic", [leg(DAI, 10n ** 21n, 999_000_000n), leg(ETH, 10n ** 17n, 300_000_000n)]),
+        ];
+
+        expect(await simulateRouteSteps(steps)).toEqual(["ok", "reverted"]);
+        expect(mockClient.simulateCalls).toHaveBeenCalledTimes(2);
+        const params = mockClient.simulateCalls.mock.calls[0][0];
+        expect(params.account).toBe(WALLET);
+        expect(params.stateOverrides[0]).toMatchObject({ address: WALLET });
+        expect(params.calls.map((c: { to: Address }) => c.to)).toEqual([WETH, ALLOWANCE_HOLDER]);
+        // A USDC payout to the wallet must not overflow its forced balance.
+        expect(params.stateOverrides[1].stateDiff[0].value).toBe(pad(numberToHex(2n ** 128n)));
+      });
+
+      test("a failed AllowanceHolder approval alone is not a route revert", async () => {
+        mockClient.simulateCalls.mockResolvedValueOnce({ results: [failed, ok] });
+        const steps = [routeStep("allowance-holder", [leg(WETH, 10n ** 18n, 3_000_000_000n)])];
+        expect(await simulateRouteSteps(steps)).toEqual(["ok"]);
+      });
+
+      test("a failed leading approval makes a reverting exec unknown: the approval may be what failed it", async () => {
+        mockClient.simulateCalls.mockResolvedValueOnce({ results: [failed, failed] });
+        const steps = [routeStep("allowance-holder", [leg(WETH, 10n ** 18n, 3_000_000_000n)])];
+        expect(await simulateRouteSteps(steps)).toEqual(["unknown"]);
+      });
+
+      test("a revert with the wallet holding less than the planned input is unknown, not a route revert", async () => {
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        mockClient.simulateCalls.mockResolvedValueOnce({ results: [ok, failed] });
+        mockClient.readContract.mockResolvedValueOnce(10n ** 18n - 1n);
+        const steps = [routeStep("allowance-holder", [leg(WETH, 10n ** 18n, 3_000_000_000n)])];
+        expect(await simulateRouteSteps(steps)).toEqual(["unknown"]);
+        expect(mockClient.readContract).toHaveBeenCalledWith(
+          expect.objectContaining({ address: WETH, functionName: "balanceOf", args: [WALLET] }),
+        );
+        expect(warn).toHaveBeenCalled();
+        warn.mockRestore();
+      });
+
+      test("a revert with the planned input still held is a route revert", async () => {
+        mockClient.simulateCalls.mockResolvedValueOnce({ results: [ok, failed] });
+        mockClient.readContract.mockResolvedValueOnce(10n ** 18n);
+        const steps = [routeStep("allowance-holder", [leg(WETH, 10n ** 18n, 3_000_000_000n)])];
+        expect(await simulateRouteSteps(steps)).toEqual(["reverted"]);
+      });
+
+      test("inputs delivered mid-plan (provenance) and native inputs are not balance-checked", async () => {
+        mockClient.simulateCalls.mockResolvedValueOnce({ results: [failed] });
+        const native = leg(ETH, 10n ** 17n, 300_000_000n);
+        const step = routeStep("atomic", [native]);
+        expect(await simulateRouteSteps([step])).toEqual(["reverted"]);
+        const delivered = leg(DAI, 10n ** 21n, 999_000_000n);
+        delivered.input = { ...delivered.input, provenance: "claim-1" };
+        mockClient.simulateCalls.mockResolvedValueOnce({ results: [ok, failed] });
+        expect(await simulateRouteSteps([routeStep("atomic", [delivered])])).toEqual(["reverted"]);
+        expect(mockClient.readContract).not.toHaveBeenCalled();
+      });
+
+      test("a failed transfer into Settler is a revert", async () => {
+        mockClient.simulateCalls.mockResolvedValueOnce({ results: [failed, ok] });
+        const steps = [routeStep("atomic", [leg(DAI, 10n ** 21n, 999_000_000n)])];
+        expect(await simulateRouteSteps(steps)).toEqual(["reverted"]);
+      });
+
+      test("an RPC without eth_simulateV1 is unknown, never a revert", async () => {
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const steps = [routeStep("allowance-holder", [leg(WETH, 10n ** 18n, 3_000_000_000n)])];
+        expect(await simulateRouteSteps(steps)).toEqual(["unknown"]);
+        expect(warn).toHaveBeenCalled();
+        warn.mockRestore();
+      });
+    });
+
+    test("route step falls back to approval + settler-route budgets", async () => {
+      const steps = [routeStep("allowance-holder", [leg(WETH, 10n ** 18n, 3_000_000_000n)])];
+      await attachGasEstimates(steps, ctx);
+      // (65k approval + 600k settler-route) × 1.3
+      expect(steps[0].estimatedGas?.gasUnits).toBe(864_500n);
+      expect(steps[0].estimatedGas?.source).toBe("budget");
+
+      const atomic = [routeStep("atomic", [leg(DAI, 10n ** 21n, 999_000_000n), leg(ETH, 10n ** 17n, 300_000_000n)])];
+      await attachGasEstimates(atomic, ctx);
+      // (65k transfer + 600k settler-route) × 1.3
+      expect(atomic[0].estimatedGas?.gasUnits).toBe(864_500n);
     });
   });
 });
