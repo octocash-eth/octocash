@@ -1096,6 +1096,30 @@ describe("planConsolidation on Gnosis exits", () => {
     });
   });
 
+  test("gnosis egress, Safe relay that drops below the minimum after a dropped leg pays out and bridges once", async () => {
+    // 5M clears the minimum before verification; B's leg reverts and Delora can't route it.
+    ownOut.set(TOKEN_A, 2_000_000n).set(TOKEN_B, 3_000_000n);
+    vi.mocked(getOmnibridgeMinPerTx).mockResolvedValue(4_000_000n);
+    vi.mocked(simulateRouteSteps).mockImplementation(async (drafts) =>
+      drafts.map((d) => (d.inputTokens.some((t) => t.token === TOKEN_B) ? "reverted" : "ok")),
+    );
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, SAFE, "AAA"), gnosisErc20(TOKEN_B, SAFE, "BBB")],
+      USDC_MAINNET,
+      [WALLET, OWNER, SAFE],
+      undefined,
+      safeAccounts([100, 1]),
+    );
+
+    expect(steps.map((s) => s.type)).toEqual(["route", "gnosis-bridge", "gnosis-wait", "gnosis-claim", "transfer"]);
+    const [route, bridge] = steps;
+    expect(route.route).toMatchObject({ mode: "atomic", ending: { kind: "payout", recipient: SAFE } });
+    expect(route.inputTokens.map((t) => t.token)).toEqual([TOKEN_A]);
+    expect(bridge.inputTokens.map((t) => t.provenance)).toEqual([route.id]);
+    expect(bridge.outputToken.amount).toBe(2_000_000n);
+  });
+
   test("gnosis egress, a failed minimum lookup falls back to swap-then-bridge", async () => {
     ownOut.set(TOKEN_A, 2_000_000n);
     vi.mocked(getOmnibridgeMinPerTx).mockRejectedValue(new Error("RPC down"));

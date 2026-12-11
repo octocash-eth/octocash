@@ -1392,8 +1392,9 @@ async function rerouteThroughDelora(
  * bridging shapes send the value (a CCTP burn or an Omnibridge relay), or null
  * when it stays on this chain. An Omnibridge relay must be its wallet's only
  * message: when planning leaves more than one route step, or a Delora swap
- * beside it, every route step pays out instead and the wallet's
- * `gnosis-bridge` step relays them all.
+ * beside it, or the verified relay falls below the Omnibridge minimum per
+ * transaction (native capping or dropped legs), every route step pays out
+ * instead and the wallet's `gnosis-bridge` step relays them all.
  *
  * An atomic step's legs that route through each other's inputs get their own
  * single-leg steps ({@link splitConflictingLegs}), and every route step is
@@ -1427,12 +1428,18 @@ async function createStepsFromQuotes(
         bridge: shape === "per-token-burn" ? bridge : null,
       }));
   let verified = await verifyRouteUnits(units, quoted, artifacts, log);
+  const relay = verified.find(({ unit }) => unit.bridge);
   if (
     bridge?.kind === "omnibridge" &&
-    verified.some(({ unit }) => unit.bridge) &&
-    (verified.length > 1 || quoted.some((q) => q.provider === "delora"))
+    relay &&
+    (verified.length > 1 ||
+      quoted.some((q) => q.provider === "delora") ||
+      // Native capping or dropped legs can leave the relay below the minimum checked before them.
+      !(await relayClearsOmnibridgeMin(relay.draft.outputToken.amount, bridge.bridgedToken, log)))
   ) {
-    log("⚠️ [DEBUG] Omnibridge relay would not be the wallet's only message; paying out and bridging once instead");
+    log(
+      "⚠️ [DEBUG] Omnibridge relay would not be the wallet's only message, or is below the minimum; paying out and bridging once instead",
+    );
     verified = await verifyRouteUnits(
       verified.map(({ unit }) => ({ ...unit, bridge: null })),
       quoted,
