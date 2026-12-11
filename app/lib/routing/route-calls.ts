@@ -14,7 +14,9 @@ import {
   slice,
   zeroAddress,
 } from "viem";
+import { gnosis, mainnet } from "viem/chains";
 import { chainIdToDomain, tokenAddresses, tokenMessenger } from "~/data/cctp-contracts";
+import { HOME_AMB, USDC_ON_XDAI } from "~/data/omnibridge-contracts";
 import {
   ALLOWANCE_HOLDER,
   OCTOCASH_ROUTE_FEE_PPM,
@@ -24,8 +26,10 @@ import {
   SETTLER_ROUTE_CHAINS,
 } from "~/data/settler";
 import { SWAP_VENUES } from "~/data/swap-venues";
+import { USDC } from "~/data/token-contracts";
 import { finalityThresholdFor, getBridgeFee, getDestinationCaller, withMaxFeeBuffer } from "../cctp";
 import { SLIPPAGE_LIMIT, simulateCallLogs, simulateSwapDelivery } from "../delora";
+import { decodeHomeAmbMessage, type HomeAmbMessage, resolveOmnibridgeTokenPair } from "../omnibridge";
 import { getPublicClient } from "../public-client";
 import { buildERC20ApprovalCalls } from "../tokens";
 import type { RouteStepData, TokenAmount, TransactionStep } from "../types";
@@ -35,8 +39,11 @@ import {
   executeCalldata,
   feeAction,
   hopAction,
+  omnibridgeRelayAction,
+  omnibridgeUsdcAction,
   sweepAction,
   transferFromAction,
+  transmuterWithdrawAction,
   unwrapAction,
   wrapAction,
 } from "./settler-actions";
@@ -56,6 +63,9 @@ const isNative = (token: Address): boolean =>
 
 const depositForBurnEvent = parseAbi([
   "event DepositForBurn(address indexed burnToken, uint256 amount, address indexed depositor, bytes32 mintRecipient, uint32 destinationDomain, bytes32 destinationTokenMessenger, bytes32 destinationCaller, uint256 maxFee, uint32 indexed minFinalityThreshold, bytes hookData)",
+]);
+const userRequestForSignatureEvent = parseAbi([
+  "event UserRequestForSignature(bytes32 indexed messageId, bytes encodedData)",
 ]);
 
 async function liveBalance(chainId: number, token: Address, owner: Address): Promise<bigint> {
@@ -201,6 +211,9 @@ function checkRouteStep(step: TransactionStep): CheckedRouteStep {
   if (!PINNED_SETTLER[chainId] || !isAddressEqual(settler, PINNED_SETTLER[chainId])) {
     throw new Error(`Route step Settler ${settler} is not the pinned Settler for chain ${chainId}`);
   }
+  if (data.ending.kind === "omnibridge" && chainId !== gnosis.id) {
+    throw new Error(`An omnibridge ending only runs on Gnosis, not chain ${chainId}`);
+  }
   if (data.legs.length === 0) throw new Error("Route step has no legs");
   if (mode === "allowance-holder" && data.legs.length !== 1) {
     throw new Error("An allowance-holder route has exactly one leg");
@@ -238,6 +251,25 @@ function burnTarget(chainId: number, destinationChainId: number, routeOut: Addre
     throw new Error(`Cannot burn ${routeOut} from chain ${chainId} to chain ${destinationChainId}`);
   }
   return { usdc, messenger, destinationDomain };
+}
+
+/**
+ * The Omnibridge actions after the fee, for an omnibridge ending: a USDC.e output goes through the
+ * USDC transmuter and into the bridge as legacy USDC; any other output is relayed as itself.
+ * Throws for any other pairing of route output and `bridgedToken`.
+ */
+function omnibridgeActions(routeOut: Address, receiver: Address, bridgedToken: Address): Hex[] {
+  const usdcE = USDC[gnosis.id];
+  if (isAddressEqual(routeOut, usdcE)) {
+    if (!isAddressEqual(bridgedToken, USDC_ON_XDAI)) {
+      throw new Error(`A USDC.e route must bridge as ${USDC_ON_XDAI}, not ${bridgedToken}`);
+    }
+    return [transmuterWithdrawAction(usdcE), omnibridgeUsdcAction(receiver)];
+  }
+  if (!isAddressEqual(bridgedToken, routeOut)) {
+    throw new Error(`Cannot bridge ${bridgedToken} from a route that ends in ${routeOut}`);
+  }
+  return [omnibridgeRelayAction(routeOut, receiver)];
 }
 
 /**
@@ -318,6 +350,9 @@ function encodeRouteCalls(
       buyToken: nativeOut ? SETTLER_NATIVE : routeOut,
       minAmountOut: minOutput,
     };
+  } else if (ending.kind === "omnibridge") {
+    // The relay consumes the output, so Settler has nothing left to check.
+    endingActions.push(...omnibridgeActions(routeOut, ending.receiver, ending.bridgedToken));
   } else {
     const { usdc, messenger, destinationDomain } = burnTarget(chainId, ending.destinationChainId, routeOut);
     endingActions.push(
@@ -442,7 +477,9 @@ const pullDeadline = (): bigint => BigInt(Math.floor(Date.now() / 1000) + PULL_D
  * without `eth_simulateV1` only warns (fail open), since the on-chain minimums still protect funds.
  *
  * Payouts reuse `simulateSwapDelivery`. Burns decode the TokenMessenger's `DepositForBurn` log and
- * require the minimum amount, the step's mint recipient and the destination domain.
+ * require the minimum amount, the step's mint recipient and the destination domain. Omnibridge
+ * endings decode the home AMB's single `UserRequestForSignature` message and require the step's
+ * receiver, the minimum value and the bridged token's mainnet counterpart.
  */
 export async function simulateRouteDelivery(
   step: TransactionStep,
@@ -479,6 +516,11 @@ export async function simulateRouteDelivery(
   }
   if ("revertReason" in sim) throw new Error(`Route simulation reverted: ${sim.revertReason}`);
 
+  if (ending.kind === "omnibridge") {
+    await checkOmnibridgeMessage(sim.logs, ending, minOutput);
+    return;
+  }
+
   const messenger = tokenMessenger[chainId];
   const burns = parseEventLogs({ abi: depositForBurnEvent, eventName: "DepositForBurn", logs: sim.logs }).filter(
     (l) => messenger !== undefined && isAddressEqual(l.address, messenger),
@@ -501,6 +543,61 @@ export async function simulateRouteDelivery(
   }
   if (amount < minOutput) {
     throw new Error(`Route aborted: simulated burn of ${amount} is below the quoted minimum of ${minOutput}.`);
+  }
+}
+
+/**
+ * The token an egress message must carry for `bridgedToken`: legacy USDC releases mainnet USDC; a
+ * bridged twin releases its native mainnet token (`handleNativeTokens`); a Gnosis-native token
+ * carries its own home address (`handleBridgedTokens`, the foreign side mints its twin). Null
+ * when `bridgedToken` has no registered mainnet counterpart.
+ */
+async function expectedMessageToken(bridgedToken: Address, call: HomeAmbMessage["call"]): Promise<Address | null> {
+  if (isAddressEqual(bridgedToken, USDC_ON_XDAI)) return call === "handleNativeTokens" ? USDC[mainnet.id] : null;
+  const pair = await resolveOmnibridgeTokenPair(bridgedToken, gnosis.id);
+  if (!pair) return null;
+  return call === "handleNativeTokens" ? pair.mainnetToken : pair.gnosisToken;
+}
+
+async function checkOmnibridgeMessage(
+  logs: Log[],
+  ending: Extract<RouteStepData["ending"], { kind: "omnibridge" }>,
+  minOutput: bigint,
+): Promise<void> {
+  const requests = parseEventLogs({
+    abi: userRequestForSignatureEvent,
+    eventName: "UserRequestForSignature",
+    logs,
+  }).filter((l) => isAddressEqual(l.address, HOME_AMB));
+  if (requests.length !== 1) {
+    throw new Error(`Route aborted: simulation emitted ${requests.length} Omnibridge messages, expected exactly 1.`);
+  }
+  let message: HomeAmbMessage;
+  try {
+    message = decodeHomeAmbMessage(requests[0].args.encodedData);
+  } catch (error) {
+    throw new Error(`Route aborted: simulated Omnibridge message: ${error instanceof Error ? error.message : error}`);
+  }
+  const { call, token, recipient, value } = message;
+  if (!isAddressEqual(recipient, ending.receiver)) {
+    throw new Error(`Route aborted: simulated Omnibridge message pays ${recipient}, not the step's receiver.`);
+  }
+  if (value < minOutput) {
+    throw new Error(
+      `Route aborted: simulated Omnibridge relay of ${value} is below the quoted minimum of ${minOutput}.`,
+    );
+  }
+  let expected: Address | null;
+  try {
+    expected = await expectedMessageToken(ending.bridgedToken, call);
+  } catch (error) {
+    console.warn("[route] Omnibridge token pair unavailable; relying on the encoded relay.", error);
+    return;
+  }
+  if (!expected || !isAddressEqual(token, expected)) {
+    throw new Error(
+      `Route aborted: simulated Omnibridge message carries token ${token}, not the counterpart of ${ending.bridgedToken}.`,
+    );
   }
 }
 

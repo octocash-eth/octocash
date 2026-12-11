@@ -9,6 +9,7 @@ import {
   parseAbi,
   zeroAddress,
 } from "viem";
+import { HOME_OMNIBRIDGE, USDC_ON_XDAI, USDC_TRANSMUTER } from "~/data/omnibridge-contracts";
 import { OCTOCASH_FEE_WALLET, OCTOCASH_ROUTE_FEE_PPM, PPM, SETTLER_NATIVE } from "~/data/settler";
 import { SWAP_VENUES } from "~/data/swap-venues";
 import type { QuotedHop } from "./types";
@@ -231,6 +232,56 @@ export function burnAction(
     abi: actionsAbi,
     functionName: "BASIC",
     args: [usdc, PPM, tokenMessenger, 4n, data],
+  });
+}
+
+const transmuterAbi = parseAbi(["function withdraw(uint256 amount)"]);
+const erc677Abi = parseAbi(["function transferAndCall(address to, uint256 value, bytes data) returns (bool)"]);
+const homeMediatorAbi = parseAbi(["function relayTokens(address token, address receiver, uint256 value)"]);
+
+/** Unwraps Settler's USDC.e into the bridge's legacy "USD//C on xDai" through the USDC transmuter (Gnosis). */
+export function transmuterWithdrawAction(usdcE: Address): Hex {
+  // amount is the first argument: byte 4
+  const data = encodeFunctionData({ abi: transmuterAbi, functionName: "withdraw", args: [0n] });
+  return encodeFunctionData({
+    abi: actionsAbi,
+    functionName: "BASIC",
+    args: [usdcE, PPM, USDC_TRANSMUTER, 4n, data],
+  });
+}
+
+/**
+ * Sends Settler's legacy USDC into the home Omnibridge with `transferAndCall`, so `receiver` gets
+ * native USDC on Ethereum. The token is its own target, so Basic.sol approves nothing. The bridge
+ * reads the receiver from the first 20 bytes of the data, so it goes in raw, not ABI-padded.
+ */
+export function omnibridgeUsdcAction(receiver: Address): Hex {
+  // transferAndCall(to, value, data): value after selector(4) + to(32) = byte 36
+  const data = encodeFunctionData({
+    abi: erc677Abi,
+    functionName: "transferAndCall",
+    // Lowercased: viem copies `bytes` verbatim, so a checksummed address would leave mixed-case hex.
+    args: [HOME_OMNIBRIDGE, 0n, receiver.toLowerCase() as Hex],
+  });
+  return encodeFunctionData({
+    abi: actionsAbi,
+    functionName: "BASIC",
+    args: [USDC_ON_XDAI, PPM, USDC_ON_XDAI, 36n, data],
+  });
+}
+
+/** Relays Settler's `token` to `receiver` on Ethereum through the home Omnibridge (approved by Basic.sol). */
+export function omnibridgeRelayAction(token: Address, receiver: Address): Hex {
+  // relayTokens(token, receiver, value): value after selector(4) + token(32) + receiver(32) = byte 68
+  const data = encodeFunctionData({
+    abi: homeMediatorAbi,
+    functionName: "relayTokens",
+    args: [token, receiver, 0n],
+  });
+  return encodeFunctionData({
+    abi: actionsAbi,
+    functionName: "BASIC",
+    args: [token, PPM, HOME_OMNIBRIDGE, 68n, data],
   });
 }
 

@@ -11,6 +11,7 @@ import {
   toHex,
 } from "viem";
 import { describe, expect, test } from "vitest";
+import { HOME_OMNIBRIDGE, USDC_ON_XDAI, USDC_TRANSMUTER } from "~/data/omnibridge-contracts";
 import { OCTOCASH_FEE_WALLET, PPM, SETTLER_NATIVE } from "~/data/settler";
 import {
   allowanceHolderExecCalldata,
@@ -19,8 +20,11 @@ import {
   executeCalldata,
   feeAction,
   hopAction,
+  omnibridgeRelayAction,
+  omnibridgeUsdcAction,
   sweepAction,
   transferFromAction,
+  transmuterWithdrawAction,
   unwrapAction,
   wrapAction,
 } from "./settler-actions";
@@ -312,5 +316,49 @@ describe("settler actions", () => {
 
   test("hopAction requires the chain's Balancer vault for balancer-v2 hops", () => {
     expect(() => hopAction(SETTLER, hop({ venue: "balancer-v2" }), 1n)).toThrow();
+  });
+
+  describe("Omnibridge egress actions (Gnosis)", () => {
+    const USDC_E: Address = "0x2a22f9c3b484c3629090FeED35F17Ff8F88f76F0";
+    const GNO: Address = "0x9C58BAcC331c9aa871AFD802DB6379a98e80CEdb";
+    const RECEIVER: Address = "0x00000000000000000000000000000000000B0b00";
+    const transmuterAbi = parseAbi(["function withdraw(uint256 amount)"]);
+    const erc677Abi = parseAbi(["function transferAndCall(address to, uint256 value, bytes data) returns (bool)"]);
+    const mediatorAbi = parseAbi(["function relayTokens(address token, address receiver, uint256 value)"]);
+    const SENTINEL = 0xdeadbeefn;
+    /** Writes the sentinel where Basic.sol does: `mstore(data + offset + 32)` = calldata byte `offset`. */
+    const patch = (inner: Hex, offset: bigint): Hex => {
+      const start = Number(offset);
+      return `${inner.slice(0, 2 + start * 2)}${pad(toHex(SENTINEL), { size: 32 }).slice(2)}${inner.slice(2 + (start + 32) * 2)}` as Hex;
+    };
+
+    test("transmuterWithdrawAction sells USDC.e into the transmuter and patches withdraw's amount", () => {
+      const [sell, ppm, pool, offset, inner] = decodeBasic(transmuterWithdrawAction(USDC_E));
+      expect([sell, ppm, pool, offset]).toEqual([USDC_E, PPM, USDC_TRANSMUTER, 4n]);
+      expect(decodeFunctionData({ abi: transmuterAbi, data: inner }).args).toEqual([0n]);
+      expect(decodeFunctionData({ abi: transmuterAbi, data: patch(inner, offset) }).args).toEqual([SENTINEL]);
+    });
+
+    test("omnibridgeUsdcAction calls transferAndCall on the token itself (no approval) with the raw 20-byte receiver", () => {
+      const [sell, ppm, pool, offset, inner] = decodeBasic(omnibridgeUsdcAction(RECEIVER));
+      expect([sell, ppm, pool]).toEqual([USDC_ON_XDAI, PPM, USDC_ON_XDAI]);
+      const d = decodeFunctionData({ abi: erc677Abi, data: inner });
+      expect(d.args).toEqual([HOME_OMNIBRIDGE, 0n, RECEIVER.toLowerCase()]);
+      const p = decodeFunctionData({ abi: erc677Abi, data: patch(inner, offset) });
+      expect(p.args).toEqual([HOME_OMNIBRIDGE, SENTINEL, RECEIVER.toLowerCase()]);
+      expect(offset).toBe(36n);
+    });
+
+    test("omnibridgeRelayAction approves the home mediator and patches relayTokens' value", () => {
+      const [sell, ppm, pool, offset, inner] = decodeBasic(omnibridgeRelayAction(GNO, RECEIVER));
+      expect([sell, ppm, pool]).toEqual([GNO, PPM, HOME_OMNIBRIDGE]);
+      expect(decodeFunctionData({ abi: mediatorAbi, data: inner }).args).toEqual([GNO, RECEIVER, 0n]);
+      expect(decodeFunctionData({ abi: mediatorAbi, data: patch(inner, offset) }).args).toEqual([
+        GNO,
+        RECEIVER,
+        SENTINEL,
+      ]);
+      expect(offset).toBe(68n);
+    });
   });
 });
