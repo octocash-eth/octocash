@@ -847,7 +847,7 @@ describe("buildRouteCalls guards", () => {
     await expect(buildRouteCalls(step({ legs: [wethLeg()], settler: recipient }), sender)).rejects.toThrow(
       /pinned Settler/,
     );
-    await expect(buildRouteCalls({ ...step({ legs: [wethLeg()] }), chainId: 100 }, sender)).rejects.toThrow(
+    await expect(buildRouteCalls({ ...step({ legs: [wethLeg()] }), chainId: 56 }, sender)).rejects.toThrow(
       /not routed/,
     );
   });

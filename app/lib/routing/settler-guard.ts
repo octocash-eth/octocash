@@ -1,5 +1,10 @@
-import { type Address, isAddress, parseAbi } from "viem";
-import { PINNED_SETTLER, SETTLER_FEATURE_TAKER_SUBMITTED, SETTLER_REGISTRY } from "~/data/settler";
+import { type Address, type Hex, isAddress, keccak256, parseAbi } from "viem";
+import {
+  PINNED_SETTLER,
+  PINNED_SETTLER_CODEHASH,
+  SETTLER_FEATURE_TAKER_SUBMITTED,
+  SETTLER_REGISTRY,
+} from "~/data/settler";
 import { getPublicClient } from "../public-client";
 
 const registryAbi = parseAbi(["function ownerOf(uint256 tokenId) view returns (address)"]);
@@ -12,7 +17,8 @@ const inFlight = new Map<number, Promise<Address | null>>();
 const epochs = new Map<number, number>();
 
 /**
- * Returns the pinned Settler for `chainId` only when the 0x registry still points at it.
+ * Returns the pinned Settler for `chainId` only when the 0x registry still points at it (or, on a
+ * chain with a pinned code hash, when the deployed bytecode hashes to it).
  * Fails closed: a mismatch, a revert (paused feature), any RPC error or a result that isn't an
  * address yields null. Never rejects.
  */
@@ -39,6 +45,20 @@ export async function getLiveSettler(chainId: number): Promise<Address | null> {
 
 async function readLiveSettler(chainId: number, pinned: Address): Promise<Address | null> {
   const epoch = epochs.get(chainId) ?? 0;
+  const codeHash = PINNED_SETTLER_CODEHASH[chainId];
+  if (codeHash) {
+    // A chain with our own Settler fork (not in the 0x registry): pin the deployed bytecode.
+    let code: unknown;
+    try {
+      code = await getPublicClient(chainId).getCode({ address: pinned });
+    } catch {
+      return null;
+    }
+    if (typeof code !== "string" || code === "0x") return null;
+    const value = keccak256(code as Hex).toLowerCase() === codeHash.toLowerCase() ? pinned : null;
+    if ((epochs.get(chainId) ?? 0) === epoch) cache.set(chainId, { value, expires: Date.now() + TTL_MS });
+    return value;
+  }
   let live: unknown;
   try {
     live = await getPublicClient(chainId).readContract({

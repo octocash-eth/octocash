@@ -1,6 +1,7 @@
 import type { Address, Hex } from "viem";
-import { arbitrum, base, linea, mainnet, optimism, polygon, unichain } from "viem/chains";
+import { arbitrum, base, gnosis, linea, mainnet, optimism, polygon, unichain } from "viem/chains";
 
+import { USDC_ON_XDAI } from "./omnibridge-contracts";
 import { USDC } from "./token-contracts";
 
 export interface CurvePool {
@@ -28,6 +29,7 @@ export interface ChainVenues {
   uniswapV2?: { factory: Address; feeBps: number };
   uniswapV3?: { factory: Address; quoter: Address; forkId: number; feeTiers: number[] };
   pancakeV3?: { factory: Address; quoter: Address; forkId: number; feeTiers: number[] };
+  sushiV3?: { factory: Address; quoter: Address; forkId: number; feeTiers: number[] };
   uniswapV4?: {
     poolManager: Address;
     quoter: Address;
@@ -41,6 +43,7 @@ export interface ChainVenues {
 // Settler fork ids, from 0x-settler `src/core/univ3forks` and `src/core/univ4forks`.
 const UNISWAP_V3_FORK_ID = 0;
 const PANCAKE_V3_FORK_ID = 1;
+const SUSHI_V3_FORK_ID = 2;
 const UNISWAP_V4_FORK_ID = 0;
 
 const UNISWAP_V2_FEE_BPS = 30;
@@ -290,5 +293,73 @@ export const SWAP_VENUES: Record<number, ChainVenues> = {
     },
     pancakeV3,
     curvePools: [],
+  },
+  // Gnosis runs our own Settler fork (see docs/superpowers/specs/2026-12-11-gnosis-settler-design.md).
+  // Uniswap V3 there is an unofficial third-party deployment with the canonical init code hash.
+  [gnosis.id]: {
+    wrappedNative: "0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d",
+    baseTokens: [
+      "0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d",
+      USDC[gnosis.id],
+      USDC_ON_XDAI,
+      "0xaf204776c7245bF4147c2612BF6e5972Ee483701",
+      "0x6A023CCd1ff6F2045C3309768eAd9E68F978f6e1",
+      "0x9C58BAcC331c9aa871AFD802DB6379a98e80CEdb",
+    ],
+    uniswapV3: {
+      factory: "0xe32F7dD7e3f098D518ff19A22d5f028e076489B1",
+      quoter: "0x7E9cB3499A6cee3baBe5c8a3D328EA7FD36578f4",
+      forkId: UNISWAP_V3_FORK_ID,
+      feeTiers: UNISWAP_V3_FEE_TIERS,
+    },
+    sushiV3: {
+      factory: "0xf78031CBCA409F2FB6876BDFDBc1b2df24cF9bEf",
+      quoter: "0xb1E835Dc2785b52265711e17fCCb0fd018226a6e",
+      forkId: SUSHI_V3_FORK_ID,
+      feeTiers: UNISWAP_V3_FEE_TIERS,
+    },
+    curvePools: [
+      {
+        address: "0x7f90122BF0700F9E7e1F688fe926940E8839F353",
+        coins: [
+          "0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d",
+          USDC_ON_XDAI,
+          "0x4ECaBa5870353805a9F068101A40E0f32ed605C6",
+        ],
+        indexType: "int128",
+        label: "Curve x3 (WXDAI/USDC/USDT)",
+      },
+      {
+        address: "0x4a053d86BccCdFB6f85c46B38C5873129212dc1F",
+        coins: [USDC[gnosis.id], "0xaf204776c7245bF4147c2612BF6e5972Ee483701"],
+        indexType: "int128",
+        label: "Curve USDC.e/sDAI",
+      },
+    ],
+    balancerV2: {
+      vault: "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
+      pools: [
+        {
+          poolId: "0x8189c4c96826d016a99986394103dfa9ae41e7ee0002000000000000000000aa",
+          tokens: ["0x9C58BAcC331c9aa871AFD802DB6379a98e80CEdb", "0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d"],
+          label: "Balancer GNO/WXDAI",
+        },
+        {
+          poolId: "0x5dd5b1f3efb9da90281a54af08c0eee1f1d7b500000200000000000000000573",
+          tokens: [USDC[gnosis.id], "0xaf204776c7245bF4147c2612BF6e5972Ee483701"],
+          label: "Balancer USDC.e/sDAI",
+        },
+        {
+          poolId: "0x4d7adc5e362a97b5ba1b02bc0447249ac81e76ad00010000000000000000003e",
+          tokens: [
+            "0x4D7aDC5e362A97B5bA1B02Bc0447249ac81E76ad",
+            "0x6A023CCd1ff6F2045C3309768eAd9E68F978f6e1",
+            "0x8e5bBbb09Ed1ebdE8674Cda39A0c169401db4252",
+            USDC_ON_XDAI,
+          ],
+          label: "Balancer WETH/WBTC/USDC",
+        },
+      ],
+    },
   },
 };

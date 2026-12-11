@@ -1,6 +1,6 @@
 import type { Abi, Address, Hex } from "viem";
 
-export type Venue = "uniswap-v2" | "uniswap-v3" | "pancake-v3" | "uniswap-v4" | "curve" | "balancer-v2";
+export type Venue = "uniswap-v2" | "uniswap-v3" | "pancake-v3" | "sushi-v3" | "uniswap-v4" | "curve" | "balancer-v2";
 
 export interface Hop {
   venue: Venue;

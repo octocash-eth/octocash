@@ -199,7 +199,7 @@ describe("gas-estimation", () => {
   });
 
   describe("estimateOperationsForChainWallet", () => {
-    // Gnosis (100) never routes through Settler, so these see the Delora swap ops.
+    // An unrouted chain (BSC, 56) never routes through Settler, so these see the Delora swap ops.
     const USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
 
     test("source chain with mixed tokens generates approvals + swap + bridge ops", () => {
@@ -208,7 +208,7 @@ describe("gas-estimation", () => {
         { token: zeroAddress, symbol: "ETH", decimals: 18, amount: 1n },
       ];
 
-      const ops = estimateOperationsForChainWallet(tokens, 100, 8453, USDC);
+      const ops = estimateOperationsForChainWallet(tokens, 56, 8453, USDC);
 
       expect(ops).toContain("erc20-approval");
       // One single-input swap per token (WETH + native).
@@ -222,7 +222,7 @@ describe("gas-estimation", () => {
         { token: "0x1111111111111111111111111111111111111111" as Address, symbol: "WETH", decimals: 18, amount: 1n },
       ];
 
-      const ops = estimateOperationsForChainWallet(tokens, 100, 100, USDC);
+      const ops = estimateOperationsForChainWallet(tokens, 56, 56, USDC);
 
       expect(ops).toContain("erc20-approval");
       expect(ops).toContain("swap");
@@ -233,7 +233,7 @@ describe("gas-estimation", () => {
     test("single native token on source chain generates swap + bridge ops", () => {
       const tokens = [{ token: zeroAddress, symbol: "ETH", decimals: 18, amount: 1n }];
 
-      const ops = estimateOperationsForChainWallet(tokens, 100, 8453, USDC);
+      const ops = estimateOperationsForChainWallet(tokens, 56, 8453, USDC);
 
       expect(ops).toContain("swap");
       expect(ops).not.toContain("erc20-approval");
@@ -255,10 +255,10 @@ describe("gas-estimation", () => {
       expect(routed).not.toContain("swap");
       expect(routed).toContain("erc20-approval");
       expect(routed).toContain("cctp-burn");
-      // Gnosis never routes through Settler: Delora swaps only.
-      const gnosisOps = estimateOperationsForChainWallet(tokens, 100, 100, USDC);
-      expect(gnosisOps.filter((op) => op === "swap")).toHaveLength(2);
-      expect(gnosisOps).not.toContain("settler-route");
+      // An unrouted chain never routes through Settler: Delora swaps only.
+      const unroutedOps = estimateOperationsForChainWallet(tokens, 56, 56, USDC);
+      expect(unroutedOps.filter((op) => op === "swap")).toHaveLength(2);
+      expect(unroutedOps).not.toContain("settler-route");
     });
   });
 

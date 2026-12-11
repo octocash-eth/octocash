@@ -172,6 +172,7 @@ export function hopAction(settler: Address, hop: QuotedHop, minOut: bigint, chai
       return v2Action(settler, hop, minOut);
     case "uniswap-v3":
     case "pancake-v3":
+    case "sushi-v3":
       return v3Action(settler, hop, minOut);
     case "uniswap-v4":
       return v4Action(settler, hop, minOut);

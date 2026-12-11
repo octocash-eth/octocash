@@ -156,6 +156,7 @@ const VENUE_NAMES: Record<Venue, string> = {
   "uniswap-v2": "Uniswap V2",
   "uniswap-v3": "Uniswap V3",
   "pancake-v3": "PancakeSwap V3",
+  "sushi-v3": "SushiSwap V3",
   "uniswap-v4": "Uniswap V4",
   curve: "Curve",
   "balancer-v2": "Balancer V2",

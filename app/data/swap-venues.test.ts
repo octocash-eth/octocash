@@ -1,8 +1,10 @@
 import { getAddress, isAddress } from "viem";
 import { describe, expect, it } from "vitest";
 
+import { USDC_ON_XDAI } from "./omnibridge-contracts";
 import * as settler from "./settler";
 import { SWAP_VENUES } from "./swap-venues";
+import { USDC } from "./token-contracts";
 
 /** Recursively collect every string that looks like an address. */
 function collectAddresses(value: unknown, out: string[] = []): string[] {
@@ -22,7 +24,7 @@ describe("settler and swap venue data", () => {
       .map(Number)
       .sort((a, b) => a - b);
     expect(venueChains).toEqual([...settler.SETTLER_ROUTE_CHAINS].sort((a, b) => a - b));
-    expect(settler.SETTLER_ROUTE_CHAINS).not.toContain(100);
+    expect(settler.SETTLER_ROUTE_CHAINS).toContain(100);
   });
 
   it("every address is checksummed", () => {
@@ -48,10 +50,26 @@ describe("settler and swap venue data", () => {
     expect(aave).toBeUndefined();
   });
 
-  it("PINNED_SETTLER has an entry for every route chain", () => {
+  it("PINNED_SETTLER has an entry for every route chain except Gnosis (pinned later)", () => {
     for (const chainId of settler.SETTLER_ROUTE_CHAINS) {
+      if (chainId === 100) continue;
       expect(settler.PINNED_SETTLER[chainId]).toBeDefined();
     }
+  });
+
+  it("gnosis venues", () => {
+    const v = SWAP_VENUES[100];
+    expect(v.wrappedNative).toBe("0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d");
+    expect(v.baseTokens).toContain(USDC[100]);
+    expect(v.baseTokens).toContain(USDC_ON_XDAI);
+    expect(v.uniswapV2).toBeUndefined();
+    expect(v.uniswapV3?.forkId).toBe(0);
+    expect(v.sushiV3?.forkId).toBe(2);
+    expect(v.sushiV3?.feeTiers).toEqual([100, 500, 3000, 10000]);
+    expect(v.balancerV2?.vault).toBe("0xBA12222222228d8Ba445958a75a0704d566BF2C8");
+    expect(v.balancerV2?.pools).toHaveLength(3);
+    expect(v.curvePools).toHaveLength(2);
+    for (const address of collectAddresses(v)) expect(getAddress(address)).toBe(address);
   });
 
   it("expresses the Octocash fee consistently in ppm", () => {

@@ -222,6 +222,7 @@ export async function quoteLegs(chainId: number, legs: Leg[], blockNumber: bigin
     const v3Like = [
       { venue: "uniswap-v3" as const, cfg: venues.uniswapV3, exists: index.v3 },
       { venue: "pancake-v3" as const, cfg: venues.pancakeV3, exists: index.pancake },
+      { venue: "sushi-v3" as const, cfg: venues.sushiV3, exists: index.sushi },
     ];
     for (const { venue, cfg, exists } of v3Like) {
       if (!cfg) continue;

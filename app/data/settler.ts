@@ -1,5 +1,5 @@
-import type { Address } from "viem";
-import { arbitrum, base, linea, mainnet, optimism, polygon, unichain } from "viem/chains";
+import type { Address, Hex } from "viem";
+import { arbitrum, base, gnosis, linea, mainnet, optimism, polygon, unichain } from "viem/chains";
 
 /** 0x Settler registry; resolves the current Settler instance per chain and feature. */
 export const SETTLER_REGISTRY: Address = "0x00000000000004533Fe15556B1E086BB1A72cEae";
@@ -21,6 +21,12 @@ export const PINNED_SETTLER: Record<number, Address> = {
   [linea.id]: "0xceaCa4a97C22bB41323c068c4bf0C5bAde2DCC48",
 };
 
+/**
+ * Code hashes for chains whose Settler is not in the 0x registry (the Gnosis fork). The guard pins
+ * the deployed bytecode instead of reading the registry. Filled in when the fork is deployed.
+ */
+export const PINNED_SETTLER_CODEHASH: Record<number, Hex> = {};
+
 /** Native-coin sentinel used inside Settler. */
 export const SETTLER_NATIVE: Address = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE";
 
@@ -32,7 +38,7 @@ export const OCTOCASH_ROUTE_FEE_PPM = 1_000n;
 
 export const OCTOCASH_FEE_WALLET: Address = "0x6b3CffBfBeba292b1E588DA438d5D172Ee89387D";
 
-/** Chains where Octocash builds its own Settler routes. Gnosis is never routed through Settler. */
+/** Chains where Octocash builds its own Settler routes. Gnosis uses our own Settler fork, pinned by code hash. */
 export const SETTLER_ROUTE_CHAINS: readonly number[] = [
   mainnet.id,
   optimism.id,
@@ -41,4 +47,5 @@ export const SETTLER_ROUTE_CHAINS: readonly number[] = [
   polygon.id,
   unichain.id,
   linea.id,
+  gnosis.id,
 ];

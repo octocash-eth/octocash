@@ -11,6 +11,7 @@ export interface PoolIndex {
   v2(a: Address, b: Address): Address | null;
   v3(a: Address, b: Address, fee: number): boolean;
   pancake(a: Address, b: Address, fee: number): boolean;
+  sushi(a: Address, b: Address, fee: number): boolean;
   /**
    * False only for a hookless V4 pool known to be uninitialized (its quote can only revert). A pool
    * whose lookup failed counts as possibly initialized, so it is still quoted. `a`/`b` are the
@@ -130,7 +131,7 @@ export async function existingPools(
   if (venues) {
     for (const [a, b] of pairs) {
       if (venues.uniswapV2) want(venues.uniswapV2.factory, a, b, 0, "v2");
-      for (const v3 of [venues.uniswapV3, venues.pancakeV3]) {
+      for (const v3 of [venues.uniswapV3, venues.pancakeV3, venues.sushiV3]) {
         if (!v3) continue;
         for (const fee of v3.feeTiers) want(v3.factory, a, b, fee, "v3");
       }
@@ -230,6 +231,7 @@ export async function existingPools(
     v2: (a, b) => poolAt(venues?.uniswapV2?.factory, a, b, 0),
     v3: (a, b, fee) => poolAt(venues?.uniswapV3?.factory, a, b, fee) !== null,
     pancake: (a, b, fee) => poolAt(venues?.pancakeV3?.factory, a, b, fee) !== null,
+    sushi: (a, b, fee) => poolAt(venues?.sushiV3?.factory, a, b, fee) !== null,
     v4: (a, b, fee, tickSpacing) => {
       const manager = venues?.uniswapV4?.poolManager;
       if (!manager) return false;

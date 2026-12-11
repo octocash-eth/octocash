@@ -340,9 +340,11 @@ describe("planConsolidation with own Settler routes", () => {
     expect(bridge.outputToken.amount).toBe(3_500_000n - BRIDGE_FEE);
   });
 
-  test("Gnosis sources keep their existing steps", async () => {
+  test("Gnosis sources keep their existing steps while no Settler is pinned there", async () => {
     deloraOut.set(WBTC_GNOSIS.toLowerCase(), 50_000_000n);
-    ownOut.set(WBTC_GNOSIS.toLowerCase(), 60_000_000n);
+    vi.mocked(getOwnQuote).mockRejectedValue(
+      Object.assign(new Error("Settler on chain 100 unavailable"), { name: "SettlerUnavailableError" }),
+    );
     vi.mocked(getSwapQuote).mockImplementation(async (input, output) => {
       const amount = deloraOut.get((Array.isArray(input) ? input[0] : input).token.toLowerCase());
       if (amount === undefined) throw new Error("NO_AVAILABLE_QUOTES");
@@ -363,7 +365,6 @@ describe("planConsolidation with own Settler routes", () => {
         "gnosis-claim",
       ]
     `);
-    expect(getOwnQuote).not.toHaveBeenCalled();
   });
 
   test("existing USDC on an EOA chain still gets a plain bridge step", async () => {

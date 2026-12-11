@@ -263,7 +263,7 @@ function legSwapActions(settler: Address, leg: PreparedLeg, wrappedNative: Addre
 }
 
 /** Venues that walk ticks and can stop at the price bound with input left unsold. */
-const TICK_WALKING: ReadonlySet<QuotedHop["venue"]> = new Set(["uniswap-v3", "pancake-v3", "uniswap-v4"]);
+const TICK_WALKING: ReadonlySet<QuotedHop["venue"]> = new Set(["uniswap-v3", "pancake-v3", "sushi-v3", "uniswap-v4"]);
 
 /**
  * Tokens to sweep back to the sender after the swaps: for every leg with a tick-walking hop, the
