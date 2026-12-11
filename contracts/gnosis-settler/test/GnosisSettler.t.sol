@@ -40,6 +40,15 @@ contract GnosisSettlerTest is Test {
     address constant USDC_TRANSMUTER = 0x0392A2F5Ac47388945D8c84212469F545fAE52B2;
     address constant HOME_OMNIBRIDGE = 0xf6A78083ca3e2a662D6dd1703c939c8aCE2e268d;
     address constant HOME_AMB = 0x75Df5AF045d91108662D8080fD1FEFAd6aA0bb59;
+    address constant FOREIGN_OMNIBRIDGE = 0x88ad09518695c6c3712AC10a214bE5109a655671;
+
+    // Ethereum counterparts of the bridged Gnosis tokens
+    address constant MAINNET_USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
+    address constant MAINNET_GNO = 0x6810e776880C02933D47DB1b9fc05908e5386b96;
+
+    // Foreign mediator call for tokens native to Ethereum
+    bytes4 constant HANDLE_NATIVE_TOKENS = bytes4(keccak256("handleNativeTokens(address,address,uint256)"));
+    uint256 constant USDC_MIN_BRIDGED = 98e6;
 
     // app/data/settler.ts
     address constant FEE_WALLET = 0x6b3CffBfBeba292b1E588DA438d5D172Ee89387D;
@@ -115,44 +124,31 @@ contract GnosisSettlerTest is Test {
     }
 
     function test_swapFeeTransmuteRelay_usdc() public {
-        uint256 amountIn = 100e18;
-        uint256 minBridged = 98e6;
-        deal(address(WXDAI), taker, amountIn);
         uint256 feeBefore = USDC_E.balanceOf(FEE_WALLET);
 
-        bytes[] memory actions = new bytes[](5);
-        actions[0] = _transferFrom(WXDAI, amountIn);
-        actions[1] = _v3(address(settler), WXDAI, UNISWAP_V3, 100, USDC_E, minBridged);
-        actions[2] = abi.encodeCall(
-            ISettlerActions.BASIC,
-            (address(USDC_E), FEE_PPM, address(USDC_E), 36, abi.encodeCall(IERC20.transfer, (FEE_WALLET, 0)))
-        );
-        actions[3] = abi.encodeCall(
-            ISettlerActions.BASIC, (address(USDC_E), PPM, USDC_TRANSMUTER, 4, abi.encodeCall(ITransmuter.withdraw, (0)))
-        );
-        actions[4] = abi.encodeCall(
-            ISettlerActions.BASIC,
-            (
-                address(USDC_ON_XDAI),
-                PPM,
-                address(USDC_ON_XDAI),
-                36,
-                abi.encodeCall(IERC677.transferAndCall, (HOME_OMNIBRIDGE, 0, abi.encodePacked(receiver)))
-            )
-        );
+        Vm.Log[] memory logs = _swapFeeTransmuteRelay(abi.encodePacked(receiver));
 
-        vm.recordLogs();
-        _exec(WXDAI, amountIn, actions, ISettlerBase.AllowedSlippage(payable(address(0)), IERC20(address(0)), 0));
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-
-        assertEq(_count(logs, HOME_AMB, USER_REQUEST_FOR_SIGNATURE), 1, "one AMB message");
         (address token, uint256 value) = _bridged(logs);
         assertEq(token, address(USDC_ON_XDAI), "bridged token");
-        assertGe(value, minBridged, "bridged at least the minimum");
+        assertGe(value, USDC_MIN_BRIDGED, "bridged at least the minimum");
+        _assertMediatorCall(logs, MAINNET_USDC, receiver, value);
         assertGt(USDC_E.balanceOf(FEE_WALLET), feeBefore, "fee paid");
         _assertDust(WXDAI);
         _assertDust(USDC_E);
         _assertDust(USDC_ON_XDAI);
+    }
+
+    /// The Omnibridge reads the receiver from the first 20 bytes of `transferAndCall` data, so an
+    /// ABI-encoded (left-padded) receiver bridges to a different address.
+    function test_swapFeeTransmuteRelay_abiEncodedReceiver_misroutes() public {
+        Vm.Log[] memory logs = _swapFeeTransmuteRelay(abi.encode(receiver));
+
+        (, uint256 value) = _bridged(logs);
+        (, address token, address recipient, uint256 amount) = _mediatorCall(logs);
+        assertEq(token, MAINNET_USDC, "mainnet token");
+        assertEq(amount, value, "mediator value");
+        assertTrue(recipient != receiver, "padded receiver is not the receiver");
+        assertEq(recipient, address(bytes20(abi.encode(receiver))), "first 20 bytes of the data");
     }
 
     function test_relayTokens_directTwin() public {
@@ -176,11 +172,11 @@ contract GnosisSettlerTest is Test {
         _exec(GNO, amountIn, actions, ISettlerBase.AllowedSlippage(payable(address(0)), IERC20(address(0)), 0));
         Vm.Log[] memory logs = vm.getRecordedLogs();
 
-        assertEq(_count(logs, HOME_AMB, USER_REQUEST_FOR_SIGNATURE), 1, "one AMB message");
         (address token, uint256 value) = _bridged(logs);
         assertEq(token, address(GNO), "bridged token");
         // Settler keeps 1 wei of every token it spends (SafeTransferLib.fastSpendableBalance).
         assertEq(value, amountIn - 1, "bridged all but the kept wei");
+        _assertMediatorCall(logs, MAINNET_GNO, receiver, value);
         _assertDust(GNO);
     }
 
@@ -204,6 +200,77 @@ contract GnosisSettlerTest is Test {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /// WXDAI -> USDC.e (Uniswap V3), Octocash fee, USDC.e -> legacy USDC (transmuter), then
+    /// `transferAndCall` into the Omnibridge with `receiverData`.
+    function _swapFeeTransmuteRelay(bytes memory receiverData) internal returns (Vm.Log[] memory logs) {
+        uint256 amountIn = 100e18;
+        deal(address(WXDAI), taker, amountIn);
+
+        bytes[] memory actions = new bytes[](5);
+        actions[0] = _transferFrom(WXDAI, amountIn);
+        actions[1] = _v3(address(settler), WXDAI, UNISWAP_V3, 100, USDC_E, USDC_MIN_BRIDGED);
+        actions[2] = abi.encodeCall(
+            ISettlerActions.BASIC,
+            (address(USDC_E), FEE_PPM, address(USDC_E), 36, abi.encodeCall(IERC20.transfer, (FEE_WALLET, 0)))
+        );
+        actions[3] = abi.encodeCall(
+            ISettlerActions.BASIC, (address(USDC_E), PPM, USDC_TRANSMUTER, 4, abi.encodeCall(ITransmuter.withdraw, (0)))
+        );
+        actions[4] = abi.encodeCall(
+            ISettlerActions.BASIC,
+            (
+                address(USDC_ON_XDAI),
+                PPM,
+                address(USDC_ON_XDAI),
+                36,
+                abi.encodeCall(IERC677.transferAndCall, (HOME_OMNIBRIDGE, 0, receiverData))
+            )
+        );
+
+        vm.recordLogs();
+        _exec(WXDAI, amountIn, actions, ISettlerBase.AllowedSlippage(payable(address(0)), IERC20(address(0)), 0));
+        logs = vm.getRecordedLogs();
+    }
+
+    /// Decodes the single AMB request to Ethereum and returns the call the foreign mediator will
+    /// execute. AMB v2 layout: messageId(32) | sender(20) | executor(20) | gasLimit(4)
+    /// | sourceChainIdLength(1) | destinationChainIdLength(1) | dataType(1) | sourceChainId
+    /// | destinationChainId | data.
+    function _mediatorCall(Vm.Log[] memory logs)
+        internal
+        pure
+        returns (bytes4 selector, address token, address recipient, uint256 value)
+    {
+        assertEq(_count(logs, HOME_AMB, USER_REQUEST_FOR_SIGNATURE), 1, "one AMB message");
+        bytes memory encoded;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter == HOME_AMB && logs[i].topics[0] == USER_REQUEST_FOR_SIGNATURE) {
+                encoded = abi.decode(logs[i].data, (bytes));
+            }
+        }
+        assertEq(address(bytes20(_slice(encoded, 32, 20))), HOME_OMNIBRIDGE, "AMB sender");
+        assertEq(address(bytes20(_slice(encoded, 52, 20))), FOREIGN_OMNIBRIDGE, "AMB executor");
+        uint256 dataAt = 79 + uint8(encoded[76]) + uint8(encoded[77]);
+        bytes memory data = _slice(encoded, dataAt, encoded.length - dataAt);
+        selector = bytes4(data);
+        (token, recipient, value) = abi.decode(_slice(data, 4, data.length - 4), (address, address, uint256));
+    }
+
+    function _assertMediatorCall(Vm.Log[] memory logs, address token, address recipient, uint256 value) internal pure {
+        (bytes4 selector, address gotToken, address gotRecipient, uint256 gotValue) = _mediatorCall(logs);
+        assertEq(selector, HANDLE_NATIVE_TOKENS, "mediator call is handleNativeTokens");
+        assertEq(gotToken, token, "mainnet token");
+        assertEq(gotRecipient, recipient, "recipient on Ethereum");
+        assertEq(gotValue, value, "mediator value");
+    }
+
+    function _slice(bytes memory b, uint256 start, uint256 len) internal pure returns (bytes memory out) {
+        out = new bytes(len);
+        for (uint256 i; i < len; ++i) {
+            out[i] = b[start + i];
+        }
+    }
 
     function _transferFrom(IERC20 token, uint256 amount) internal view returns (bytes memory) {
         return abi.encodeCall(
