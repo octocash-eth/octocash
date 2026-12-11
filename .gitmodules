@@ -1,0 +1,3 @@
+[submodule "contracts/gnosis-settler/lib/0x-settler"]
+	path = contracts/gnosis-settler/lib/0x-settler
+	url = https://github.com/octocash-eth/0x-settler

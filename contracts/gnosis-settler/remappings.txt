@@ -1,0 +1,9 @@
+@solmate/=lib/0x-settler/lib/solmate/src/
+@permit2/=lib/0x-settler/lib/permit2/src/
+@forge-std/=lib/0x-settler/lib/forge-std/src/
+@forge-gas-snapshot/=lib/0x-settler/lib/forge-gas-snapshot/src/
+@uniswapv4/=lib/0x-settler/lib/v4-core/src/
+forge-std/=lib/0x-settler/lib/forge-std/src/
+lib/0x-settler/lib/permit2/:forge-std/=lib/0x-settler/lib/forge-std/src/
+solmate/=lib/0x-settler/lib/solmate/
+openzeppelin-contracts=lib/0x-settler/lib/openzeppelin-contracts/contracts
