@@ -175,6 +175,16 @@ describe("getLiveSettler on Gnosis (code-hash pin)", () => {
     expect(getCode).not.toHaveBeenCalled();
   });
 
+  test("gnosis: a pinned address without a code hash fails closed, never falling back to the registry", async () => {
+    delete PINNED_SETTLER_CODEHASH[GNOSIS];
+    // The registry on Gnosis resolves to 0x's basis-points Settler: agreeing with it must not pass.
+    readContract.mockResolvedValue(ADDR);
+    getCode.mockResolvedValue(CODE);
+    expect(await getLiveSettler(GNOSIS)).toBeNull();
+    expect(readContract).not.toHaveBeenCalled();
+    expect(getCode).not.toHaveBeenCalled();
+  });
+
   test("gnosis: null on an RPC error, not cached; a match is cached", async () => {
     getCode.mockRejectedValueOnce(new Error("rpc down"));
     expect(await getLiveSettler(GNOSIS)).toBeNull();

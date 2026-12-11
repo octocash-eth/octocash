@@ -2,6 +2,7 @@ import { type Address, type Hex, isAddress, keccak256, parseAbi } from "viem";
 import {
   PINNED_SETTLER,
   PINNED_SETTLER_CODEHASH,
+  SETTLER_CODEHASH_REQUIRED,
   SETTLER_FEATURE_TAKER_SUBMITTED,
   SETTLER_REGISTRY,
 } from "~/data/settler";
@@ -19,12 +20,14 @@ const epochs = new Map<number, number>();
 /**
  * Returns the pinned Settler for `chainId` only when the 0x registry still points at it (or, on a
  * chain with a pinned code hash, when the deployed bytecode hashes to it).
- * Fails closed: a mismatch, a revert (paused feature), any RPC error or a result that isn't an
- * address yields null. Never rejects.
+ * Fails closed: a mismatch, a revert (paused feature), any RPC error, a result that isn't an
+ * address, or a pinned address without a code hash on a chain that requires one
+ * ({@link SETTLER_CODEHASH_REQUIRED}) yields null. Never rejects.
  */
 export async function getLiveSettler(chainId: number): Promise<Address | null> {
   const pinned = PINNED_SETTLER[chainId];
   if (!pinned) return null;
+  if (SETTLER_CODEHASH_REQUIRED.has(chainId) && !PINNED_SETTLER_CODEHASH[chainId]) return null;
 
   const hit = cache.get(chainId);
   if (hit && hit.expires > Date.now()) return hit.value;

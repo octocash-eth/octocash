@@ -27,6 +27,12 @@ export const PINNED_SETTLER: Record<number, Address> = {
  */
 export const PINNED_SETTLER_CODEHASH: Record<number, Hex> = {};
 
+/**
+ * Chains whose Settler must be pinned by code hash. On Gnosis the 0x registry still resolves to
+ * 0x's abandoned basis-points Settler, so a registry check there would accept the wrong release.
+ */
+export const SETTLER_CODEHASH_REQUIRED: ReadonlySet<number> = new Set([gnosis.id]);
+
 /** Native-coin sentinel used inside Settler. */
 export const SETTLER_NATIVE: Address = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE";
 
