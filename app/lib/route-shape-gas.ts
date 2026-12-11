@@ -38,8 +38,9 @@ const omnibridgeRelayGas = (bridgedToken: Address | undefined) =>
 
 /**
  * Builds the `gasBudget(shape, races)` callback for `chooseGroupShape`, in
- * source-chain gas units. `atomicAccount` (Safe or atomic smart wallet) runs a mixed group's own
- * winners as one atomic route step, so they cost transfers instead of approvals. On an Omnibridge
+ * source-chain gas units. `atomicAccount` (Safe or atomic smart wallet) runs a mixed or
+ * swap-then-bridge group's own winners as one atomic route step, so they cost transfers instead of
+ * approvals. On an Omnibridge
  * leg the relaying shapes relay inside the route, and the others pay the `gnosis-bridge` step's
  * approval and relays; `bridgedToken` is the token the Omnibridge carries.
  */
@@ -67,7 +68,10 @@ export function routeShapeGasBudget(input: {
       case "per-token-burn":
         return sum(races, (r) => approvals(r) + ownGas(r) + inRouteBridge());
       case "swap-then-bridge":
-        return sum(races, (r) => approvals(r) + ownGas(r)) + bridgeStep();
+        return (
+          sum(races, (r) => ownGas(r) + (atomicAccount ? (isErc20(r) ? ATOMIC_TRANSFER_GAS : 0n) : approvals(r))) +
+          bridgeStep()
+        );
       case "mixed":
         return (
           sum(races, (r) => {

@@ -1411,7 +1411,9 @@ async function createStepsFromQuotes(
   artifacts: PlanArtifacts,
   log: (...args: unknown[]) => void,
 ): Promise<TokenAmount[]> {
-  const atomicShape = shape === "atomic" || (shape === "mixed" && atomicAccount);
+  // An atomic account reaches swap-then-bridge only on an Omnibridge leg (a held twin or a relay
+  // below the minimum): its own winners still share one atomic payout step, as in mixed.
+  const atomicShape = shape === "atomic" || ((shape === "mixed" || shape === "swap-then-bridge") && atomicAccount);
   const ownQuoted = quoted.filter((q) => q.provider === "own");
   const units: RouteUnit[] = atomicShape
     ? splitConflictingLegs(ownQuoted, log).map((entries) => ({

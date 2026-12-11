@@ -2,7 +2,7 @@ import { type Address, zeroAddress } from "viem";
 import { describe, expect, it } from "vitest";
 import { USDC_ON_XDAI } from "~/data/omnibridge-contracts";
 import { GAS_BUDGETS } from "./gas-estimation";
-import { routeShapeDestinationGas, routeShapeGasBudget } from "./route-shape-gas";
+import { ATOMIC_TRANSFER_GAS, routeShapeDestinationGas, routeShapeGasBudget } from "./route-shape-gas";
 import { SETTLER_BURN_OVERHEAD_GAS, SETTLER_OVERHEAD_GAS } from "./routing/search";
 import type { TokenRace } from "./swap-race";
 
@@ -82,6 +82,16 @@ describe("omnibridge budgets", () => {
     );
     const mixed = [race(ERC20, 150_000n, 300_000n, 10n, 20n), race(zeroAddress, 120_000n, 300_000n)];
     expect(budgets(TWIN)("mixed", mixed)).toBe(65_000n + 300_000n + 120_000n + approval + relay);
+  });
+
+  it("swap-then-bridge on an atomic account: own winners in one atomic payout step pay transfers", () => {
+    const atomic = routeShapeGasBudget({
+      bridge: "omnibridge",
+      bridgedToken: TWIN,
+      gasCostInOut: free,
+      atomicAccount: true,
+    });
+    expect(atomic("swap-then-bridge", races)).toBe(150_000n + ATOMIC_TRANSFER_GAS + 120_000n + approval + relay);
   });
 
   it("destination gas is zero for every shape: each wallet sends one message", () => {

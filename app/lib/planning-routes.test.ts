@@ -298,6 +298,30 @@ describe("planConsolidation with own Settler routes", () => {
     expect(bridge.outputToken.amount).toBe(6_000_000n - BRIDGE_FEE);
   });
 
+  test("Safe with three tokens bridging to Ethereum stays one atomic burn step where an EOA would swap then bridge", async () => {
+    ownOut.set(TOKEN_A, 1_000_000n).set(TOKEN_B, 2_000_000n).set(TOKEN_C, 3_000_000n);
+
+    const steps = await planConsolidation(
+      [
+        erc20(TOKEN_A, 10n ** 18n, 10, SAFE, "AAA"),
+        erc20(TOKEN_B, 10n ** 18n, 10, SAFE, "BBB"),
+        erc20(TOKEN_C, 10n ** 18n, 10, SAFE, "CCC"),
+      ],
+      usdcSpec(USDC_ETHEREUM, 1, WALLET),
+      [WALLET, OWNER, SAFE],
+      undefined,
+      safeAccounts([10, 1]),
+    );
+
+    const routes = steps.filter((s) => s.type === "route");
+    expect(routes).toHaveLength(1);
+    expect(steps.some((s) => s.type === "bridge")).toBe(false);
+    expect(routes[0].route).toMatchObject({
+      mode: "atomic",
+      ending: { kind: "burn", destinationChainId: 1, mintRecipient: SAFE },
+    });
+  });
+
   test("Safe on Optimism creates one atomic route step with all legs", async () => {
     ownOut.set(TOKEN_A, 1_000_000n).set(TOKEN_B, 2_000_000n);
     deloraOut.set(TOKEN_A, 900_000n).set(TOKEN_B, 1_900_000n);
@@ -1023,6 +1047,29 @@ describe("planConsolidation on Gnosis exits", () => {
 
     expect(steps.filter((s) => s.type === "gnosis-bridge")).toHaveLength(1);
     expect(steps.filter((s) => s.route?.ending.kind === "omnibridge")).toHaveLength(0);
+    // One atomic payout step (one Safe proposal), not one allowance-holder step per token.
+    const routes = steps.filter((s) => s.type === "route");
+    expect(routes).toHaveLength(1);
+    expect(routes[0].route).toMatchObject({ mode: "atomic", ending: { kind: "payout", recipient: SAFE } });
+    expect(routes[0].route?.legs.map((l) => l.input.token)).toEqual([TOKEN_A, TOKEN_B]);
+  });
+
+  test("gnosis egress, Safe relay below the Omnibridge minimum: one atomic payout step plus one gnosis-bridge", async () => {
+    ownOut.set(TOKEN_A, 2_000_000n).set(TOKEN_B, 3_000_000n);
+    vi.mocked(getOmnibridgeMinPerTx).mockResolvedValue(5_000_001n);
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, SAFE, "AAA"), gnosisErc20(TOKEN_B, SAFE, "BBB")],
+      USDC_MAINNET,
+      [WALLET, OWNER, SAFE],
+      undefined,
+      safeAccounts([100, 1]),
+    );
+
+    expect(steps.map((s) => s.type)).toEqual(["route", "gnosis-bridge", "gnosis-wait", "gnosis-claim", "transfer"]);
+    const [route, bridge] = steps;
+    expect(route.route).toMatchObject({ mode: "atomic", ending: { kind: "payout", recipient: SAFE } });
+    expect(bridge.inputTokens.map((t) => t.provenance)).toEqual([route.id]);
   });
 
   test("gnosis egress, single-token EOA below the Omnibridge minimum per tx: not relaying", async () => {
