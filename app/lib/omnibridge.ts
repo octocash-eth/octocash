@@ -117,7 +117,7 @@ const foreignAmbAbi = parseAbi([
   "function executeSignatures(bytes data, bytes signatures) external",
 ]);
 
-const omnibridgeInitiatedAbi = parseAbi([
+export const omnibridgeInitiatedAbi = parseAbi([
   "event TokensBridgingInitiated(address indexed token, address indexed sender, uint256 value, bytes32 indexed messageId)",
 ]);
 

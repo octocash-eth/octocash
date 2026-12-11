@@ -55,6 +55,7 @@ vi.mock("~/data/supported-chains", () => ({
   },
 }));
 
+import { USDC_ON_XDAI } from "~/data/omnibridge-contracts";
 import { getPublicClient } from "./public-client";
 
 const mockGetPublicClient = vi.mocked(getPublicClient);
@@ -71,9 +72,10 @@ import {
   fetchFastFees,
   formatGasCostNative,
   getNativeSymbol,
+  routeStepOperations,
   simulateRouteSteps,
 } from "./gas-estimation";
-import type { TokenAmount, TransactionStep } from "./types";
+import type { RouteStepData, TokenAmount, TransactionStep } from "./types";
 
 beforeEach(() => {
   // Reset to default mock behavior between tests so per-test overrides
@@ -793,6 +795,18 @@ describe("gas-estimation", () => {
       inputTokens: legs.map((l) => l.input) as [TokenAmount, ...TokenAmount[]],
       outputToken: baseToken({ amount: 2_997_000_000n }),
       route: { mode, settler: SETTLER, legs, outputToken: USDC, ending: { kind: "payout", recipient: WALLET } },
+    });
+
+    test("routeStepOperations adds two relays for a USDC omnibridge route, one for a twin", () => {
+      const base = routeStep("allowance-holder", [leg(WETH, 10n ** 18n, 3_000_000_000n)]);
+      const withEnding = (bridgedToken: Address): TransactionStep => ({
+        ...base,
+        route: { ...(base.route as RouteStepData), ending: { kind: "omnibridge", receiver: WALLET, bridgedToken } },
+      });
+      const usdc = routeStepOperations(withEnding(USDC_ON_XDAI));
+      expect(usdc.filter((op) => op === "omnibridge-relay")).toHaveLength(2);
+      expect(usdc).toContain("settler-route");
+      expect(routeStepOperations(withEnding(DAI)).filter((op) => op === "omnibridge-relay")).toHaveLength(1);
     });
 
     test("route step sim ops follow mode", async () => {
