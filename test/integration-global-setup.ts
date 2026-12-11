@@ -2,12 +2,12 @@ import { Instance, Server } from 'prool'
 import { createPublicClient, createTestClient, http, type Address, type Chain } from 'viem';
 import { mnemonicToAccount } from 'viem/accounts';
 import { loadEnv } from 'vite';
-import { arbitrum, base, linea, mainnet, optimism, polygon, unichain } from 'viem/chains';
+import { arbitrum, base, gnosis, linea, mainnet, optimism, polygon, unichain } from 'viem/chains';
 
 const basePort = 8545;
 
 /** Every chain a test can fork. The global setup forks the first three; files start the rest. */
-const forkChains: Chain[] = [mainnet, optimism, base, arbitrum, polygon, unichain, linea];
+const forkChains: Chain[] = [mainnet, optimism, base, arbitrum, polygon, unichain, linea, gnosis];
 const drpcSlugs: Record<number, string> = {
   [mainnet.id]: 'ethereum',
   [optimism.id]: 'optimism',
@@ -16,6 +16,7 @@ const drpcSlugs: Record<number, string> = {
   [polygon.id]: 'polygon',
   [unichain.id]: 'unichain',
   [linea.id]: 'linea',
+  [gnosis.id]: 'gnosis',
 };
 
 /** A fork's port: basePort + chainId, folded below 65536 for large chain ids (Linea 59144). */
@@ -57,7 +58,7 @@ function forkServer(chainId: number, forkBlockNumber: number) {
 }
 
 /**
- * Starts forks of chains the global setup doesn't fork (Arbitrum, Polygon, Unichain, Linea), for
+ * Starts forks of chains the global setup doesn't fork (Arbitrum, Polygon, Unichain, Linea, Gnosis), for
  * the one test file that needs them, and returns their stop function. Integration files run one
  * at a time (`fileParallelism: false`), so the ports are free.
  */
