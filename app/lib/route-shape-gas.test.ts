@@ -1,5 +1,7 @@
 import { type Address, zeroAddress } from "viem";
 import { describe, expect, it } from "vitest";
+import { USDC_ON_XDAI } from "~/data/omnibridge-contracts";
+import { GAS_BUDGETS } from "./gas-estimation";
 import { routeShapeDestinationGas, routeShapeGasBudget } from "./route-shape-gas";
 import { SETTLER_BURN_OVERHEAD_GAS, SETTLER_OVERHEAD_GAS } from "./routing/search";
 import type { TokenRace } from "./swap-race";
@@ -54,6 +56,38 @@ describe("routeShapeGasBudget", () => {
     const mixed = [race(ERC20, 150_000n, 300_000n), race(zeroAddress, 120_000n, 300_000n), race(ERC20, null, 300_000n)];
     // Own ERC-20: gas + transfer; own native: gas; Delora ERC-20: approval + gas; bridge step.
     expect(atomic("mixed", mixed)).toBe(150_000n + 65_000n + 120_000n + 65_000n + 300_000n + 65_000n + 200_000n);
+  });
+});
+
+describe("omnibridge budgets", () => {
+  const races = [race(ERC20, 150_000n, 300_000n), race(zeroAddress, 120_000n, 300_000n)];
+  const TWIN = "0x00000000000000000000000000000000000000cc" as Address;
+  const relay = GAS_BUDGETS["omnibridge-relay"];
+  const approval = GAS_BUDGETS["erc20-approval"];
+  const budgets = (bridgedToken: Address) =>
+    routeShapeGasBudget({ bridge: "omnibridge", bridgedToken, gasCostInOut: free, atomicAccount: false });
+
+  it("atomic and per-token-burn relay inside the route, twice for USDC (transmuter, then relay)", () => {
+    expect(budgets(TWIN)("atomic", races)).toBe(150_000n + 65_000n + 120_000n + relay);
+    expect(budgets(USDC_ON_XDAI)("atomic", races)).toBe(150_000n + 65_000n + 120_000n + 2n * relay);
+    const one = races.slice(0, 1);
+    expect(budgets(TWIN)("per-token-burn", one)).toBe(65_000n + 150_000n + relay);
+    expect(budgets(USDC_ON_XDAI)("per-token-burn", one)).toBe(65_000n + 150_000n + 2n * relay);
+  });
+
+  it("swap-then-bridge and mixed add the gnosis-bridge step's approval and relays", () => {
+    expect(budgets(TWIN)("swap-then-bridge", races)).toBe(65_000n + 150_000n + 120_000n + approval + relay);
+    expect(budgets(USDC_ON_XDAI)("swap-then-bridge", races)).toBe(
+      65_000n + 150_000n + 120_000n + approval + 2n * relay,
+    );
+    const mixed = [race(ERC20, 150_000n, 300_000n, 10n, 20n), race(zeroAddress, 120_000n, 300_000n)];
+    expect(budgets(TWIN)("mixed", mixed)).toBe(65_000n + 300_000n + 120_000n + approval + relay);
+  });
+
+  it("destination gas is zero for every shape: each wallet sends one message", () => {
+    for (const shape of ["atomic", "per-token-burn", "swap-then-bridge", "mixed"] as const) {
+      expect(routeShapeDestinationGas("omnibridge")(shape, races)).toBe(0n);
+    }
   });
 });
 

@@ -1,5 +1,6 @@
 import { type Address, formatUnits, getAddress, isAddressEqual, zeroAddress } from "viem";
 import { gnosis, mainnet } from "viem/chains";
+import { USDC_ON_XDAI } from "~/data/omnibridge-contracts";
 import { RAILGUN_SUPPORTED_CHAINS } from "~/data/railgun";
 import { SETTLER_ROUTE_CHAINS } from "~/data/settler";
 import { chains, transports } from "~/data/supported-chains";
@@ -831,9 +832,13 @@ interface RaceOptions {
   /** The destination chain's gas price, for the extra CCTP mints a per-token-burn group pays there. */
   destinationMaxFeePerGas: bigint;
   account: "eoa" | "safe" | "smart-atomic" | "smart-nonatomic";
-  /** Where the group's value goes next (the CCTP destination, or this chain). */
+  /** Where the group's value goes next (the CCTP destination, the Omnibridge's mainnet side, or this chain). */
   destinationChainId: number;
-  bridge: "cctp" | "none";
+  bridge: "cctp" | "none" | "omnibridge";
+  /** The wallet already holds the bridge target (it bridges alongside the swap outputs). */
+  bridgeTargetHeld: boolean;
+  /** On an Omnibridge leg, the token the bridge carries (`USDC_ON_XDAI` on the USDC route, else the twin). */
+  bridgedToken?: Address;
 }
 
 /** Whether the account kind can run route legs as one atomic batch. */
@@ -899,6 +904,26 @@ const noOwnReason = (r: TokenRace): RouteDecision["reason"] =>
   r.settlerUnavailable ? "settler-unavailable" : "no-own-route";
 
 /**
+ * Whether a wallet's relaying route clears the Omnibridge's egress minimum per
+ * transaction for `bridgedToken`. A failed lookup counts as not clearing it, so
+ * the wallet falls back to swap-then-bridge and its `gnosis-bridge` step.
+ */
+async function relayClearsOmnibridgeMin(
+  amount: bigint,
+  bridgedToken: Address,
+  log: (...args: unknown[]) => void,
+): Promise<boolean> {
+  try {
+    const min = await getOmnibridgeMinPerTx("egress", bridgedToken);
+    if (amount >= min) return true;
+    log(`🔍 [DEBUG] Relaying route amount ${amount} is below the Omnibridge minimum ${min}; swapping then bridging`);
+  } catch (error) {
+    log(`⚠️ [DEBUG] Omnibridge minimum lookup failed, swapping then bridging: ${String(error)}`);
+  }
+  return false;
+}
+
+/**
  * One `console.info` line per plan with every token's route decision, amounts
  * as strings, so a plan's routing can be read back from the console.
  */
@@ -924,8 +949,11 @@ function logRouteDecisions(decisions: RouteDecision[]): void {
  * With `race`, each group is quoted by our own Settler router and by Delora
  * ({@link raceTokens}); `chooseGroupShape` then picks every token's provider
  * and the group's execution shape, and each choice is logged in
- * `artifacts.routeDecisions`. Chains without Settler routes (Gnosis), and
- * callers without `race` (the Omnibridge legs), quote Delora only, as before.
+ * `artifacts.routeDecisions`. Chains without Settler routes, and callers
+ * without `race` (the mainnet swaps feeding a Gnosis destination), quote
+ * Delora only, as before. On an Omnibridge leg a relaying shape is offered
+ * only when the wallet's own outputs clear the Omnibridge's minimum per
+ * transaction ({@link relayClearsOmnibridgeMin}).
  *
  * A token no provider can route to `targetToken` is skipped (logged, and
  * recorded in `artifacts.unroutable`) so the rest of the wallet can still be
@@ -1018,15 +1046,30 @@ async function fetchSwapQuoteGroups(
     race.bridge === "cctp" && !isAtomicAccount(race.account) && routable.length > 1 && routable.every((r) => r.own)
       ? await gasCostInOutFor(race.destinationChainId, targetToken, race.destinationMaxFeePerGas)
       : () => 0n;
+  // A relaying route (atomic, or per-token-burn for a single token) must carry the
+  // Omnibridge's minimum per transaction, or relayTokens reverts: below it, or when
+  // the minimum can't be read, the wallet swaps then bridges like a held twin.
+  const relayBlocked =
+    race.bridge === "omnibridge" &&
+    !race.bridgeTargetHeld &&
+    routable.every((r) => r.own) &&
+    (isAtomicAccount(race.account) || routable.length === 1) &&
+    !(await relayClearsOmnibridgeMin(
+      routable.reduce((sum, r) => sum + (r.own?.output.amount ?? 0n), 0n),
+      race.bridgedToken ?? targetToken.token,
+      log,
+    ));
   const { shape, perToken } = chooseGroupShape({
     races: routable,
     account: race.account,
     chainId: targetToken.chainId,
     destinationChainId: race.destinationChainId,
     bridge: race.bridge,
+    bridgeTargetHeld: race.bridgeTargetHeld || relayBlocked,
     gasCostInOut,
     gasBudget: routeShapeGasBudget({
       bridge: race.bridge,
+      bridgedToken: race.bridgedToken,
       gasCostInOut,
       atomicAccount: isAtomicAccount(race.account),
     }),
@@ -1096,14 +1139,24 @@ function createSwapStepsFromQuotes(
   return outputTokens;
 }
 
-/** CCTP burn target of a route step that ends in a burn. */
-type RouteBurn = { destinationChainId: number; mintRecipient: Address };
+/**
+ * Where a bridging route step sends its output: a CCTP burn, or an Omnibridge
+ * relay to the mainnet hub whose claim releases `claim` there.
+ */
+type RouteBridge =
+  | { kind: "burn"; destinationChainId: number; mintRecipient: Address }
+  | {
+      kind: "omnibridge";
+      receiver: Address;
+      bridgedToken: Address;
+      claim: { token: Address; symbol: string; decimals: number };
+    };
 
 /** The own-quoted groups one route step will carry, and how it runs and ends. */
 interface RouteUnit {
   entries: QuotedSwapGroup[];
   mode: RouteStepData["mode"];
-  burn: RouteBurn | null;
+  bridge: RouteBridge | null;
 }
 
 /** A route step drafted from a {@link RouteUnit}, not yet numbered or added to the plan. */
@@ -1113,10 +1166,12 @@ type DraftRouteStep = TransactionStep & { route: RouteStepData };
  * Drafts one `route` step over own-quoted groups (several only in `atomic`
  * mode, one leg per input token). A burn ending outputs the destination-chain
  * USDC after the CCTP fee, shaped like a bridge step's output so the
- * attestation and claim consume it the same way; a payout ending outputs the
- * route's output at the target wallet. {@link commitRouteStep} numbers it.
+ * attestation and claim consume it the same way; an omnibridge ending outputs
+ * the claimed mainnet token at the hub, 1:1, shaped like a `gnosis-bridge`
+ * step's output for the `gnosis-wait` and `gnosis-claim`; a payout ending
+ * outputs the route's output at the target wallet. {@link commitRouteStep} numbers it.
  */
-async function draftRouteStep({ entries, mode, burn }: RouteUnit): Promise<DraftRouteStep> {
+async function draftRouteStep({ entries, mode, bridge }: RouteUnit): Promise<DraftRouteStep> {
   const own = entries[0].own;
   if (!own) throw new Error("Route step needs an own quote");
   const chainId = entries[0].output.chainId;
@@ -1131,7 +1186,8 @@ async function draftRouteStep({ entries, mode, burn }: RouteUnit): Promise<Draft
 
   let outputToken: TokenAmount;
   let ending: RouteEnding;
-  if (burn) {
+  if (bridge?.kind === "burn") {
+    const { kind: _kind, ...burn } = bridge;
     const bridgeFee = await getBridgeFee(total, chainId, burn.destinationChainId);
     outputToken = {
       token: USDC_ADDRESSES[burn.destinationChainId as keyof typeof USDC_ADDRESSES] as Address,
@@ -1142,6 +1198,10 @@ async function draftRouteStep({ entries, mode, burn }: RouteUnit): Promise<Draft
       decimals: 6,
     };
     ending = { kind: "burn", ...burn };
+  } else if (bridge?.kind === "omnibridge") {
+    // The Omnibridge is fee-free 1:1.
+    outputToken = { ...bridge.claim, amount: total, chainId: mainnet.id, walletAddress: bridge.receiver };
+    ending = { kind: "omnibridge", receiver: bridge.receiver, bridgedToken: bridge.bridgedToken };
   } else {
     const { provenance: _provenance, ...output } = entries[0].output;
     outputToken = { ...output, amount: total };
@@ -1328,8 +1388,12 @@ async function rerouteThroughDelora(
  *   winners share one atomic payout step; otherwise each gets an
  *   allowance-holder route step.
  * Delora-quoted groups always become swap steps (a capped native can fall
- * back to Delora even inside an all-own shape). `burn` is the CCTP target
- * for the burning shapes, or null when the value stays on this chain.
+ * back to Delora even inside an all-own shape). `bridge` is where the
+ * bridging shapes send the value (a CCTP burn or an Omnibridge relay), or null
+ * when it stays on this chain. An Omnibridge relay must be its wallet's only
+ * message: when planning leaves more than one route step, or a Delora swap
+ * beside it, every route step pays out instead and the wallet's
+ * `gnosis-bridge` step relays them all.
  *
  * An atomic step's legs that route through each other's inputs get their own
  * single-leg steps ({@link splitConflictingLegs}), and every route step is
@@ -1341,7 +1405,7 @@ async function rerouteThroughDelora(
 async function createStepsFromQuotes(
   quoted: QuotedSwapGroup[],
   shape: GroupShape,
-  burn: RouteBurn | null,
+  bridge: RouteBridge | null,
   atomicAccount: boolean,
   steps: TransactionStep[],
   artifacts: PlanArtifacts,
@@ -1353,14 +1417,27 @@ async function createStepsFromQuotes(
     ? splitConflictingLegs(ownQuoted, log).map((entries) => ({
         entries,
         mode: "atomic",
-        burn: shape === "atomic" ? burn : null,
+        bridge: shape === "atomic" ? bridge : null,
       }))
     : ownQuoted.map((q) => ({
         entries: [q],
         mode: "allowance-holder",
-        burn: shape === "per-token-burn" ? burn : null,
+        bridge: shape === "per-token-burn" ? bridge : null,
       }));
-  const verified = await verifyRouteUnits(units, quoted, artifacts, log);
+  let verified = await verifyRouteUnits(units, quoted, artifacts, log);
+  if (
+    bridge?.kind === "omnibridge" &&
+    verified.some(({ unit }) => unit.bridge) &&
+    (verified.length > 1 || quoted.some((q) => q.provider === "delora"))
+  ) {
+    log("⚠️ [DEBUG] Omnibridge relay would not be the wallet's only message; paying out and bridging once instead");
+    verified = await verifyRouteUnits(
+      verified.map(({ unit }) => ({ ...unit, bridge: null })),
+      quoted,
+      artifacts,
+      log,
+    );
+  }
 
   const outputs: TokenAmount[] = [];
   if (atomicShape) {
@@ -1588,10 +1665,14 @@ async function createSwapsAndTransfers(
  *    direct Gnosis route (`bridgeTargets` override)
  * 2. Collects tokens already at the bridge target
  *
- * On CCTP legs the swaps race our own Settler routes against Delora. The
- * winning shape may burn inside the route (`atomic`, `per-token-burn`): those
- * route steps output USDC already on the CCTP destination chain, so
- * `createBridgeSteps` passes them straight to the attestation.
+ * On CCTP legs and Gnosis exits the swaps race our own Settler routes against
+ * Delora. The winning shape may bridge inside the route (`atomic`,
+ * `per-token-burn`): on a CCTP leg those route steps output USDC already on the
+ * CCTP destination chain, so `createBridgeSteps` passes them straight to the
+ * attestation; on a Gnosis exit they relay through the Omnibridge to the hub
+ * (`destinationToken.walletAddress`, the plan's intermediate wallet) and
+ * output the claimed mainnet token, which `createGnosisEgressSteps` hands to
+ * the wait and claim.
  *
  * This function orchestrates the first phase of consolidation where tokens are
  * swapped to the bridgeable token before bridging.
@@ -1600,6 +1681,8 @@ async function createSwapsAndTransfers(
  * @param destinationToken - Final target token and chain
  * @param bridgeTargets - Per-chain overrides of the token to swap into before
  *   bridging (defaults to the chain's USDC)
+ * @param omniDirectRoute - The plan's direct Omnibridge route, if any (sets what
+ *   a Gnosis exit's relay claims on mainnet)
  * @param log - Logging function for debug output
  * @returns Object containing swap steps and all tokens (swapped outputs + existing bridge-target tokens + destination chain tokens)
  *
@@ -1614,6 +1697,7 @@ async function processChainWalletSwaps(
   log: (...args: unknown[]) => void,
   bridgeTargets?: Map<number, Omit<TokenAmount, "amount" | "walletAddress">>,
   accounts?: AccountsMap,
+  omniDirectRoute: GnosisDirectRoute | null = null,
 ): Promise<{ steps: TransactionStep[]; tokens: TokenAmount[] }> {
   const steps: TransactionStep[] = [];
   const swappedTokens: TokenAmount[] = [];
@@ -1688,19 +1772,36 @@ async function processChainWalletSwaps(
       // CCTP carries the value to the destination chain, or to the mainnet
       // hub when the destination is Gnosis.
       const cctpDestinationChainId = destinationToken.chainId === gnosis.id ? mainnet.id : destinationToken.chainId;
-      // Own routes race Delora on CCTP legs. The mainnet swaps feeding the
-      // Omnibridge stay on Delora; Gnosis itself has no Settler routes (and
-      // logs as such).
+      // A Gnosis exit (this chain is never the destination here) relays
+      // through the Omnibridge to the mainnet hub; on the USDC route the
+      // relay carries legacy USDC, after the transmuter unwraps USDC.e.
+      const isGnosisExit = chainId === gnosis.id;
+      const bridgedToken = isAddressEqual(bridgeTarget.token, USDC_ADDRESSES[gnosis.id] as Address)
+        ? USDC_ON_XDAI
+        : bridgeTarget.token;
+      // Own routes race Delora on CCTP legs and Gnosis exits. The mainnet
+      // swaps feeding a Gnosis destination stay on Delora.
       const race: RaceOptions | undefined =
-        isOmnibridgeLeg && chainId !== gnosis.id
+        isOmnibridgeLeg && !isGnosisExit
           ? undefined
-          : {
-              maxFeePerGas: gasCtx.maxFeePerGas[chainId] ?? 0n,
-              destinationMaxFeePerGas: gasCtx.maxFeePerGas[cctpDestinationChainId] ?? 0n,
-              account: routeAccountKind(accounts, walletAddress, chainId),
-              destinationChainId: cctpDestinationChainId,
-              bridge: "cctp",
-            };
+          : isGnosisExit
+            ? {
+                maxFeePerGas: gasCtx.maxFeePerGas[chainId] ?? 0n,
+                destinationMaxFeePerGas: gasCtx.maxFeePerGas[mainnet.id] ?? 0n,
+                account: routeAccountKind(accounts, walletAddress, chainId),
+                destinationChainId: mainnet.id,
+                bridge: "omnibridge",
+                bridgeTargetHeld: bridgeTargetAlreadyHere.length > 0,
+                bridgedToken,
+              }
+            : {
+                maxFeePerGas: gasCtx.maxFeePerGas[chainId] ?? 0n,
+                destinationMaxFeePerGas: gasCtx.maxFeePerGas[cctpDestinationChainId] ?? 0n,
+                account: routeAccountKind(accounts, walletAddress, chainId),
+                destinationChainId: cctpDestinationChainId,
+                bridge: "cctp",
+                bridgeTargetHeld: bridgeTargetAlreadyHere.length > 0,
+              };
       const { quoted, shape } = await fetchSwapQuoteGroups(
         tokensToSwapToBridgeTarget,
         bridgeTargetToken,
@@ -1747,17 +1848,29 @@ async function processChainWalletSwaps(
       // Wallets that can't cover their gas (native or not) are handled by
       // reconcileGasGaps after estimates are attached.
 
-      // Burning shapes send the value straight to the CCTP destination, where
-      // the outputs skip createBridgeSteps and join the attestation; the other
-      // shapes leave it here for the wallet's bridge step.
-      const burn: RouteBurn | null =
-        shape === "atomic" || shape === "per-token-burn"
-          ? { destinationChainId: cctpDestinationChainId, mintRecipient: destinationToken.walletAddress }
-          : null;
+      // Bridging shapes send the value straight on: to the CCTP destination,
+      // where the outputs skip createBridgeSteps and join the attestation, or
+      // through the Omnibridge to the hub, where they join the gnosis-wait.
+      // The other shapes leave it here for the wallet's bridge step.
+      const bridge: RouteBridge | null =
+        shape !== "atomic" && shape !== "per-token-burn"
+          ? null
+          : isGnosisExit
+            ? {
+                kind: "omnibridge",
+                receiver: destinationToken.walletAddress,
+                bridgedToken,
+                claim: gnosisClaimSpec(omniDirectRoute),
+              }
+            : {
+                kind: "burn",
+                destinationChainId: cctpDestinationChainId,
+                mintRecipient: destinationToken.walletAddress,
+              };
       const swapOutputs = await createStepsFromQuotes(
         quoted,
         shape,
-        burn,
+        bridge,
         race ? isAtomicAccount(race.account) : false,
         steps,
         artifacts,
@@ -1948,6 +2061,13 @@ function createAttestationAndClaimSteps(
   return { steps, tokens: [...destinationChainTokens, claimOutput] };
 }
 
+/** The mainnet token a Gnosis exit's Omnibridge claim releases: the direct route's twin, else USDC. */
+function gnosisClaimSpec(route: GnosisDirectRoute | null): { token: Address; symbol: string; decimals: number } {
+  return route
+    ? { token: route.pair.mainnetToken, symbol: route.symbol, decimals: route.decimals }
+    : { token: USDC_ADDRESSES[mainnet.id] as Address, symbol: "USDC", decimals: 6 };
+}
+
 /**
  * Creates the Gnosis egress leg (source Gnosis, destination elsewhere): per
  * Gnosis wallet one `gnosis-bridge` step relaying its bridgeable token into
@@ -1962,6 +2082,10 @@ function createAttestationAndClaimSteps(
  * token is the destination token's Gnosis twin and the claim output IS the
  * destination token — no further swap on mainnet.
  *
+ * A wallet whose route step already relayed inside the route (an `omnibridge`
+ * ending, from `processChainWalletSwaps`) gets no `gnosis-bridge` step: the
+ * route's mainnet output joins the wait and claim like a bridge step's.
+ *
  * @returns Tokens with the Gnosis entries replaced by the claim output
  */
 async function createGnosisEgressSteps(
@@ -1971,22 +2095,26 @@ async function createGnosisEgressSteps(
   log: (...args: unknown[]) => void,
   route: GnosisDirectRoute | null = null,
 ): Promise<{ steps: TransactionStep[]; tokens: TokenAmount[] }> {
+  const relayingStepIds = new Set(
+    steps.filter((s) => s.type === "route" && s.route?.ending.kind === "omnibridge").map((s) => s.id),
+  );
+  const isRelayed = (t: TokenAmount) =>
+    t.chainId === mainnet.id && t.provenance !== undefined && relayingStepIds.has(t.provenance);
+  const relayedTokens = tokens.filter(isRelayed);
   const gnosisTokens = tokens.filter((t) => t.chainId === gnosis.id);
-  if (gnosisTokens.length === 0) return { steps, tokens };
-  const otherTokens = tokens.filter((t) => t.chainId !== gnosis.id);
+  if (gnosisTokens.length === 0 && relayedTokens.length === 0) return { steps, tokens };
+  const otherTokens = tokens.filter((t) => t.chainId !== gnosis.id && !isRelayed(t));
 
-  const claimSpec = route
-    ? { token: route.pair.mainnetToken, symbol: route.symbol, decimals: route.decimals }
-    : { token: USDC_ADDRESSES[mainnet.id] as Address, symbol: "USDC", decimals: 6 };
+  const claimSpec = gnosisClaimSpec(route);
   const gnosisSideToken = route ? route.pair.gnosisToken : (USDC_ADDRESSES[gnosis.id] as Address);
 
   // The value floor for this leg runs in `planConsolidation` BEFORE any
   // Gnosis swaps are quoted, so a not-worth-it hop drops the Gnosis tokens
   // (with a warning) instead of failing here mid-pipeline.
-  const totalAmount = gnosisTokens.reduce((sum, t) => sum + t.amount, 0n);
+  const totalAmount = [...relayedTokens, ...gnosisTokens].reduce((sum, t) => sum + t.amount, 0n);
 
   const walletGroups = groupTokensByChainAndWallet(gnosisTokens);
-  if (route) {
+  if (route && walletGroups.length > 0) {
     await assertOmnibridgeMinPerTx(
       "egress",
       gnosisSideToken,
@@ -1998,7 +2126,7 @@ async function createGnosisEgressSteps(
     );
   }
 
-  const bridgeOutputs: TokenAmount[] = [];
+  const bridgeOutputs: TokenAmount[] = [...relayedTokens];
   for (const walletTokens of walletGroups) {
     // Swap outputs first (with provenance), then pre-existing bridgeable
     // tokens — mirrors createBridgeSteps' dependency ordering.
@@ -2336,6 +2464,7 @@ async function createFinalSwaps(
       account,
       destinationChainId: destChainId,
       bridge: "none",
+      bridgeTargetHeld: false,
     });
 
     const hasNativeToCap =
@@ -3381,6 +3510,8 @@ export async function planConsolidation(
 
   // Build consolidation pipeline (native amounts gas-adjusted per wallet)
   onProgress?.("swap-quotes");
+  // `intermediateToken.walletAddress` is the hub a Gnosis exit's relaying
+  // routes send to: the same wallet createGnosisEgressSteps claims at.
   let { steps, tokens } = await processChainWalletSwaps(
     sourceTokens,
     intermediateToken,
@@ -3390,6 +3521,7 @@ export async function planConsolidation(
     log,
     bridgeTargets,
     accounts,
+    omniDirectRoute,
   );
 
   onProgress?.("bridge-fees");

@@ -94,7 +94,10 @@ export type GroupShape = "atomic" | "per-token-burn" | "swap-then-bridge" | "mix
  * output after gas. An all-own group takes its account's own shape: atomic on
  * a Safe or atomic smart wallet; otherwise, on a CCTP leg, per-token-burn,
  * except swap-then-bridge when Ethereum is the source or destination and the
- * group has 3+ tokens. The mixed shape (stage-1 winners) replaces it only when
+ * group has 3+ tokens. On an Omnibridge leg every wallet sends one message:
+ * per-token-burn (one route relaying) only for a single token, and
+ * swap-then-bridge for any account when the wallet already holds the bridge
+ * target (`bridgeTargetHeld`), which needs its own relay. The mixed shape (stage-1 winners) replaces it only when
  * it gives some token to Delora and scores strictly higher, where
  * per-token-burn's extra CCTP mints count as destination gas priced by
  * `destinationGasCostInOut`.
@@ -105,6 +108,11 @@ export function chooseGroupShape(input: {
   chainId: number;
   destinationChainId: number;
   bridge: "cctp" | "none" | "omnibridge";
+  /**
+   * The wallet already holds the bridge target. On an Omnibridge leg that holding needs its own
+   * `gnosis-bridge` message, so relaying inside a route would send a second one.
+   */
+  bridgeTargetHeld: boolean;
   /** Source-chain gas units valued in the output token. */
   gasCostInOut: GasCostInOut;
   /** Source-chain gas units a shape costs for these races. */
@@ -120,6 +128,7 @@ export function chooseGroupShape(input: {
     chainId,
     destinationChainId,
     bridge,
+    bridgeTargetHeld,
     gasCostInOut,
     gasBudget,
     destinationGasBudget,
@@ -139,7 +148,9 @@ export function chooseGroupShape(input: {
     destinationGasCostInOut(destinationGasBudget(shape, races));
 
   let ownShape: GroupShape;
-  if (account === "safe" || account === "smart-atomic") ownShape = "atomic";
+  if (bridge === "omnibridge" && bridgeTargetHeld) ownShape = "swap-then-bridge";
+  else if (account === "safe" || account === "smart-atomic") ownShape = "atomic";
+  else if (bridge === "omnibridge") ownShape = races.length === 1 ? "per-token-burn" : "swap-then-bridge";
   else if (bridge !== "cctp") ownShape = "swap-then-bridge";
   else if ((chainId === 1 || destinationChainId === 1) && races.length >= 3) ownShape = "swap-then-bridge";
   else ownShape = "per-token-burn";
