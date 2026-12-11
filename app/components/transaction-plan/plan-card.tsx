@@ -159,7 +159,7 @@ const VENUE_NAMES: Record<Venue, string> = {
   "sushi-v3": "SushiSwap V3",
   "uniswap-v4": "Uniswap V4",
   curve: "Curve",
-  "balancer-v2": "Balancer V2",
+  transmuter: "USDC Transmuter",
 };
 
 /** Distinct venues across a route step's legs, in first-seen order. */

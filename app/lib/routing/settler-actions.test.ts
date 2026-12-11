@@ -15,7 +15,6 @@ import { HOME_OMNIBRIDGE, USDC_ON_XDAI, USDC_TRANSMUTER } from "~/data/omnibridg
 import { OCTOCASH_FEE_WALLET, PPM, SETTLER_NATIVE } from "~/data/settler";
 import {
   allowanceHolderExecCalldata,
-  balancerV2Action,
   burnAction,
   executeCalldata,
   feeAction,
@@ -24,6 +23,7 @@ import {
   omnibridgeUsdcAction,
   sweepAction,
   transferFromAction,
+  transmuterDepositAction,
   transmuterWithdrawAction,
   unwrapAction,
   wrapAction,
@@ -44,9 +44,6 @@ const curveAbi = parseAbi([
   "function exchange_underlying(int128 i, int128 j, uint256 dx, uint256 min_dy)",
 ]);
 const curveUintAbi = parseAbi(["function exchange(uint256 i, uint256 j, uint256 dx, uint256 min_dy)"]);
-const balancerSwapAbi = parseAbi([
-  "function swap((bytes32 poolId, uint8 kind, address assetIn, address assetOut, uint256 amount, bytes userData) singleSwap, (address sender, bool fromInternalBalance, address recipient, bool toInternalBalance) funds, uint256 limit, uint256 deadline)",
-]);
 const tmAbi = parseAbi([
   "function depositForBurn(uint256 amount, uint32 destinationDomain, bytes32 mintRecipient, address burnToken, bytes32 destinationCaller, uint256 maxFee, uint32 minFinalityThreshold)",
 ]);
@@ -293,36 +290,11 @@ describe("settler actions", () => {
     expect(ah.args).toEqual([SETTLER, USDC, maxUint256, SETTLER, settlerCalldata]);
   });
 
-  test("balancerV2Action patches the amount into SingleSwap.amount", () => {
-    const VAULT: Address = "0x00000000000000000000000000000000000000B1";
-    const poolId = `0x${"ab".repeat(32)}` as const;
-    const h = hop({ venue: "balancer-v2", poolId, pool: VAULT, tokenIn: USDC, tokenOut: WETH });
-    const [sell, ppm, pool, offset, inner] = decodeBasic(balancerV2Action(SETTLER, h, 7n, VAULT));
-    expect([sell, ppm, pool]).toEqual([USDC, PPM, VAULT]);
-    const d = decodeFunctionData({ abi: balancerSwapAbi, data: inner });
-    expect(d.args).toEqual([
-      { poolId, kind: 0, assetIn: USDC, assetOut: WETH, amount: 0n, userData: "0x" },
-      { sender: SETTLER, fromInternalBalance: false, recipient: SETTLER, toInternalBalance: false },
-      7n,
-      maxUint256,
-    ]);
-    // Basic.sol: mstore(data + offset + 32) writes at calldata byte `offset` (selector included).
-    const sentinel = 0xdeadbeefn;
-    const start = Number(offset);
-    const patched = `${inner.slice(0, 2 + start * 2)}${pad(toHex(sentinel), { size: 32 }).slice(2)}${inner.slice(2 + (start + 32) * 2)}`;
-    const p = decodeFunctionData({ abi: balancerSwapAbi, data: patched as Hex });
-    expect((p.args as unknown as readonly [{ amount: bigint }])[0].amount).toBe(sentinel);
-  });
-
-  test("hopAction requires the chain's Balancer vault for balancer-v2 hops", () => {
-    expect(() => hopAction(SETTLER, hop({ venue: "balancer-v2" }), 1n)).toThrow();
-  });
-
   describe("Omnibridge egress actions (Gnosis)", () => {
     const USDC_E: Address = "0x2a22f9c3b484c3629090FeED35F17Ff8F88f76F0";
     const GNO: Address = "0x9C58BAcC331c9aa871AFD802DB6379a98e80CEdb";
     const RECEIVER: Address = "0x00000000000000000000000000000000000B0b00";
-    const transmuterAbi = parseAbi(["function withdraw(uint256 amount)"]);
+    const transmuterAbi = parseAbi(["function withdraw(uint256 amount)", "function deposit(uint256 amount)"]);
     const erc677Abi = parseAbi(["function transferAndCall(address to, uint256 value, bytes data) returns (bool)"]);
     const mediatorAbi = parseAbi(["function relayTokens(address token, address receiver, uint256 value)"]);
     const SENTINEL = 0xdeadbeefn;
@@ -337,6 +309,31 @@ describe("settler actions", () => {
       expect([sell, ppm, pool, offset]).toEqual([USDC_E, PPM, USDC_TRANSMUTER, 4n]);
       expect(decodeFunctionData({ abi: transmuterAbi, data: inner }).args).toEqual([0n]);
       expect(decodeFunctionData({ abi: transmuterAbi, data: patch(inner, offset) }).args).toEqual([SENTINEL]);
+    });
+
+    test("transmuterDepositAction sells legacy USDC into the transmuter and patches deposit's amount", () => {
+      const [sell, ppm, pool, offset, inner] = decodeBasic(transmuterDepositAction(USDC_ON_XDAI));
+      expect([sell, ppm, pool, offset]).toEqual([USDC_ON_XDAI, PPM, USDC_TRANSMUTER, 4n]);
+      const d = decodeFunctionData({ abi: transmuterAbi, data: patch(inner, offset) });
+      expect([d.functionName, d.args]).toEqual(["deposit", [SENTINEL]]);
+    });
+
+    test("hopAction encodes transmuter hops: withdraw for USDC.e -> USDC, deposit for USDC -> USDC.e", () => {
+      const t = { venue: "transmuter" as const, pool: USDC_TRANSMUTER };
+      expect(hopAction(SETTLER, hop({ ...t, tokenIn: USDC_E, tokenOut: USDC_ON_XDAI }), 1n, 100)).toBe(
+        transmuterWithdrawAction(USDC_E),
+      );
+      expect(hopAction(SETTLER, hop({ ...t, tokenIn: USDC_ON_XDAI, tokenOut: USDC_E }), 1n, 100)).toBe(
+        transmuterDepositAction(USDC_ON_XDAI),
+      );
+    });
+
+    test("hopAction rejects transmuter hops off Gnosis, at another address, or for other tokens", () => {
+      const t = { venue: "transmuter" as const, tokenIn: USDC_E, tokenOut: USDC_ON_XDAI };
+      expect(() => hopAction(SETTLER, hop({ ...t, pool: USDC_TRANSMUTER }), 1n)).toThrow();
+      expect(() => hopAction(SETTLER, hop({ ...t, pool: USDC_TRANSMUTER }), 1n, 1)).toThrow();
+      expect(() => hopAction(SETTLER, hop({ ...t, pool: GNO }), 1n, 100)).toThrow();
+      expect(() => hopAction(SETTLER, hop({ ...t, pool: USDC_TRANSMUTER, tokenOut: GNO }), 1n, 100)).toThrow();
     });
 
     test("omnibridgeUsdcAction calls transferAndCall on the token itself (no approval) with the raw 20-byte receiver", () => {

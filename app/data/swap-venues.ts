@@ -1,7 +1,7 @@
-import type { Address, Hex } from "viem";
+import type { Address } from "viem";
 import { arbitrum, base, gnosis, linea, mainnet, optimism, polygon, unichain } from "viem/chains";
 
-import { USDC_ON_XDAI } from "./omnibridge-contracts";
+import { USDC_ON_XDAI, USDC_TRANSMUTER } from "./omnibridge-contracts";
 import { USDC } from "./token-contracts";
 
 export interface CurvePool {
@@ -14,12 +14,6 @@ export interface CurvePool {
    * `exchange_underlying(i, j, dx, min_dy)` (quote with `get_dy_underlying`).
    */
   underlying?: boolean;
-}
-
-export interface BalancerV2Pool {
-  poolId: Hex;
-  tokens: Address[];
-  label: string;
 }
 
 export interface ChainVenues {
@@ -37,7 +31,11 @@ export interface ChainVenues {
     pools: [fee: number, tickSpacing: number][];
   };
   curvePools: CurvePool[];
-  balancerV2?: { vault: Address; pools: BalancerV2Pool[] };
+  /**
+   * Gnosis only: the 1:1, fee-free USDC transmuter between USDC.e (`withdraw` burns it for legacy
+   * USDC) and the Omnibridge's legacy USDC (`deposit` mints USDC.e for it).
+   */
+  transmuter?: { address: Address; usdcE: Address; usdc: Address };
 }
 
 // Settler fork ids, from 0x-settler `src/core/univ3forks` and `src/core/univ4forks`.
@@ -336,30 +334,6 @@ export const SWAP_VENUES: Record<number, ChainVenues> = {
         label: "Curve USDC.e/sDAI",
       },
     ],
-    balancerV2: {
-      vault: "0xBA12222222228d8Ba445958a75a0704d566BF2C8",
-      pools: [
-        {
-          poolId: "0x8189c4c96826d016a99986394103dfa9ae41e7ee0002000000000000000000aa",
-          tokens: ["0x9C58BAcC331c9aa871AFD802DB6379a98e80CEdb", "0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d"],
-          label: "Balancer GNO/WXDAI",
-        },
-        {
-          poolId: "0x5dd5b1f3efb9da90281a54af08c0eee1f1d7b500000200000000000000000573",
-          tokens: [USDC[gnosis.id], "0xaf204776c7245bF4147c2612BF6e5972Ee483701"],
-          label: "Balancer USDC.e/sDAI",
-        },
-        {
-          poolId: "0x4d7adc5e362a97b5ba1b02bc0447249ac81e76ad00010000000000000000003e",
-          tokens: [
-            "0x4D7aDC5e362A97B5bA1B02Bc0447249ac81E76ad",
-            "0x6A023CCd1ff6F2045C3309768eAd9E68F978f6e1",
-            "0x8e5bBbb09Ed1ebdE8674Cda39A0c169401db4252",
-            USDC_ON_XDAI,
-          ],
-          label: "Balancer WETH/WBTC/USDC",
-        },
-      ],
-    },
+    transmuter: { address: USDC_TRANSMUTER, usdcE: USDC[gnosis.id], usdc: USDC_ON_XDAI },
   },
 };

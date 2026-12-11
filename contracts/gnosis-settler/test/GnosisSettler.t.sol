@@ -13,6 +13,11 @@ import {TooMuchSlippage} from "../lib/0x-settler/src/core/SettlerErrors.sol";
 
 interface ITransmuter {
     function withdraw(uint256 amount) external;
+    function deposit(uint256 amount) external;
+}
+
+interface ICurveInt128 {
+    function exchange(int128 i, int128 j, uint256 dx, uint256 minDy) external returns (uint256);
 }
 
 interface IERC677 {
@@ -41,6 +46,10 @@ contract GnosisSettlerTest is Test {
     address constant HOME_OMNIBRIDGE = 0xf6A78083ca3e2a662D6dd1703c939c8aCE2e268d;
     address constant HOME_AMB = 0x75Df5AF045d91108662D8080fD1FEFAd6aA0bb59;
     address constant FOREIGN_OMNIBRIDGE = 0x88ad09518695c6c3712AC10a214bE5109a655671;
+
+    // Curve pools (app/data/swap-venues.ts)
+    address constant CURVE_X3 = 0x7f90122BF0700F9E7e1F688fe926940E8839F353; // WXDAI, USDC (legacy), USDT
+    address constant CURVE_USDCE_SDAI = 0x4a053d86BccCdFB6f85c46B38C5873129212dc1F; // USDC.e, sDAI
 
     // Ethereum counterparts of the bridged Gnosis tokens
     address constant MAINNET_USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
@@ -180,6 +189,110 @@ contract GnosisSettlerTest is Test {
         _assertDust(GNO);
     }
 
+    function test_curve_usdceToSdai_withMinimum() public {
+        uint256 amountIn = 100e6;
+        // sDAI trades above 1 USDC; anything over 70 sDAI per 100 USDC.e shows the pool was used.
+        uint256 minOut = 70e18;
+        deal(address(USDC_E), taker, amountIn);
+
+        bytes[] memory actions = new bytes[](2);
+        actions[0] = _transferFrom(USDC_E, amountIn);
+        actions[1] = _curve(USDC_E, CURVE_USDCE_SDAI, 0, 1, minOut);
+
+        _exec(USDC_E, amountIn, actions, ISettlerBase.AllowedSlippage(payable(receiver), SDAI, minOut));
+
+        assertGe(SDAI.balanceOf(receiver), minOut, "receiver got the minimum");
+        _assertDust(USDC_E);
+        _assertDust(SDAI);
+    }
+
+    function test_curve_revertsBelowMinimum() public {
+        uint256 amountIn = 100e6;
+        deal(address(USDC_E), taker, amountIn);
+
+        bytes[] memory actions = new bytes[](2);
+        actions[0] = _transferFrom(USDC_E, amountIn);
+        actions[1] = _curve(USDC_E, CURVE_USDCE_SDAI, 0, 1, 1_000e18);
+
+        vm.startPrank(taker);
+        USDC_E.approve(address(ALLOWANCE_HOLDER), amountIn);
+        bytes memory data = abi.encodeCall(
+            settler.execute,
+            (ISettlerBase.AllowedSlippage(payable(address(0)), IERC20(address(0)), 0), actions, bytes32(0))
+        );
+        vm.expectRevert();
+        ALLOWANCE_HOLDER.exec(address(settler), address(USDC_E), amountIn, payable(address(settler)), data);
+        vm.stopPrank();
+    }
+
+    /// USDC.e -> legacy USDC (transmuter withdraw, 1:1) -> WXDAI (Curve x3): how USDC.e reaches x3.
+    function test_transmuterWithdraw_thenCurveX3() public {
+        uint256 amountIn = 100e6;
+        uint256 minOut = 99e18;
+        deal(address(USDC_E), taker, amountIn);
+
+        bytes[] memory actions = new bytes[](3);
+        actions[0] = _transferFrom(USDC_E, amountIn);
+        actions[1] = _transmute(USDC_E, ITransmuter.withdraw.selector);
+        actions[2] = _curve(USDC_ON_XDAI, CURVE_X3, 1, 0, minOut);
+
+        uint256 gasBefore = gasleft();
+        _exec(USDC_E, amountIn, actions, ISettlerBase.AllowedSlippage(payable(receiver), WXDAI, minOut));
+        emit log_named_uint("gas: transferFrom + withdraw + curve x3", gasBefore - gasleft());
+
+        assertGe(WXDAI.balanceOf(receiver), minOut, "receiver got the minimum");
+        _assertDust(USDC_E);
+        _assertDust(USDC_ON_XDAI);
+        _assertDust(WXDAI);
+    }
+
+    /// WXDAI -> legacy USDC (Curve x3) -> USDC.e (transmuter deposit, 1:1).
+    function test_curveX3_thenTransmuterDeposit() public {
+        uint256 amountIn = 100e18;
+        uint256 minOut = 99e6;
+        deal(address(WXDAI), taker, amountIn);
+
+        bytes[] memory actions = new bytes[](3);
+        actions[0] = _transferFrom(WXDAI, amountIn);
+        actions[1] = _curve(WXDAI, CURVE_X3, 0, 1, minOut);
+        actions[2] = _transmute(USDC_ON_XDAI, ITransmuter.deposit.selector);
+
+        _exec(WXDAI, amountIn, actions, ISettlerBase.AllowedSlippage(payable(receiver), USDC_E, minOut));
+
+        assertGe(USDC_E.balanceOf(receiver), minOut, "receiver got the minimum");
+        _assertDust(WXDAI);
+        _assertDust(USDC_ON_XDAI);
+        _assertDust(USDC_E);
+    }
+
+    /// The transmuter is exactly 1:1 both ways: Settler's spendable balance in, the same amount out.
+    function test_transmuter_isOneToOne_bothWays() public {
+        uint256 amountIn = 1_000e6;
+        deal(address(USDC_ON_XDAI), taker, amountIn);
+
+        bytes[] memory actions = new bytes[](2);
+        actions[0] = _transferFrom(USDC_ON_XDAI, amountIn);
+        actions[1] = _transmute(USDC_ON_XDAI, ITransmuter.deposit.selector);
+        uint256 gasBefore = gasleft();
+        _exec(USDC_ON_XDAI, amountIn, actions, ISettlerBase.AllowedSlippage(payable(receiver), USDC_E, 0));
+        emit log_named_uint("gas: transferFrom + deposit + payout", gasBefore - gasleft());
+        // Settler keeps 1 wei of the token it sells and 1 wei of the token it pays out.
+        assertApproxEqAbs(USDC_E.balanceOf(receiver), amountIn, 2, "deposit paid out 1:1");
+
+        address taker2 = makeAddr("taker2");
+        address receiver2 = makeAddr("receiver2");
+        deal(address(USDC_E), taker2, amountIn);
+        actions[0] = _transferFrom(USDC_E, amountIn);
+        actions[1] = _transmute(USDC_E, ITransmuter.withdraw.selector);
+        address saved = taker;
+        taker = taker2;
+        _exec(USDC_E, amountIn, actions, ISettlerBase.AllowedSlippage(payable(receiver2), USDC_ON_XDAI, 0));
+        taker = saved;
+        assertApproxEqAbs(USDC_ON_XDAI.balanceOf(receiver2), amountIn, 2, "withdraw paid out 1:1");
+        _assertDust(USDC_E);
+        _assertDust(USDC_ON_XDAI);
+    }
+
     function test_revertsBelowMinimum() public {
         uint256 amountIn = 100e6;
         deal(address(USDC_E), taker, amountIn);
@@ -297,6 +410,27 @@ contract GnosisSettlerTest is Test {
             tokenIn, forkId, fee, zeroForOne ? SQRT_PRICE_LIMIT_ZERO_FOR_ONE : SQRT_PRICE_LIMIT_ONE_FOR_ZERO, tokenOut
         );
         return abi.encodeCall(ISettlerActions.UNISWAPV3, (recipient, PPM, path, minOut));
+    }
+
+    /// Same encoding as app/lib/routing/settler-actions.ts `curveAction` (int128 pools): Settler
+    /// approves the pool and patches dx at byte 68.
+    function _curve(IERC20 sellToken, address pool, int128 i, int128 j, uint256 minOut)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return abi.encodeCall(
+            ISettlerActions.BASIC,
+            (address(sellToken), PPM, pool, 68, abi.encodeCall(ICurveInt128.exchange, (i, j, 0, minOut)))
+        );
+    }
+
+    /// Same encoding as app/lib/routing/settler-actions.ts `transmuterAction`: Settler approves the
+    /// transmuter and patches the amount at byte 4.
+    function _transmute(IERC20 sellToken, bytes4 selector) internal pure returns (bytes memory) {
+        return abi.encodeCall(
+            ISettlerActions.BASIC, (address(sellToken), PPM, USDC_TRANSMUTER, 4, abi.encodeWithSelector(selector, 0))
+        );
     }
 
     function _exec(IERC20 token, uint256 amount, bytes[] memory actions, ISettlerBase.AllowedSlippage memory slippage)

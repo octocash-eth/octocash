@@ -36,8 +36,13 @@ forge test -vv
 Fork tests run against `GNOSIS_RPC_URL` (default `https://rpc.gnosischain.com`)
 at `GNOSIS_FORK_BLOCK` (default pinned in the test). They deploy the real
 Settler and go through AllowanceHolder: Uniswap V3 and Sushi V3 swaps with a
-minimum, a swap + fee + transmute + `transferAndCall` exit to the Omnibridge, a
-direct `relayTokens` exit, and a revert below the minimum.
+minimum, Curve swaps through `BASIC` (with a minimum, and a revert below it),
+the USDC transmuter as a 1:1 swap hop both ways (`withdraw` into Curve x3,
+Curve x3 into `deposit`), a swap + fee + transmute + `transferAndCall` exit to
+the Omnibridge, a direct `relayTokens` exit, and a revert below the minimum.
+
+Gnosis venues are Uniswap V3, Sushi V3, Curve and the USDC transmuter. Curve
+and the transmuter need no contract code: they are `BASIC` calls.
 
 Settler keeps 1 wei of every token it spends, so a bridged amount is the
 Settler balance minus 1 wei.

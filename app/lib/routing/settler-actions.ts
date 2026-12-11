@@ -1,14 +1,4 @@
-import {
-  type Address,
-  encodeFunctionData,
-  encodePacked,
-  erc20Abi,
-  type Hex,
-  maxUint256,
-  pad,
-  parseAbi,
-  zeroAddress,
-} from "viem";
+import { type Address, encodeFunctionData, encodePacked, erc20Abi, type Hex, pad, parseAbi, zeroAddress } from "viem";
 import { HOME_OMNIBRIDGE, USDC_ON_XDAI, USDC_TRANSMUTER } from "~/data/omnibridge-contracts";
 import { OCTOCASH_FEE_WALLET, OCTOCASH_ROUTE_FEE_PPM, PPM, SETTLER_NATIVE } from "~/data/settler";
 import { SWAP_VENUES } from "~/data/swap-venues";
@@ -141,32 +131,6 @@ function curveAction(hop: QuotedHop, minOut: bigint): Hex {
   });
 }
 
-const balancerVaultAbi = parseAbi([
-  "function swap((bytes32 poolId, uint8 kind, address assetIn, address assetOut, uint256 amount, bytes userData) singleSwap, (address sender, bool fromInternalBalance, address recipient, bool toInternalBalance) funds, uint256 limit, uint256 deadline) returns (uint256)",
-]);
-
-/** Settler approves the vault for the sold amount, then the vault pulls it from and pays Settler. */
-export function balancerV2Action(settler: Address, hop: QuotedHop, minOut: bigint, vault: Address): Hex {
-  if (!hop.poolId) throw new Error("Balancer V2 hop requires a poolId");
-  const data = encodeFunctionData({
-    abi: balancerVaultAbi,
-    functionName: "swap",
-    args: [
-      { poolId: hop.poolId, kind: 0, assetIn: hop.tokenIn, assetOut: hop.tokenOut, amount: 0n, userData: "0x" },
-      { sender: settler, fromInternalBalance: false, recipient: settler, toInternalBalance: false },
-      minOut,
-      maxUint256,
-    ],
-  });
-  // SingleSwap.amount: selector(4) + head(offset 32 + funds 4*32 + limit 32 + deadline 32 = 224) + 4 fields(poolId, kind, assetIn, assetOut = 128) = byte 356.
-  const amountOffset = 4n + (32n + 4n * 32n + 32n + 32n) + 4n * 32n;
-  return encodeFunctionData({
-    abi: actionsAbi,
-    functionName: "BASIC",
-    args: [hop.tokenIn, PPM, vault, amountOffset, data],
-  });
-}
-
 export function hopAction(settler: Address, hop: QuotedHop, minOut: bigint, chainId?: number): Hex {
   switch (hop.venue) {
     case "uniswap-v2":
@@ -179,11 +143,8 @@ export function hopAction(settler: Address, hop: QuotedHop, minOut: bigint, chai
       return v4Action(settler, hop, minOut);
     case "curve":
       return curveAction(hop, minOut);
-    case "balancer-v2": {
-      const vault = chainId === undefined ? undefined : SWAP_VENUES[chainId]?.balancerV2?.vault;
-      if (!vault) throw new Error("Balancer V2 hop requires a chain with a Balancer vault");
-      return balancerV2Action(settler, hop, minOut, vault);
-    }
+    case "transmuter":
+      return transmuterHopAction(hop, chainId);
   }
 }
 
@@ -235,19 +196,44 @@ export function burnAction(
   });
 }
 
-const transmuterAbi = parseAbi(["function withdraw(uint256 amount)"]);
+const transmuterAbi = parseAbi(["function withdraw(uint256 amount)", "function deposit(uint256 amount)"]);
 const erc677Abi = parseAbi(["function transferAndCall(address to, uint256 value, bytes data) returns (bool)"]);
 const homeMediatorAbi = parseAbi(["function relayTokens(address token, address receiver, uint256 value)"]);
 
-/** Unwraps Settler's USDC.e into the bridge's legacy "USD//C on xDai" through the USDC transmuter (Gnosis). */
-export function transmuterWithdrawAction(usdcE: Address): Hex {
-  // amount is the first argument: byte 4
-  const data = encodeFunctionData({ abi: transmuterAbi, functionName: "withdraw", args: [0n] });
+function transmuterAction(sellToken: Address, functionName: "withdraw" | "deposit"): Hex {
+  // amount is the first argument: byte 4. Basic.sol approves the transmuter for it.
+  const data = encodeFunctionData({ abi: transmuterAbi, functionName, args: [0n] });
   return encodeFunctionData({
     abi: actionsAbi,
     functionName: "BASIC",
-    args: [usdcE, PPM, USDC_TRANSMUTER, 4n, data],
+    args: [sellToken, PPM, USDC_TRANSMUTER, 4n, data],
   });
+}
+
+/** Unwraps Settler's USDC.e into the bridge's legacy "USD//C on xDai" through the USDC transmuter (Gnosis). */
+export function transmuterWithdrawAction(usdcE: Address): Hex {
+  return transmuterAction(usdcE, "withdraw");
+}
+
+/** Turns Settler's legacy "USD//C on xDai" into USDC.e through the USDC transmuter (Gnosis). */
+export function transmuterDepositAction(usdc: Address): Hex {
+  return transmuterAction(usdc, "deposit");
+}
+
+/**
+ * A transmuter swap hop: exactly 1:1 by contract, so it carries no minimum of its own (the next hop's
+ * minimum, or the route's payout minimum, covers the leg). Only the chain's configured transmuter
+ * and its two tokens are accepted.
+ */
+function transmuterHopAction(hop: QuotedHop, chainId?: number): Hex {
+  const t = chainId === undefined ? undefined : SWAP_VENUES[chainId]?.transmuter;
+  const same = (a: Address, b: Address) => a.toLowerCase() === b.toLowerCase();
+  if (!t || !hop.pool || !same(hop.pool, t.address) || !same(t.address, USDC_TRANSMUTER)) {
+    throw new Error("Transmuter hop requires the chain's USDC transmuter");
+  }
+  if (same(hop.tokenIn, t.usdcE) && same(hop.tokenOut, t.usdc)) return transmuterWithdrawAction(t.usdcE);
+  if (same(hop.tokenIn, t.usdc) && same(hop.tokenOut, t.usdcE)) return transmuterDepositAction(t.usdc);
+  throw new Error(`Transmuter cannot swap ${hop.tokenIn} for ${hop.tokenOut}`);
 }
 
 /**

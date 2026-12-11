@@ -1,7 +1,7 @@
 import { getAddress, isAddress } from "viem";
 import { describe, expect, it } from "vitest";
 
-import { USDC_ON_XDAI } from "./omnibridge-contracts";
+import { USDC_ON_XDAI, USDC_TRANSMUTER } from "./omnibridge-contracts";
 import * as settler from "./settler";
 import { SWAP_VENUES } from "./swap-venues";
 import { USDC } from "./token-contracts";
@@ -66,8 +66,7 @@ describe("settler and swap venue data", () => {
     expect(v.uniswapV3?.forkId).toBe(0);
     expect(v.sushiV3?.forkId).toBe(2);
     expect(v.sushiV3?.feeTiers).toEqual([100, 500, 3000, 10000]);
-    expect(v.balancerV2?.vault).toBe("0xBA12222222228d8Ba445958a75a0704d566BF2C8");
-    expect(v.balancerV2?.pools).toHaveLength(3);
+    expect(v.transmuter).toEqual({ address: USDC_TRANSMUTER, usdcE: USDC[100], usdc: USDC_ON_XDAI });
     expect(v.curvePools).toHaveLength(2);
     for (const address of collectAddresses(v)) expect(getAddress(address)).toBe(address);
   });

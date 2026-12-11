@@ -12,7 +12,8 @@ export interface Leg {
 
 const V2_GAS_UNITS = 80_000n;
 const CURVE_GAS_UNITS = 180_000n;
-export const BALANCER_V2_GAS_UNITS = 150_000n;
+/** Basic.sol's approve plus the transmuter's transferFrom, mint or burn, and transfer: about 100k. */
+export const TRANSMUTER_GAS_UNITS = 100_000n;
 const MIN_SQRT_RATIO = 4295128739n;
 const MAX_SQRT_RATIO = 1461446703485210103287273052203988822378723970342n;
 
@@ -85,37 +86,23 @@ const v4QuoterAbi = [
   },
 ] as const;
 
-const balancerVaultAbi = [
+const balanceOfAbi = [
   {
     type: "function",
-    name: "queryBatchSwap",
-    stateMutability: "nonpayable",
-    inputs: [
-      { name: "kind", type: "uint8" },
-      {
-        name: "swaps",
-        type: "tuple[]",
-        components: [
-          { name: "poolId", type: "bytes32" },
-          { name: "assetInIndex", type: "uint256" },
-          { name: "assetOutIndex", type: "uint256" },
-          { name: "amount", type: "uint256" },
-          { name: "userData", type: "bytes" },
-        ],
-      },
-      { name: "assets", type: "address[]" },
-      {
-        name: "funds",
-        type: "tuple",
-        components: [
-          { name: "sender", type: "address" },
-          { name: "fromInternalBalance", type: "bool" },
-          { name: "recipient", type: "address" },
-          { name: "toInternalBalance", type: "bool" },
-        ],
-      },
-    ],
-    outputs: [{ name: "assetDeltas", type: "int256[]" }],
+    name: "balanceOf",
+    stateMutability: "view",
+    inputs: [{ name: "account", type: "address" }],
+    outputs: [{ type: "uint256" }],
+  },
+] as const;
+
+const minterAllowanceAbi = [
+  {
+    type: "function",
+    name: "minterAllowance",
+    stateMutability: "view",
+    inputs: [{ name: "minter", type: "address" }],
+    outputs: [{ type: "uint256" }],
   },
 ] as const;
 
@@ -295,28 +282,21 @@ export async function quoteLegs(chainId: number, legs: Leg[], blockNumber: bigin
       });
     }
 
-    if (venues.balancerV2) {
-      const { vault, pools } = venues.balancerV2;
-      for (const pool of pools) {
-        if (!pool.tokens.some((t) => sameAddr(t, tokenIn)) || !pool.tokens.some((t) => sameAddr(t, tokenOut))) continue;
+    if (venues.transmuter) {
+      // 1:1 both ways. `withdraw` (USDC.e -> USDC) pays out of the legacy USDC the transmuter
+      // holds; `deposit` (USDC -> USDC.e) mints USDC.e within the transmuter's minter allowance.
+      const { address: transmuter, usdcE, usdc } = venues.transmuter;
+      const withdraw = sameAddr(tokenIn, usdcE) && sameAddr(tokenOut, usdc);
+      const deposit = sameAddr(tokenIn, usdc) && sameAddr(tokenOut, usdcE);
+      if (withdraw || deposit) {
         candidates.push({
           leg,
-          hop: { ...base, venue: "balancer-v2", fee: 0, pool: vault, poolId: pool.poolId },
-          call: {
-            address: vault,
-            abi: balancerVaultAbi,
-            functionName: "queryBatchSwap",
-            args: [
-              0, // GIVEN_IN
-              [{ poolId: pool.poolId, assetInIndex: 0n, assetOutIndex: 1n, amount: amountIn, userData: "0x" }],
-              [tokenIn, tokenOut],
-              { sender: vault, fromInternalBalance: false, recipient: vault, toInternalBalance: false },
-            ],
-          },
-          read: (result) => {
-            const out = -(result as readonly bigint[])[1];
-            return out > 0n ? { amountOut: out, gasUnits: BALANCER_V2_GAS_UNITS } : null;
-          },
+          hop: { ...base, venue: "transmuter", fee: 0, pool: transmuter },
+          call: withdraw
+            ? { address: usdc, abi: balanceOfAbi, functionName: "balanceOf", args: [transmuter] }
+            : { address: usdcE, abi: minterAllowanceAbi, functionName: "minterAllowance", args: [transmuter] },
+          read: (result) =>
+            (result as bigint) >= amountIn ? { amountOut: amountIn, gasUnits: TRANSMUTER_GAS_UNITS } : null,
         });
       }
     }
