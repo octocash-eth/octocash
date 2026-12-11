@@ -7,7 +7,8 @@ const existingPools = vi.fn();
 vi.mock("./multicall", () => ({ quoteMany: (...a: unknown[]) => quoteMany(...a) }));
 vi.mock("./pools", () => ({ existingPools: (...a: unknown[]) => existingPools(...a) }));
 
-import { quoteLegs } from "./quote-legs";
+import { SWAP_VENUES } from "~/data/swap-venues";
+import { BALANCER_V2_GAS_UNITS, quoteLegs } from "./quote-legs";
 
 const WETH = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" as Address;
 const USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
@@ -298,5 +299,58 @@ describe("quoteLegs", () => {
     const light = calls.filter((c) => c.functionName !== "quoteExactInputSingle");
     expect(light.map((c) => c.functionName)).toEqual(expect.arrayContaining(["getReserves", "get_dy"]));
     expect(light.every((c) => c.heavy === undefined)).toBe(true);
+  });
+});
+
+describe("balancer-v2 legs", () => {
+  const VAULT = "0x00000000000000000000000000000000000000B1" as Address;
+  const POOL_ID = `0x${"ab".repeat(32)}` as const;
+  const OTHER = "0x00000000000000000000000000000000000000e1" as Address;
+
+  beforeEach(() => {
+    quoteMany.mockReset();
+    existingPools.mockReset();
+    existingPools.mockResolvedValue(idx({ v4: () => false }));
+    SWAP_VENUES[1] = {
+      ...SWAP_VENUES[1],
+      curvePools: [],
+      balancerV2: { vault: VAULT, pools: [{ poolId: POOL_ID, tokens: [USDC, USDT, OTHER], label: "test" }] },
+    };
+  });
+
+  test("quotes balancer-v2 legs from queryBatchSwap deltas", async () => {
+    answerWith((c) => (hasFn(c, "queryBatchSwap") ? [leg.amountIn, -990_000n] : undefined));
+    const [best] = await quoteLegs(1, [leg], 100n);
+    expect(best).toMatchObject({
+      venue: "balancer-v2",
+      poolId: POOL_ID,
+      pool: VAULT,
+      fee: 0,
+      amountOut: 990_000n,
+      gasUnits: BALANCER_V2_GAS_UNITS,
+    });
+    const call = quoteMany.mock.calls[0][1].find((c: QuoteCall) => hasFn(c, "queryBatchSwap")) as QuoteCall;
+    expect(call.address).toBe(VAULT);
+    expect(call.heavy).toBeUndefined();
+    expect(call.args).toEqual([
+      0,
+      [{ poolId: POOL_ID, assetInIndex: 0n, assetOutIndex: 1n, amount: leg.amountIn, userData: "0x" }],
+      [USDC, USDT],
+      { sender: VAULT, fromInternalBalance: false, recipient: VAULT, toInternalBalance: false },
+    ]);
+  });
+
+  test("offers legs only for pools holding both tokens", async () => {
+    answerWith((c) => (hasFn(c, "queryBatchSwap") ? [1n, -5n] : undefined));
+    await quoteLegs(1, [leg, { tokenIn: USDC, tokenOut: WETH, amountIn: 1n }], 100n);
+    const calls = quoteMany.mock.calls[0][1].filter((c: QuoteCall) => hasFn(c, "queryBatchSwap")) as QuoteCall[];
+    expect(calls).toHaveLength(1);
+    expect((calls[0].args[2] as Address[])[1]).toBe(USDT);
+  });
+
+  test("drops a balancer-v2 quote with a non-positive output", async () => {
+    answerWith((c) => (hasFn(c, "queryBatchSwap") ? [1n, 0n] : undefined));
+    const [best] = await quoteLegs(1, [leg], 100n);
+    expect(best).toBeNull();
   });
 });

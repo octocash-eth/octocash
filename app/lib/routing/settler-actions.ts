@@ -1,5 +1,16 @@
-import { type Address, encodeFunctionData, encodePacked, erc20Abi, type Hex, pad, parseAbi, zeroAddress } from "viem";
+import {
+  type Address,
+  encodeFunctionData,
+  encodePacked,
+  erc20Abi,
+  type Hex,
+  maxUint256,
+  pad,
+  parseAbi,
+  zeroAddress,
+} from "viem";
 import { OCTOCASH_FEE_WALLET, OCTOCASH_ROUTE_FEE_PPM, PPM, SETTLER_NATIVE } from "~/data/settler";
+import { SWAP_VENUES } from "~/data/swap-venues";
 import type { QuotedHop } from "./types";
 
 // Action signatures from 0x-settler src/ISettlerActions.sol (release 2026-11-24).
@@ -129,7 +140,33 @@ function curveAction(hop: QuotedHop, minOut: bigint): Hex {
   });
 }
 
-export function hopAction(settler: Address, hop: QuotedHop, minOut: bigint): Hex {
+const balancerVaultAbi = parseAbi([
+  "function swap((bytes32 poolId, uint8 kind, address assetIn, address assetOut, uint256 amount, bytes userData) singleSwap, (address sender, bool fromInternalBalance, address recipient, bool toInternalBalance) funds, uint256 limit, uint256 deadline) returns (uint256)",
+]);
+
+/** Settler approves the vault for the sold amount, then the vault pulls it from and pays Settler. */
+export function balancerV2Action(settler: Address, hop: QuotedHop, minOut: bigint, vault: Address): Hex {
+  if (!hop.poolId) throw new Error("Balancer V2 hop requires a poolId");
+  const data = encodeFunctionData({
+    abi: balancerVaultAbi,
+    functionName: "swap",
+    args: [
+      { poolId: hop.poolId, kind: 0, assetIn: hop.tokenIn, assetOut: hop.tokenOut, amount: 0n, userData: "0x" },
+      { sender: settler, fromInternalBalance: false, recipient: settler, toInternalBalance: false },
+      minOut,
+      maxUint256,
+    ],
+  });
+  // SingleSwap.amount: selector(4) + head(offset 32 + funds 4*32 + limit 32 + deadline 32 = 224) + 4 fields(poolId, kind, assetIn, assetOut = 128) = byte 356.
+  const amountOffset = 4n + (32n + 4n * 32n + 32n + 32n) + 4n * 32n;
+  return encodeFunctionData({
+    abi: actionsAbi,
+    functionName: "BASIC",
+    args: [hop.tokenIn, PPM, vault, amountOffset, data],
+  });
+}
+
+export function hopAction(settler: Address, hop: QuotedHop, minOut: bigint, chainId?: number): Hex {
   switch (hop.venue) {
     case "uniswap-v2":
       return v2Action(settler, hop, minOut);
@@ -140,6 +177,11 @@ export function hopAction(settler: Address, hop: QuotedHop, minOut: bigint): Hex
       return v4Action(settler, hop, minOut);
     case "curve":
       return curveAction(hop, minOut);
+    case "balancer-v2": {
+      const vault = chainId === undefined ? undefined : SWAP_VENUES[chainId]?.balancerV2?.vault;
+      if (!vault) throw new Error("Balancer V2 hop requires a chain with a Balancer vault");
+      return balancerV2Action(settler, hop, minOut, vault);
+    }
   }
 }
 

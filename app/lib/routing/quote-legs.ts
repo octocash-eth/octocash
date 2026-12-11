@@ -12,6 +12,7 @@ export interface Leg {
 
 const V2_GAS_UNITS = 80_000n;
 const CURVE_GAS_UNITS = 180_000n;
+export const BALANCER_V2_GAS_UNITS = 150_000n;
 const MIN_SQRT_RATIO = 4295128739n;
 const MAX_SQRT_RATIO = 1461446703485210103287273052203988822378723970342n;
 
@@ -81,6 +82,40 @@ const v4QuoterAbi = [
       { name: "amountOut", type: "uint256" },
       { name: "gasEstimate", type: "uint256" },
     ],
+  },
+] as const;
+
+const balancerVaultAbi = [
+  {
+    type: "function",
+    name: "queryBatchSwap",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "kind", type: "uint8" },
+      {
+        name: "swaps",
+        type: "tuple[]",
+        components: [
+          { name: "poolId", type: "bytes32" },
+          { name: "assetInIndex", type: "uint256" },
+          { name: "assetOutIndex", type: "uint256" },
+          { name: "amount", type: "uint256" },
+          { name: "userData", type: "bytes" },
+        ],
+      },
+      { name: "assets", type: "address[]" },
+      {
+        name: "funds",
+        type: "tuple",
+        components: [
+          { name: "sender", type: "address" },
+          { name: "fromInternalBalance", type: "bool" },
+          { name: "recipient", type: "address" },
+          { name: "toInternalBalance", type: "bool" },
+        ],
+      },
+    ],
+    outputs: [{ name: "assetDeltas", type: "int256[]" }],
   },
 ] as const;
 
@@ -257,6 +292,32 @@ export async function quoteLegs(chainId: number, legs: Leg[], blockNumber: bigin
         },
         read: (result) => ((result as bigint) > 0n ? { amountOut: result as bigint, gasUnits: CURVE_GAS_UNITS } : null),
       });
+    }
+
+    if (venues.balancerV2) {
+      const { vault, pools } = venues.balancerV2;
+      for (const pool of pools) {
+        if (!pool.tokens.some((t) => sameAddr(t, tokenIn)) || !pool.tokens.some((t) => sameAddr(t, tokenOut))) continue;
+        candidates.push({
+          leg,
+          hop: { ...base, venue: "balancer-v2", fee: 0, pool: vault, poolId: pool.poolId },
+          call: {
+            address: vault,
+            abi: balancerVaultAbi,
+            functionName: "queryBatchSwap",
+            args: [
+              0, // GIVEN_IN
+              [{ poolId: pool.poolId, assetInIndex: 0n, assetOutIndex: 1n, amount: amountIn, userData: "0x" }],
+              [tokenIn, tokenOut],
+              { sender: vault, fromInternalBalance: false, recipient: vault, toInternalBalance: false },
+            ],
+          },
+          read: (result) => {
+            const out = -(result as readonly bigint[])[1];
+            return out > 0n ? { amountOut: out, gasUnits: BALANCER_V2_GAS_UNITS } : null;
+          },
+        });
+      }
     }
   });
 

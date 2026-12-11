@@ -158,6 +158,7 @@ const VENUE_NAMES: Record<Venue, string> = {
   "pancake-v3": "PancakeSwap V3",
   "uniswap-v4": "Uniswap V4",
   curve: "Curve",
+  "balancer-v2": "Balancer V2",
 };
 
 /** Distinct venues across a route step's legs, in first-seen order. */

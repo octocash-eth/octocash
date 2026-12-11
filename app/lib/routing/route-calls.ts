@@ -247,14 +247,14 @@ function burnTarget(chainId: number, destinationChainId: number, routeOut: Addre
  * left, so the sweep can return it; ETH a hop bought is wrapped before the next hop or the leg's
  * end. A native input is wrapped first unless its first hop sells native.
  */
-function legSwapActions(settler: Address, leg: PreparedLeg, wrappedNative: Address): Hex[] {
+function legSwapActions(settler: Address, leg: PreparedLeg, wrappedNative: Address, chainId: number): Hex[] {
   const actions: Hex[] = [];
   let holdsEth = leg.native;
   for (const h of leg.hops) {
     const sellsEth = h.native === "in";
     if (sellsEth && !holdsEth) actions.push(unwrapAction(wrappedNative));
     if (!sellsEth && holdsEth) actions.push(wrapAction(wrappedNative));
-    actions.push(hopAction(settler, h, withSlippage(h.amountOut)));
+    actions.push(hopAction(settler, h, withSlippage(h.amountOut), chainId));
     if (sellsEth) actions.push(wrapAction(wrappedNative));
     holdsEth = h.native === "out";
   }
@@ -305,7 +305,7 @@ function encodeRouteCalls(
     legs = orderRouteLegs(legs.map((l) => ({ token: l.input.token, hops: l.hops }))).map((i) => legs[i]);
   }
 
-  const swapActions: Hex[] = legs.flatMap((l) => legSwapActions(settler, l, wrappedNative));
+  const swapActions: Hex[] = legs.flatMap((l) => legSwapActions(settler, l, wrappedNative, chainId));
   // After every leg's swaps, so a sweep never takes a later leg's input.
   const sweepActions = sweptTokens(legs, wrappedNative).map((token) => sweepAction(token, sender));
 

@@ -1,4 +1,4 @@
-import type { Address } from "viem";
+import type { Address, Hex } from "viem";
 import { arbitrum, base, linea, mainnet, optimism, polygon, unichain } from "viem/chains";
 
 import { USDC } from "./token-contracts";
@@ -15,6 +15,12 @@ export interface CurvePool {
   underlying?: boolean;
 }
 
+export interface BalancerV2Pool {
+  poolId: Hex;
+  tokens: Address[];
+  label: string;
+}
+
 export interface ChainVenues {
   wrappedNative: Address;
   /** Intermediate tokens tried when searching multi-hop paths. */
@@ -29,6 +35,7 @@ export interface ChainVenues {
     pools: [fee: number, tickSpacing: number][];
   };
   curvePools: CurvePool[];
+  balancerV2?: { vault: Address; pools: BalancerV2Pool[] };
 }
 
 // Settler fork ids, from 0x-settler `src/core/univ3forks` and `src/core/univ4forks`.
