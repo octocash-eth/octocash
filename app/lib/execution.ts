@@ -43,6 +43,7 @@ import {
   executeOmnibridgeBurn,
   executeOmnibridgeClaim,
   executeOmnibridgeDeposit,
+  omnibridgeInitiatedAbi,
   retrieveOmnibridgeClaims,
   waitForOmnibridgeDelivery,
 } from "./omnibridge";
@@ -816,7 +817,7 @@ async function tryReconcileFromChain(
       const logs = (receipt.logs ?? []) as Log[];
       // The hash must be the route tx itself: a burn route's must have emitted
       // the DepositForBurn (the attestation reads it), a payout's must have
-      // delivered to the recipient. Anything else (e.g. the approve) is
+      // delivered to the recipient, an omnibridge's must have emitted TokensBridgingInitiated. Anything else (e.g. the approve) is
       // unrelated to this step.
       if (!data || routeDeliveredAmount(step, data, logs) === null) {
         return { kind: "reverted" };
@@ -1127,7 +1128,12 @@ async function quoteRouteStep(step: TransactionStep, inputs: readonly TokenAmoun
   const target: Omit<TokenAmount, "amount"> = {
     token: data.outputToken,
     chainId: step.chainId,
-    walletAddress: data.ending.kind === "payout" ? data.ending.recipient : data.ending.mintRecipient,
+    walletAddress:
+      data.ending.kind === "payout"
+        ? data.ending.recipient
+        : data.ending.kind === "omnibridge"
+          ? data.ending.receiver
+          : data.ending.mintRecipient,
     symbol: step.outputToken.symbol,
     decimals: step.outputToken.decimals,
   };
@@ -1242,10 +1248,20 @@ const isNativeToken = (token: Address) => isAddressEqual(token, zeroAddress) || 
  * - burns: the TokenMessenger's `DepositForBurn` amount (before Circle's fee);
  * - native payouts: the wrapped-native `Withdrawal` by Settler (the unwrap,
  *   which runs after the fee, so it is the net payout);
- * - ERC-20 payouts: Transfers of the output token to the recipient.
+ * - ERC-20 payouts: Transfers of the output token to the recipient;
+ * - omnibridge: the sum of the Home Omnibridge's `TokensBridgingInitiated` values (1:1 on the
+ *   mainnet side).
  */
 function routeDeliveredAmount(step: TransactionStep, data: RouteStepData, logs: Log[]): bigint | null {
   if (data.ending.kind === "burn") return burnedAmount(step.chainId, logs);
+  if (data.ending.kind === "omnibridge") {
+    const initiated = parseEventLogs({
+      abi: omnibridgeInitiatedAbi,
+      eventName: "TokensBridgingInitiated",
+      logs,
+    }).filter((log) => isAddressEqual(log.address, HOME_OMNIBRIDGE));
+    return initiated.length > 0 ? initiated.reduce((sum, log) => sum + log.args.value, 0n) : null;
+  }
   if (isNativeToken(data.outputToken) || isNativeToken(step.outputToken.token)) {
     const wrapped = SWAP_VENUES[step.chainId]?.wrappedNative;
     if (!wrapped) return null;

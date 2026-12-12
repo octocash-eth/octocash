@@ -13,10 +13,16 @@ import {
   parseAbi,
   parseEther,
   publicActions,
+  toHex,
   type TransactionReceipt,
   walletActions,
 } from "viem";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { gnosis } from "viem/chains";
+import { PINNED_SETTLER, PINNED_SETTLER_CODEHASH } from "../app/data/settler";
 import { SWAP_VENUES } from "../app/data/swap-venues";
+import { __resetSettlerGuard, invalidateLiveSettler } from "../app/lib/routing/settler-guard";
 import { getTestClients } from "./integration-global-setup";
 
 /** Fork helpers shared by the Settler integration files: wallets, token balances, one-block batches. */
@@ -121,4 +127,75 @@ export async function sendInOneBlock(chainId: number, from: Address, calls: Call
   const failed = receipts.findIndex((r) => r.status !== "success");
   if (failed >= 0) throw new Error(`call ${failed} of the one-block batch reverted`);
   return receipts;
+}
+
+// Vitest runs from the repo root (the integration project shares its config).
+const GNOSIS_SETTLER_OUT = join(process.cwd(), "contracts/gnosis-settler/out");
+
+/** The GnosisSettler Foundry artifact, found by contract name (run `forge build` in contracts/gnosis-settler). */
+function gnosisSettlerArtifact(): { abi: unknown[]; bytecode: { object: Hex } } {
+  let dirs: string[];
+  try {
+    dirs = readdirSync(GNOSIS_SETTLER_OUT);
+  } catch {
+    throw new Error(`no ${GNOSIS_SETTLER_OUT}: run \`forge build\` in contracts/gnosis-settler first`);
+  }
+  for (const dir of dirs) {
+    try {
+      return JSON.parse(readFileSync(join(GNOSIS_SETTLER_OUT, dir, "GnosisSettler.json"), "utf8"));
+    } catch {
+      // not in this source folder
+    }
+  }
+  throw new Error("GnosisSettler artifact not found: run `forge build` in contracts/gnosis-settler first");
+}
+
+let savedGnosisPin: { settler?: Address; codeHash?: Hex } | undefined;
+
+/**
+ * Deploys the GnosisSettler artifact on the Gnosis fork (chain id 100, so the patched constructor
+ * runs without the 0x registry) and pins it, address and runtime code hash, for this test process.
+ * When `PINNED_SETTLER[100]` already has code on the fork (a real deployment), pins that instead.
+ * Call `restoreGnosisSettlerPin` in `afterAll`.
+ */
+export async function deployGnosisSettler(): Promise<Address> {
+  const c = forkClient(gnosis.id);
+  savedGnosisPin ??= { settler: PINNED_SETTLER[gnosis.id], codeHash: PINNED_SETTLER_CODEHASH[gnosis.id] };
+  let settler = PINNED_SETTLER[gnosis.id];
+  const existing = settler ? await c.getCode({ address: settler }) : undefined;
+  if (!settler || !existing || existing === "0x") {
+    const { abi, bytecode } = gnosisSettlerArtifact();
+    const deployer: Address = "0xde91000000000000000000000000000000000100";
+    await fund(gnosis.id, deployer);
+    const hash = await c.deployContract({
+      abi,
+      bytecode: bytecode.object,
+      args: [toHex("octocash-fork-test".padEnd(20, "-").slice(0, 20))],
+      account: deployer,
+      chain: c.chain,
+    });
+    const receipt = await c.waitForTransactionReceipt({ hash });
+    if (receipt.status !== "success" || !receipt.contractAddress) throw new Error("GnosisSettler deploy reverted");
+    settler = receipt.contractAddress;
+  }
+  const code = await c.getCode({ address: settler });
+  if (!code || code === "0x") throw new Error(`no code at the Gnosis Settler ${settler}`);
+  PINNED_SETTLER[gnosis.id] = settler;
+  PINNED_SETTLER_CODEHASH[gnosis.id] = keccak256(code);
+  invalidateLiveSettler(gnosis.id);
+  __resetSettlerGuard();
+  return settler;
+}
+
+/** Puts back the Gnosis pin `deployGnosisSettler` replaced. */
+export function restoreGnosisSettlerPin(): void {
+  if (!savedGnosisPin) return;
+  const { settler, codeHash } = savedGnosisPin;
+  if (settler) PINNED_SETTLER[gnosis.id] = settler;
+  else delete PINNED_SETTLER[gnosis.id];
+  if (codeHash) PINNED_SETTLER_CODEHASH[gnosis.id] = codeHash;
+  else delete PINNED_SETTLER_CODEHASH[gnosis.id];
+  savedGnosisPin = undefined;
+  invalidateLiveSettler(gnosis.id);
+  __resetSettlerGuard();
 }

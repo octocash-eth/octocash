@@ -28,7 +28,13 @@ export type TransactionType =
 
 export type RouteEnding =
   | { kind: "payout"; recipient: Address }
-  | { kind: "burn"; destinationChainId: number; mintRecipient: Address };
+  | { kind: "burn"; destinationChainId: number; mintRecipient: Address }
+  /**
+   * Gnosis only: relay the route output to `receiver` on Ethereum through the Omnibridge.
+   * `bridgedToken` is the Gnosis-side token that enters the bridge: `USDC_ON_XDAI` when the route
+   * ends in USDC.e (unwrapped by the USDC transmuter first), otherwise the route output itself.
+   */
+  | { kind: "omnibridge"; receiver: Address; bridgedToken: Address };
 
 export interface RouteStepData {
   mode: "allowance-holder" | "atomic"; // EOA vs Safe/smart batch

@@ -7,7 +7,7 @@ const existingPools = vi.fn();
 vi.mock("./multicall", () => ({ quoteMany: (...a: unknown[]) => quoteMany(...a) }));
 vi.mock("./pools", () => ({ existingPools: (...a: unknown[]) => existingPools(...a) }));
 
-import { quoteLegs } from "./quote-legs";
+import { quoteLegs, TRANSMUTER_GAS_UNITS } from "./quote-legs";
 
 const WETH = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" as Address;
 const USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
@@ -298,5 +298,57 @@ describe("quoteLegs", () => {
     const light = calls.filter((c) => c.functionName !== "quoteExactInputSingle");
     expect(light.map((c) => c.functionName)).toEqual(expect.arrayContaining(["getReserves", "get_dy"]));
     expect(light.every((c) => c.heavy === undefined)).toBe(true);
+  });
+});
+
+describe("transmuter legs", () => {
+  const TRANSMUTER = "0x0392A2F5Ac47388945D8c84212469F545fAE52B2" as Address;
+  const USDC_E = "0x2a22f9c3b484c3629090FeED35F17Ff8F88f76F0" as Address;
+  const LEGACY = "0xDDAfbb505ad214D7b80b1f830fcCc89B60fb7A83" as Address;
+  const amountIn = 5_000_000n;
+
+  beforeEach(() => {
+    quoteMany.mockReset();
+    existingPools.mockReset();
+    existingPools.mockResolvedValue(idx({ sushi: () => false, v4: () => false }));
+  });
+
+  const quote = (tokenIn: Address, tokenOut: Address) => quoteLegs(100, [{ tokenIn, tokenOut, amountIn }], 100n);
+  const transmuterCalls = () =>
+    (quoteMany.mock.calls[0][1] as QuoteCall[]).filter((c) => hasFn(c, "balanceOf") || hasFn(c, "minterAllowance"));
+
+  test("withdraw (USDC.e -> USDC) quotes 1:1 while the transmuter holds enough legacy USDC", async () => {
+    answerWith((c) => (hasFn(c, "balanceOf") ? amountIn : undefined));
+    const [best] = await quote(USDC_E, LEGACY);
+    expect(best).toMatchObject({
+      venue: "transmuter",
+      pool: TRANSMUTER,
+      fee: 0,
+      amountIn,
+      amountOut: amountIn,
+      gasUnits: TRANSMUTER_GAS_UNITS,
+    });
+    const [call] = transmuterCalls();
+    expect([call.address, call.args]).toEqual([LEGACY, [TRANSMUTER]]);
+  });
+
+  test("deposit (USDC -> USDC.e) quotes 1:1 within the transmuter's minter allowance", async () => {
+    answerWith((c) => (hasFn(c, "minterAllowance") ? amountIn : undefined));
+    const [best] = await quote(LEGACY, USDC_E);
+    expect(best).toMatchObject({ venue: "transmuter", pool: TRANSMUTER, amountOut: amountIn });
+    const [call] = transmuterCalls();
+    expect([call.address, call.args]).toEqual([USDC_E, [TRANSMUTER]]);
+  });
+
+  test("drops the quote when the transmuter can't cover the amount", async () => {
+    answerWith((c) => (hasFn(c, "balanceOf") || hasFn(c, "minterAllowance") ? amountIn - 1n : undefined));
+    expect((await quote(USDC_E, LEGACY))[0]?.venue).not.toBe("transmuter");
+    expect((await quote(LEGACY, USDC_E))[0]?.venue).not.toBe("transmuter");
+  });
+
+  test("offers no transmuter leg for other pairs", async () => {
+    answerWith(() => undefined);
+    await quote(USDC_E, "0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d" as Address);
+    expect(transmuterCalls()).toHaveLength(0);
   });
 });

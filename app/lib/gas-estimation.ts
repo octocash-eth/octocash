@@ -1320,7 +1320,13 @@ export function routeStepOperations(step: TransactionStep): OperationType[] {
   if (!data) return [];
   const erc20Legs = data.legs.filter((leg) => !isAddressEqual(leg.input.token, zeroAddress));
   const prefix: OperationType = data.mode === "atomic" ? "transfer-erc20" : "erc20-approval";
-  return [...erc20Legs.map(() => prefix), "settler-route"];
+  const ops: OperationType[] = [...erc20Legs.map(() => prefix), "settler-route"];
+  // The Omnibridge leg: the USDC.e path adds the transmuter withdraw next to the relay.
+  if (data.ending.kind === "omnibridge") {
+    ops.push("omnibridge-relay");
+    if (isAddressEqual(data.ending.bridgedToken, USDC_ON_XDAI)) ops.push("omnibridge-relay");
+  }
+  return ops;
 }
 
 function getStepOperations(step: TransactionStep): OperationType[] {

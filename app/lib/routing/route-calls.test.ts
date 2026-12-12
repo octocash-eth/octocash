@@ -11,7 +11,7 @@ import {
   parseAbi,
   zeroAddress,
 } from "viem";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 
 const publicClient = { readContract: vi.fn(), getBalance: vi.fn(), simulateCalls: vi.fn() };
 vi.mock("../public-client", () => ({ getPublicClient: () => publicClient }));
@@ -20,20 +20,35 @@ vi.mock("../cctp", async (importOriginal) => ({
   getBridgeFee: vi.fn(),
 }));
 vi.mock("../tokens", () => ({ buildERC20ApprovalCalls: vi.fn() }));
+vi.mock("../omnibridge", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../omnibridge")>()),
+  resolveOmnibridgeTokenPair: vi.fn(),
+}));
 
 import { chainIdToDomain, tokenMessenger } from "~/data/cctp-contracts";
+import { HOME_AMB, HOME_OMNIBRIDGE, USDC_ON_XDAI } from "~/data/omnibridge-contracts";
 import { ALLOWANCE_HOLDER, PINNED_SETTLER, SETTLER_NATIVE } from "~/data/settler";
 import { USDC } from "~/data/token-contracts";
 import type { RouteStepData, TokenAmount, TransactionStep } from "~/lib/types";
 import { getBridgeFee, getDestinationCaller } from "../cctp";
+import { resolveOmnibridgeTokenPair } from "../omnibridge";
 import { buildERC20ApprovalCalls } from "../tokens";
-import { buildRouteCalls, orderRouteLegs, RouteLegConflictError, simulateRouteDelivery } from "./route-calls";
+import {
+  buildPlannedRouteCalls,
+  buildRouteCalls,
+  orderRouteLegs,
+  RouteLegConflictError,
+  simulateRouteDelivery,
+} from "./route-calls";
 import {
   burnAction,
   feeAction,
   hopAction,
+  omnibridgeRelayAction,
+  omnibridgeUsdcAction,
   sweepAction,
   transferFromAction,
+  transmuterWithdrawAction,
   unwrapAction,
   wrapAction,
 } from "./settler-actions";
@@ -137,6 +152,7 @@ beforeEach(() => {
   publicClient.simulateCalls.mockReset();
   vi.mocked(getBridgeFee).mockReset();
   vi.mocked(buildERC20ApprovalCalls).mockReset();
+  vi.mocked(resolveOmnibridgeTokenPair).mockReset();
   vi.mocked(buildERC20ApprovalCalls).mockImplementation(async (t) => {
     const tok = Array.isArray(t) ? t[0] : t;
     return [
@@ -847,8 +863,261 @@ describe("buildRouteCalls guards", () => {
     await expect(buildRouteCalls(step({ legs: [wethLeg()], settler: recipient }), sender)).rejects.toThrow(
       /pinned Settler/,
     );
-    await expect(buildRouteCalls({ ...step({ legs: [wethLeg()] }), chainId: 100 }, sender)).rejects.toThrow(
+    await expect(buildRouteCalls({ ...step({ legs: [wethLeg()] }), chainId: 56 }, sender)).rejects.toThrow(
       /not routed/,
     );
+  });
+});
+
+describe("omnibridge ending (Gnosis)", () => {
+  const GNOSIS = 100;
+  const G_SETTLER: Address = getAddress("0x00000000000000000000000000000000005e771e");
+  const WXDAI: Address = "0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d";
+  const GNO: Address = "0x9C58BAcC331c9aa871AFD802DB6379a98e80CEdb";
+  const GNO_MAINNET: Address = "0x6810e776880C02933D47DB1b9fc05908e5386b96";
+  const USDC_E = USDC[GNOSIS];
+  const receiver: Address = getAddress("0x00000000000000000000000000000000000ec0de");
+  const usdcEnding = { kind: "omnibridge", receiver, bridgedToken: USDC_ON_XDAI } as const;
+  const gnoEnding = { kind: "omnibridge", receiver, bridgedToken: GNO } as const;
+
+  beforeAll(() => {
+    PINNED_SETTLER[GNOSIS] = G_SETTLER;
+  });
+  afterAll(() => {
+    delete PINNED_SETTLER[GNOSIS];
+  });
+
+  const gta = (token: Address, amount: bigint, symbol = "TKN", decimals = 18): TokenAmount => ({
+    ...ta(token, amount, symbol, decimals),
+    chainId: GNOSIS,
+  });
+  const gLeg = (tokenIn: Address, tokenOut: Address, amount: bigint, out: bigint) => ({
+    input: gta(tokenIn, amount),
+    route: { ...route([hop(isNativeIn(tokenIn) ? WXDAI : tokenIn, tokenOut, amount, out)]), chainId: GNOSIS },
+  });
+  const isNativeIn = (t: Address) => t === zeroAddress;
+  function gStep(
+    legs: RouteStepData["legs"],
+    ending: RouteStepData["ending"],
+    outputToken: Address,
+    mode: RouteStepData["mode"] = "allowance-holder",
+  ): TransactionStep {
+    return {
+      id: "g1",
+      type: "route",
+      status: "pending",
+      chainId: GNOSIS,
+      inputTokens: [legs[0].input],
+      outputToken: gta(outputToken, 0n),
+      route: { mode, settler: G_SETTLER, legs, outputToken, ending },
+    };
+  }
+  const wxdaiToUsdcE = () => gLeg(WXDAI, USDC_E, 100n * 10n ** 18n, 99_000_000n);
+  const wxdaiToGno = () => gLeg(WXDAI, GNO, 100n * 10n ** 18n, 7n * 10n ** 17n);
+
+  describe("buildRouteCalls", () => {
+    test("omnibridge USDC ending: fee, transmuter withdraw, then transferAndCall, slippage {0,0,0}", async () => {
+      mockBalances({ [WXDAI.toLowerCase()]: 10n ** 21n });
+      const leg = wxdaiToUsdcE();
+      const { calls, minOutput } = await buildRouteCalls(gStep([leg], usdcEnding, USDC_E), sender);
+      expect(calls).toHaveLength(2);
+      const { actions, slippage } = decodeExecute(decodeExec(calls[1].data as Hex).args[4]);
+      expect(actions).toEqual([
+        transferFromAction(G_SETTLER, WXDAI, leg.input.amount, DEADLINE),
+        hopAction(G_SETTLER, leg.route.hops[0], slip(99_000_000n), GNOSIS),
+        sweepAction(WXDAI, sender),
+        feeAction(USDC_E),
+        transmuterWithdrawAction(USDC_E),
+        omnibridgeUsdcAction(receiver),
+      ]);
+      expect(slippage).toEqual({ recipient: zeroAddress, buyToken: zeroAddress, minAmountOut: 0n });
+      expect(minOutput).toBe(slip(afterFee(99_000_000n)));
+      expect(getBridgeFee).not.toHaveBeenCalled();
+    });
+
+    test("omnibridge twin ending: fee then relayTokens", async () => {
+      mockBalances({ [WXDAI.toLowerCase()]: 10n ** 21n });
+      const { calls, minOutput } = await buildRouteCalls(gStep([wxdaiToGno()], gnoEnding, GNO), sender);
+      const { actions, slippage } = decodeExecute(decodeExec(calls[1].data as Hex).args[4]);
+      expect(actions.slice(-2)).toEqual([feeAction(GNO), omnibridgeRelayAction(GNO, receiver)]);
+      expect(slippage).toEqual({ recipient: zeroAddress, buyToken: zeroAddress, minAmountOut: 0n });
+      expect(minOutput).toBe(slip(afterFee(7n * 10n ** 17n)));
+    });
+
+    test("works in atomic mode", async () => {
+      mockBalances({ [WXDAI.toLowerCase()]: 10n ** 21n });
+      const { calls } = await buildRouteCalls(gStep([wxdaiToUsdcE()], usdcEnding, USDC_E, "atomic"), sender);
+      expect(calls[calls.length - 1].to).toBe(G_SETTLER);
+      const { actions } = decodeExecute(calls[calls.length - 1].data as Hex);
+      expect(actions.slice(-3)).toEqual([
+        feeAction(USDC_E),
+        transmuterWithdrawAction(USDC_E),
+        omnibridgeUsdcAction(receiver),
+      ]);
+    });
+
+    test("native xDAI leg wraps, swaps and relays with value and no approval", async () => {
+      const amount = 100n * 10n ** 18n;
+      mockBalances({}, 10n ** 21n);
+      const leg = gLeg(zeroAddress, USDC_E, amount, 99_000_000n);
+      const { calls } = await buildRouteCalls(gStep([leg], usdcEnding, USDC_E), sender);
+      expect(buildERC20ApprovalCalls).not.toHaveBeenCalled();
+      expect(calls).toHaveLength(1);
+      expect(calls[0].to).toBe(ALLOWANCE_HOLDER);
+      expect(calls[0].value).toBe(amount);
+      const exec = decodeExec(calls[0].data as Hex);
+      expect(exec.args.slice(0, 4)).toEqual([G_SETTLER, SETTLER_NATIVE, amount, G_SETTLER]);
+      expect(decodeExecute(exec.args[4]).actions).toEqual([
+        wrapAction(WXDAI),
+        hopAction(G_SETTLER, leg.route.hops[0], slip(99_000_000n), GNOSIS),
+        sweepAction(WXDAI, sender),
+        feeAction(USDC_E),
+        transmuterWithdrawAction(USDC_E),
+        omnibridgeUsdcAction(receiver),
+      ]);
+    });
+
+    test("buildPlannedRouteCalls encodes the same ending without any fee lookup", () => {
+      const calls = buildPlannedRouteCalls(gStep([wxdaiToGno()], gnoEnding, GNO));
+      expect(calls).toHaveLength(2);
+      const { actions } = decodeExecute(decodeExec(calls[1].data as Hex).args[4]);
+      expect(actions.slice(-2)).toEqual([feeAction(GNO), omnibridgeRelayAction(GNO, receiver)]);
+      expect(getBridgeFee).not.toHaveBeenCalled();
+    });
+
+    test("rejects an omnibridge ending off Gnosis", async () => {
+      mockBalances({ [WETH.toLowerCase()]: 10n ** 19n });
+      const s = step({ legs: [wethLeg()], ending: { kind: "omnibridge", receiver, bridgedToken: BASE_USDC } });
+      await expect(buildRouteCalls(s, sender)).rejects.toThrow(/Gnosis/);
+      expect(() => buildPlannedRouteCalls(s)).toThrow(/Gnosis/);
+    });
+
+    test("rejects a bridgedToken that is neither USDC_ON_XDAI-for-USDC.e nor the route output", async () => {
+      mockBalances({ [WXDAI.toLowerCase()]: 10n ** 21n });
+      const cases: [RouteStepData["legs"][number], Address, Address][] = [
+        // USDC.e itself is not the bridge's token: it must go through the transmuter.
+        [wxdaiToUsdcE(), USDC_E, USDC_E],
+        [wxdaiToUsdcE(), GNO, USDC_E],
+        [wxdaiToGno(), USDC_ON_XDAI, GNO],
+        [wxdaiToGno(), WXDAI, GNO],
+      ];
+      for (const [leg, bridgedToken, out] of cases) {
+        const s = gStep([leg], { kind: "omnibridge", receiver, bridgedToken }, out);
+        await expect(buildRouteCalls(s, sender)).rejects.toThrow(/bridge/i);
+        expect(() => buildPlannedRouteCalls(s)).toThrow(/bridge/i);
+      }
+    });
+  });
+
+  describe("simulateRouteDelivery", () => {
+    const ambAbi = parseAbi(["event UserRequestForSignature(bytes32 indexed messageId, bytes encodedData)"]);
+    const mediatorAbi = parseAbi([
+      "function handleNativeTokens(address token, address recipient, uint256 value)",
+      "function handleBridgedTokens(address token, address recipient, uint256 value)",
+    ]);
+    // AMB v2 header of a real egress message (tx 0xd793957c…fa195): messageId | HOME_OMNIBRIDGE
+    // | FOREIGN_OMNIBRIDGE | gasLimit | 01 01 80 | 64 (100) | 01 (1).
+    const HEADER =
+      "0x00050000a7823d6f1e31569f51861e345b30c6bebf70ebe7000000000001fb5ff6a78083ca3e2a662d6dd1703c939c8ace2e268d88ad09518695c6c3712ac10a214be5109a655671000927c00101806401";
+    const message = (
+      over: { token?: Address; to?: Address; value?: bigint; call?: "handleNativeTokens" | "handleBridgedTokens" } = {},
+    ): Hex =>
+      `${HEADER}${encodeFunctionData({
+        abi: mediatorAbi,
+        functionName: over.call ?? "handleNativeTokens",
+        args: [over.token ?? USDC[1], over.to ?? receiver, over.value ?? 2_000n],
+      }).slice(2)}`;
+    const ambLog = (encodedData: Hex, address: Address = HOME_AMB) => ({
+      address,
+      topics: encodeEventTopics({
+        abi: ambAbi,
+        eventName: "UserRequestForSignature",
+        args: { messageId: pad("0x01") },
+      }),
+      data: encodeAbiParameters([{ type: "bytes" }], [encodedData]),
+    });
+    const simOk = (logs: unknown[]) =>
+      publicClient.simulateCalls.mockResolvedValue({ results: [{ status: "success", logs }] });
+    const calls = [{ to: ALLOWANCE_HOLDER, data: "0x" as Hex }];
+    const usdcStep = () => gStep([wxdaiToUsdcE()], usdcEnding, USDC_E);
+    const gnoStep = () => gStep([wxdaiToGno()], gnoEnding, GNO);
+
+    test("omnibridge passes on a matching message", async () => {
+      simOk([ambLog(message())]);
+      await expect(simulateRouteDelivery(usdcStep(), sender, calls, 1_000n)).resolves.toBeUndefined();
+      // The kept wei: Settler relays balance - 1, still at or above the minimum.
+      simOk([ambLog(message({ value: 1_000n }))]);
+      await expect(simulateRouteDelivery(usdcStep(), sender, calls, 1_000n)).resolves.toBeUndefined();
+    });
+
+    test("omnibridge twin passes when the message carries the token's mainnet counterpart", async () => {
+      vi.mocked(resolveOmnibridgeTokenPair).mockResolvedValue({ gnosisToken: GNO, mainnetToken: GNO_MAINNET });
+      simOk([ambLog(message({ token: GNO_MAINNET }))]);
+      await expect(simulateRouteDelivery(gnoStep(), sender, calls, 1_000n)).resolves.toBeUndefined();
+      expect(resolveOmnibridgeTokenPair).toHaveBeenCalledWith(GNO, GNOSIS);
+    });
+
+    test("a Gnosis-native twin's handleBridgedTokens carries its Gnosis address", async () => {
+      const NATIVE_TWIN: Address = getAddress("0x00000000000000000000000000000000000c0c0a");
+      const s = gStep(
+        [gLeg(WXDAI, NATIVE_TWIN, 10n ** 18n, 5_000n)],
+        { ...gnoEnding, bridgedToken: NATIVE_TWIN },
+        NATIVE_TWIN,
+      );
+      vi.mocked(resolveOmnibridgeTokenPair).mockResolvedValue({ gnosisToken: NATIVE_TWIN, mainnetToken: GNO_MAINNET });
+      simOk([ambLog(message({ call: "handleBridgedTokens", token: NATIVE_TWIN }))]);
+      await expect(simulateRouteDelivery(s, sender, calls, 1_000n)).resolves.toBeUndefined();
+      simOk([ambLog(message({ call: "handleBridgedTokens", token: GNO }))]);
+      await expect(simulateRouteDelivery(s, sender, calls, 1_000n)).rejects.toThrow(/token/);
+    });
+
+    test("fails on a wrong recipient", async () => {
+      simOk([ambLog(message({ to: sender }))]);
+      await expect(simulateRouteDelivery(usdcStep(), sender, calls, 1_000n)).rejects.toThrow(
+        /Route aborted: .*receiver/,
+      );
+    });
+
+    test("fails on the wrong token", async () => {
+      simOk([ambLog(message({ token: GNO_MAINNET }))]);
+      await expect(simulateRouteDelivery(usdcStep(), sender, calls, 1_000n)).rejects.toThrow(/Route aborted: .*token/);
+      vi.mocked(resolveOmnibridgeTokenPair).mockResolvedValue({ gnosisToken: GNO, mainnetToken: GNO_MAINNET });
+      simOk([ambLog(message({ token: USDC[1] }))]);
+      await expect(simulateRouteDelivery(gnoStep(), sender, calls, 1_000n)).rejects.toThrow(/Route aborted: .*token/);
+      vi.mocked(resolveOmnibridgeTokenPair).mockResolvedValue(null);
+      simOk([ambLog(message({ token: GNO_MAINNET }))]);
+      await expect(simulateRouteDelivery(gnoStep(), sender, calls, 1_000n)).rejects.toThrow(/Route aborted: .*token/);
+    });
+
+    test("fails below minimum", async () => {
+      simOk([ambLog(message({ value: 999n }))]);
+      await expect(simulateRouteDelivery(usdcStep(), sender, calls, 1_000n)).rejects.toThrow(
+        /Route aborted: .*minimum/,
+      );
+    });
+
+    test("fails on zero or two messages, ignoring messages from other contracts", async () => {
+      simOk([]);
+      await expect(simulateRouteDelivery(usdcStep(), sender, calls, 1_000n)).rejects.toThrow(/Route aborted: .*0/);
+      simOk([ambLog(message()), ambLog(message())]);
+      await expect(simulateRouteDelivery(usdcStep(), sender, calls, 1_000n)).rejects.toThrow(/Route aborted: .*2/);
+      simOk([ambLog(message(), HOME_OMNIBRIDGE)]);
+      await expect(simulateRouteDelivery(usdcStep(), sender, calls, 1_000n)).rejects.toThrow(/Route aborted: .*0/);
+    });
+
+    test("fails on an undecodable message and on a revert", async () => {
+      simOk([ambLog(`${HEADER}1234` as Hex)]);
+      await expect(simulateRouteDelivery(usdcStep(), sender, calls, 1_000n)).rejects.toThrow(/Route aborted/);
+      publicClient.simulateCalls.mockResolvedValue({ results: [{ status: "failure", error: new Error("boom") }] });
+      await expect(simulateRouteDelivery(usdcStep(), sender, calls, 1_000n)).rejects.toThrow(/reverted: boom/);
+    });
+
+    test("warns and passes when eth_simulateV1 is unavailable", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      publicClient.simulateCalls.mockRejectedValue(new Error("the method eth_simulateV1 does not exist"));
+      await expect(simulateRouteDelivery(usdcStep(), sender, calls, 1_000n)).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalled();
+      warn.mockRestore();
+    });
   });
 });

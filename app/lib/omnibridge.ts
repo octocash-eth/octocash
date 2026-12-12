@@ -1,13 +1,19 @@
 import {
   type Address,
   type Call,
+  decodeFunctionData,
   encodeAbiParameters,
   encodeFunctionData,
+  getAddress,
   type Hex,
+  hexToBigInt,
+  hexToNumber,
   isAddressEqual,
   keccak256,
   parseAbi,
   parseEventLogs,
+  size,
+  slice,
   zeroAddress,
 } from "viem";
 import { gnosis, mainnet } from "viem/chains";
@@ -111,7 +117,7 @@ const foreignAmbAbi = parseAbi([
   "function executeSignatures(bytes data, bytes signatures) external",
 ]);
 
-const omnibridgeInitiatedAbi = parseAbi([
+export const omnibridgeInitiatedAbi = parseAbi([
   "event TokensBridgingInitiated(address indexed token, address indexed sender, uint256 value, bytes32 indexed messageId)",
 ]);
 
@@ -120,6 +126,67 @@ const mediatorAbi = parseAbi([
   "function nativeTokenAddress(address bridgedToken) view returns (address)",
   "function minPerTx(address token) view returns (uint256)",
 ]);
+
+const egressMediatorAbi = parseAbi([
+  "function handleNativeTokens(address token, address recipient, uint256 value)",
+  "function handleBridgedTokens(address token, address recipient, uint256 value)",
+]);
+
+/** The foreign mediator call carried by an egress AMB message. */
+export type HomeAmbMessage = {
+  /**
+   * `handleNativeTokens`: `token` is the mainnet token, released from the foreign mediator (the
+   * Gnosis side burned its bridged twin). `handleBridgedTokens`: `token` is the Gnosis-native
+   * token's home address, and the foreign mediator mints its mainnet twin.
+   */
+  call: "handleNativeTokens" | "handleBridgedTokens";
+  token: Address;
+  recipient: Address;
+  value: bigint;
+};
+
+/**
+ * Parses an egress `UserRequestForSignature.encodedData` from the home AMB. AMB v2 layout:
+ * messageId(32) | sender(20) | executor(20) | gasLimit(4) | sourceChainIdLength(1)
+ * | destinationChainIdLength(1) | dataType(1) | sourceChainId | destinationChainId | data.
+ * Requires a Gnosis -> Ethereum message from the home to the foreign Omnibridge whose call is a
+ * plain `handleNativeTokens` / `handleBridgedTokens(token, recipient, value)`; throws otherwise
+ * (calls with data, first-time token deployments, other AMB users).
+ */
+export const decodeHomeAmbMessage = (encodedData: Hex): HomeAmbMessage => {
+  if (size(encodedData) < 79) throw new Error("AMB message is shorter than its header");
+  const sender = getAddress(slice(encodedData, 32, 52));
+  const executor = getAddress(slice(encodedData, 52, 72));
+  if (!isAddressEqual(sender, HOME_OMNIBRIDGE))
+    throw new Error(`AMB message sender ${sender} is not the home Omnibridge`);
+  if (!isAddressEqual(executor, FOREIGN_OMNIBRIDGE)) {
+    throw new Error(`AMB message executor ${executor} is not the foreign Omnibridge`);
+  }
+  const sourceLength = hexToNumber(slice(encodedData, 76, 77));
+  const destinationLength = hexToNumber(slice(encodedData, 77, 78));
+  const dataAt = 79 + sourceLength + destinationLength;
+  if (sourceLength === 0 || destinationLength === 0 || size(encodedData) < dataAt) {
+    throw new Error("AMB message has malformed chain ids");
+  }
+  const sourceChainId = hexToBigInt(slice(encodedData, 79, 79 + sourceLength));
+  const destinationChainId = hexToBigInt(slice(encodedData, 79 + sourceLength, dataAt));
+  if (sourceChainId !== BigInt(gnosis.id) || destinationChainId !== BigInt(mainnet.id)) {
+    throw new Error(
+      `AMB message goes from chain ${sourceChainId} to chain ${destinationChainId}, not Gnosis to Ethereum`,
+    );
+  }
+  const data = slice(encodedData, dataAt);
+  let call: ReturnType<typeof decodeFunctionData<typeof egressMediatorAbi>>;
+  try {
+    call = decodeFunctionData({ abi: egressMediatorAbi, data });
+  } catch {
+    throw new Error("AMB message carries an unexpected mediator call");
+  }
+  // selector + 3 words, exactly: decodeFunctionData tolerates trailing bytes.
+  if (size(data) !== 4 + 3 * 32) throw new Error("AMB message carries an unexpected mediator call length");
+  const [token, recipient, value] = call.args;
+  return { call: call.functionName, token, recipient, value };
+};
 
 /** A token registered on the Omnibridge, addressable on both sides. */
 export type OmnibridgeTokenPair = {

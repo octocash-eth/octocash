@@ -12,6 +12,8 @@ export interface Leg {
 
 const V2_GAS_UNITS = 80_000n;
 const CURVE_GAS_UNITS = 180_000n;
+/** Basic.sol's approve plus the transmuter's transferFrom, mint or burn, and transfer: about 100k. */
+export const TRANSMUTER_GAS_UNITS = 100_000n;
 const MIN_SQRT_RATIO = 4295128739n;
 const MAX_SQRT_RATIO = 1461446703485210103287273052203988822378723970342n;
 
@@ -81,6 +83,26 @@ const v4QuoterAbi = [
       { name: "amountOut", type: "uint256" },
       { name: "gasEstimate", type: "uint256" },
     ],
+  },
+] as const;
+
+const balanceOfAbi = [
+  {
+    type: "function",
+    name: "balanceOf",
+    stateMutability: "view",
+    inputs: [{ name: "account", type: "address" }],
+    outputs: [{ type: "uint256" }],
+  },
+] as const;
+
+const minterAllowanceAbi = [
+  {
+    type: "function",
+    name: "minterAllowance",
+    stateMutability: "view",
+    inputs: [{ name: "minter", type: "address" }],
+    outputs: [{ type: "uint256" }],
   },
 ] as const;
 
@@ -187,6 +209,7 @@ export async function quoteLegs(chainId: number, legs: Leg[], blockNumber: bigin
     const v3Like = [
       { venue: "uniswap-v3" as const, cfg: venues.uniswapV3, exists: index.v3 },
       { venue: "pancake-v3" as const, cfg: venues.pancakeV3, exists: index.pancake },
+      { venue: "sushi-v3" as const, cfg: venues.sushiV3, exists: index.sushi },
     ];
     for (const { venue, cfg, exists } of v3Like) {
       if (!cfg) continue;
@@ -257,6 +280,25 @@ export async function quoteLegs(chainId: number, legs: Leg[], blockNumber: bigin
         },
         read: (result) => ((result as bigint) > 0n ? { amountOut: result as bigint, gasUnits: CURVE_GAS_UNITS } : null),
       });
+    }
+
+    if (venues.transmuter) {
+      // 1:1 both ways. `withdraw` (USDC.e -> USDC) pays out of the legacy USDC the transmuter
+      // holds; `deposit` (USDC -> USDC.e) mints USDC.e within the transmuter's minter allowance.
+      const { address: transmuter, usdcE, usdc } = venues.transmuter;
+      const withdraw = sameAddr(tokenIn, usdcE) && sameAddr(tokenOut, usdc);
+      const deposit = sameAddr(tokenIn, usdc) && sameAddr(tokenOut, usdcE);
+      if (withdraw || deposit) {
+        candidates.push({
+          leg,
+          hop: { ...base, venue: "transmuter", fee: 0, pool: transmuter },
+          call: withdraw
+            ? { address: usdc, abi: balanceOfAbi, functionName: "balanceOf", args: [transmuter] }
+            : { address: usdcE, abi: minterAllowanceAbi, functionName: "minterAllowance", args: [transmuter] },
+          read: (result) =>
+            (result as bigint) >= amountIn ? { amountOut: amountIn, gasUnits: TRANSMUTER_GAS_UNITS } : null,
+        });
+      }
     }
   });
 

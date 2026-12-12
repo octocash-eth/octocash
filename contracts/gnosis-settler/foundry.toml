@@ -1,0 +1,30 @@
+# Compiler settings copied from lib/0x-settler/foundry.toml [profile.default], so the
+# deployed bytecode matches what upstream would build for the same sources.
+[profile.default]
+src = "lib/0x-settler/src/chains/Gnosis"
+test = "test"
+script = "script"
+out = "out"
+libs = ["lib"]
+solc_version = "0.8.34"
+auto_detect_remappings = false
+ignored_error_codes = [2394, 2424, 4591, 5159, 9170]
+bytecode_hash = "none"
+cbor_metadata = false
+sparse_mode = false
+optimizer = true
+via_ir = true
+optimizer_runs = 2_000
+evm_version = "osaka"
+gas_limit = 16_777_216
+block_gas_limit = 16_777_216
+
+[profile.default.optimizer_details]
+constantOptimizer = true
+yul = true
+
+[rpc_endpoints]
+gnosis = "${GNOSIS_RPC_URL}"
+
+[lint]
+lint_on_build = false

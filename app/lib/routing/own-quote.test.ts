@@ -36,7 +36,7 @@ describe("getOwnQuote", () => {
   it("returns null on unsupported chains", async () => {
     vi.mocked(getLiveSettler).mockResolvedValue(W);
     vi.mocked(findBestRoute).mockResolvedValue({ amountOut: 1_000_000n, gasUnits: 1n } as never);
-    expect(await getOwnQuote({ ...input, chainId: 100 }, target, ctx)).toBeNull();
+    expect(await getOwnQuote({ ...input, chainId: 56 }, target, ctx)).toBeNull();
     expect(getLiveSettler).not.toHaveBeenCalled();
     expect(getBlockNumber).not.toHaveBeenCalled();
     expect(findBestRoute).not.toHaveBeenCalled();

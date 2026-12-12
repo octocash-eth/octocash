@@ -53,6 +53,7 @@ const base = {
   chainId: 8453,
   destinationChainId: 42161,
   bridge: "cctp" as const,
+  bridgeTargetHeld: false,
   gasCostInOut: perTx,
   gasBudget: budget,
   destinationGasBudget: () => 0n,
@@ -118,6 +119,7 @@ describe("chooseGroupShape", () => {
         chainId,
         destinationChainId,
         bridge: "cctp",
+        bridgeTargetHeld: false,
         gasCostInOut: at(gwei[chainId]),
         gasBudget: routeShapeGasBudget({ bridge: "cctp", gasCostInOut: at(gwei[chainId]), atomicAccount: false }),
         destinationGasBudget: routeShapeDestinationGas("cctp"),
@@ -188,6 +190,42 @@ describe("chooseGroupShape", () => {
     for (const bridge of ["none", "omnibridge"] as const) {
       expect(chooseGroupShape({ ...base, bridge, races: three(1000n), account: "eoa" }).shape).toBe("swap-then-bridge");
     }
+  });
+
+  describe("omnibridge", () => {
+    const omni = { ...base, chainId: 100, destinationChainId: 1, bridge: "omnibridge" as const };
+
+    it("Safe without a held twin → atomic", () => {
+      expect(chooseGroupShape({ ...omni, races: three(1000n), account: "safe" }).shape).toBe("atomic");
+      expect(chooseGroupShape({ ...omni, races: three(1000n), account: "smart-atomic" }).shape).toBe("atomic");
+    });
+
+    it("EOA with one token → per-token-burn", () => {
+      expect(chooseGroupShape({ ...omni, races: [race(1, 1000n, 1000n)], account: "eoa" }).shape).toBe(
+        "per-token-burn",
+      );
+      expect(chooseGroupShape({ ...omni, races: [race(1, 1000n, 1000n)], account: "smart-nonatomic" }).shape).toBe(
+        "per-token-burn",
+      );
+    });
+
+    it("EOA with two tokens → swap-then-bridge", () => {
+      const two = [race(1, 1000n, 1000n), race(2, 1000n, 1000n)];
+      expect(chooseGroupShape({ ...omni, races: two, account: "eoa" }).shape).toBe("swap-then-bridge");
+    });
+
+    it("held twin → swap-then-bridge for Safe and EOA", () => {
+      const held = { ...omni, bridgeTargetHeld: true };
+      expect(chooseGroupShape({ ...held, races: three(1000n), account: "safe" }).shape).toBe("swap-then-bridge");
+      expect(chooseGroupShape({ ...held, races: [race(1, 1000n, 1000n)], account: "eoa" }).shape).toBe(
+        "swap-then-bridge",
+      );
+    });
+
+    it("the mixed comparison still applies", () => {
+      const r = chooseGroupShape({ ...omni, races: three(1500n), account: "safe" });
+      expect(r).toEqual({ shape: "mixed", perToken: ["delora", "own", "own"] });
+    });
   });
 
   it("throws when a token has neither provider", () => {

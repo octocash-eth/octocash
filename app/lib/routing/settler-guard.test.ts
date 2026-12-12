@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 const readContract = vi.fn();
-vi.mock("../public-client", () => ({ getPublicClient: () => ({ readContract, getBlockNumber: async () => 1n }) }));
+const getCode = vi.fn();
+vi.mock("../public-client", () => ({
+  getPublicClient: () => ({ readContract, getCode, getBlockNumber: async () => 1n }),
+}));
 vi.mock("./search", () => ({ findBestRoute: vi.fn() }));
 
-import { PINNED_SETTLER, SETTLER_REGISTRY } from "~/data/settler";
+import { keccak256 } from "viem";
+import { PINNED_SETTLER, PINNED_SETTLER_CODEHASH, SETTLER_REGISTRY } from "~/data/settler";
 import { getOwnQuote, SettlerUnavailableError } from "./own-quote";
 import { findBestRoute } from "./search";
 import { __resetSettlerGuard, getLiveSettler, invalidateLiveSettler } from "./settler-guard";
@@ -124,5 +128,69 @@ describe("getLiveSettler", () => {
     readContract.mockResolvedValue(PINNED_SETTLER[BASE]);
     await getLiveSettler(BASE);
     expect(readContract).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("getLiveSettler on Gnosis (code-hash pin)", () => {
+  const GNOSIS = 100;
+  const ADDR = "0x1111111111111111111111111111111111111111" as const;
+  const CODE = "0x6080604052" as const;
+
+  beforeEach(() => {
+    readContract.mockReset();
+    getCode.mockReset();
+    __resetSettlerGuard();
+    PINNED_SETTLER[GNOSIS] = ADDR;
+    PINNED_SETTLER_CODEHASH[GNOSIS] = keccak256(CODE);
+  });
+  afterEach(() => {
+    delete PINNED_SETTLER[GNOSIS];
+    delete PINNED_SETTLER_CODEHASH[GNOSIS];
+  });
+
+  test("gnosis: accepts the pinned Settler when its code hash matches", async () => {
+    getCode.mockResolvedValue(CODE);
+    expect(await getLiveSettler(GNOSIS)).toBe(ADDR);
+    expect(getCode).toHaveBeenCalledWith({ address: ADDR });
+    expect(readContract).not.toHaveBeenCalled();
+  });
+
+  test("gnosis: null on a code-hash mismatch", async () => {
+    getCode.mockResolvedValue("0x60806040ff");
+    expect(await getLiveSettler(GNOSIS)).toBeNull();
+    expect(readContract).not.toHaveBeenCalled();
+  });
+
+  test("gnosis: null when the address has no code", async () => {
+    getCode.mockResolvedValue(undefined);
+    expect(await getLiveSettler(GNOSIS)).toBeNull();
+    getCode.mockResolvedValue("0x");
+    invalidateLiveSettler(GNOSIS);
+    expect(await getLiveSettler(GNOSIS)).toBeNull();
+  });
+
+  test("gnosis: null when unpinned", async () => {
+    delete PINNED_SETTLER[GNOSIS];
+    expect(await getLiveSettler(GNOSIS)).toBeNull();
+    expect(getCode).not.toHaveBeenCalled();
+  });
+
+  test("gnosis: a pinned address without a code hash fails closed, never falling back to the registry", async () => {
+    delete PINNED_SETTLER_CODEHASH[GNOSIS];
+    // The registry on Gnosis resolves to 0x's basis-points Settler: agreeing with it must not pass.
+    readContract.mockResolvedValue(ADDR);
+    getCode.mockResolvedValue(CODE);
+    expect(await getLiveSettler(GNOSIS)).toBeNull();
+    expect(readContract).not.toHaveBeenCalled();
+    expect(getCode).not.toHaveBeenCalled();
+  });
+
+  test("gnosis: null on an RPC error, not cached; a match is cached", async () => {
+    getCode.mockRejectedValueOnce(new Error("rpc down"));
+    expect(await getLiveSettler(GNOSIS)).toBeNull();
+    getCode.mockResolvedValue(CODE);
+    expect(await getLiveSettler(GNOSIS)).toBe(ADDR);
+    expect(await getLiveSettler(GNOSIS)).toBe(ADDR);
+    expect(getCode).toHaveBeenCalledTimes(2);
   });
 });

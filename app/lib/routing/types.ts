@@ -1,6 +1,6 @@
 import type { Abi, Address } from "viem";
 
-export type Venue = "uniswap-v2" | "uniswap-v3" | "pancake-v3" | "uniswap-v4" | "curve";
+export type Venue = "uniswap-v2" | "uniswap-v3" | "pancake-v3" | "sushi-v3" | "uniswap-v4" | "curve" | "transmuter";
 
 export interface Hop {
   venue: Venue;
@@ -8,7 +8,7 @@ export interface Hop {
   tokenOut: Address;
   fee: number;
   tickSpacing?: number;
-  /** V2 pair or Curve pool. */
+  /** V2 pair, Curve pool, or the USDC transmuter. */
   pool?: Address;
   curve?: { i: number; j: number; indexType: "int128" | "uint256"; underlying?: boolean };
   forkId?: number;

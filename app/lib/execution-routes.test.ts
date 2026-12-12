@@ -29,7 +29,13 @@ vi.mock("./routing/settler-guard", () => ({
   invalidateLiveSettler: vi.fn(),
 }));
 vi.mock("./cctp");
-vi.mock("./omnibridge");
+// Automocking would empty the exported event ABI arrays; keep non-functions real.
+vi.mock("./omnibridge", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./omnibridge")>();
+  return Object.fromEntries(
+    Object.entries(actual).map(([key, value]) => [key, typeof value === "function" ? vi.fn() : value]),
+  );
+});
 vi.mock("./gas-refuel");
 vi.mock("./delora", async () => {
   const actual = await vi.importActual<typeof import("./delora")>("./delora");
@@ -54,11 +60,13 @@ vi.mock("./errors", async () => {
 });
 
 import { tokenMessenger } from "~/data/cctp-contracts";
+import { HOME_OMNIBRIDGE, USDC_ON_XDAI } from "~/data/omnibridge-contracts";
 import { PINNED_SETTLER } from "~/data/settler";
 import { executeCCTPMint, getBridgeFee, retrieveAttestations } from "./cctp";
 import { createTransactionError } from "./errors";
 import { estimateRemainingChainOps, executeConsolidationPlan, QuoteDriftError } from "./execution";
 import { getNativeBalance } from "./gas";
+import { omnibridgeInitiatedAbi, retrieveOmnibridgeClaims } from "./omnibridge";
 import { getPublicClient } from "./public-client";
 import { buildRouteCalls, getOwnQuote, simulateRouteDelivery } from "./routing";
 import { getLiveSettler, invalidateLiveSettler } from "./routing/settler-guard";
@@ -688,5 +696,98 @@ describe("estimateRemainingChainOps for route steps", () => {
       wallet: SAFE,
     });
     expect(estimateRemainingChainOps(atomic, makeState([atomic]))).toEqual(["transfer-erc20", "settler-route"]);
+  });
+});
+
+describe("omnibridge route step execution", () => {
+  const GNOSIS = 100;
+  const USDC_MAINNET = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
+  const RECEIVER = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" as Address;
+  const PLANNED = 2_990_000_000n;
+
+  const bridgingLog = (value: bigint, address: Address = HOME_OMNIBRIDGE) => ({
+    address,
+    topics: encodeEventTopics({
+      abi: omnibridgeInitiatedAbi,
+      eventName: "TokensBridgingInitiated",
+      args: { token: USDC_ON_XDAI, sender: SETTLER, messageId: pad("0x01") },
+    }) as Hex[],
+    data: encodeAbiParameters([{ type: "uint256" }], [value]),
+  });
+
+  const omniStep = (): TransactionStep => {
+    const base = routeStep({
+      mode: "allowance-holder",
+      inputs: [token(WETH, 10n ** 18n, WALLET, { chainId: GNOSIS })],
+    });
+    return {
+      ...base,
+      chainId: GNOSIS,
+      outputToken: {
+        token: USDC_MAINNET,
+        amount: PLANNED,
+        chainId: 1,
+        walletAddress: WALLET,
+        symbol: "USDC",
+        decimals: 6,
+        provenance: base.id,
+      },
+      route: {
+        ...(base.route as RouteStepData),
+        ending: { kind: "omnibridge", receiver: WALLET, bridgedToken: USDC_ON_XDAI },
+      },
+    };
+  };
+
+  test("omnibridge route: actualOutput is the bridged value from the receipt", async () => {
+    const step = omniStep();
+    sendCallsMock.mockResolvedValue(["0xomni", [[], [bridgingLog(PLANNED - 5_000n)]]]);
+
+    const { finalValue } = await consumeGenerator(executeConsolidationPlan(makeState([step]), walletClient));
+
+    expect(finalValue.status).toBe("completed");
+    expect(finalValue.results["step-1"].transactionHash).toBe("0xomni");
+    expect(finalValue.results["step-1"].actualOutput?.amount).toBe(PLANNED - 5_000n);
+  });
+
+  test("omnibridge route: a receipt without TokensBridgingInitiated reconciles as reverted", async () => {
+    // A prior hash whose receipt only has another contract's look-alike log is not the bridging tx.
+    vi.mocked(getPublicClient).mockReturnValue({
+      readContract: vi.fn().mockResolvedValue(2n ** 128n),
+      getTransactionReceipt: vi.fn().mockResolvedValue({ status: "success", logs: [bridgingLog(PLANNED, RECEIVER)] }),
+    } as never);
+    const step = { ...omniStep(), transactionHash: "0xapprove" };
+    sendCallsMock.mockResolvedValue(["0xfresh", [[], [bridgingLog(PLANNED)]]]);
+
+    const { finalValue } = await consumeGenerator(executeConsolidationPlan(makeState([step]), walletClient));
+
+    expect(sendCallsMock).toHaveBeenCalledTimes(1);
+    expect(finalValue.results["step-1"]).toMatchObject({ status: "success", transactionHash: "0xfresh" });
+  });
+
+  test("gnosis-wait collects claims from an omnibridge route step's tx", async () => {
+    const step = omniStep();
+    const wait: TransactionStep = {
+      id: "gw-1",
+      type: "gnosis-wait",
+      status: "pending",
+      chainId: 1,
+      inputTokens: [step.outputToken],
+      outputToken: { ...step.outputToken, provenance: "gw-1" },
+    };
+    const claim = {
+      messageId: pad("0x01"),
+      message: "0xdead",
+      signatures: "0xbeef",
+      amount: String(PLANNED),
+      sourceTxHash: "0xomni",
+    };
+    vi.mocked(retrieveOmnibridgeClaims).mockResolvedValueOnce([claim] as never);
+    sendCallsMock.mockResolvedValue(["0xomni", [[], [bridgingLog(PLANNED)]]]);
+
+    const { finalValue } = await consumeGenerator(executeConsolidationPlan(makeState([step, wait]), walletClient));
+
+    expect(retrieveOmnibridgeClaims).toHaveBeenCalledWith(["0xomni"], undefined, expect.any(Function));
+    expect(finalValue.results["gw-1"].actualOutput?.amount).toBe(PLANNED);
   });
 });

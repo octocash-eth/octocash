@@ -1,5 +1,12 @@
 import type { Address, Call, Hex, PublicClient } from "viem";
-import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, keccak256, parseAbi } from "viem";
+import {
+  decodeFunctionData,
+  encodeAbiParameters,
+  encodeEventTopics,
+  keccak256,
+  parseAbi,
+  toFunctionSelector,
+} from "viem";
 import { gnosis, mainnet } from "viem/chains";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
@@ -26,6 +33,7 @@ vi.mock("./tokens", () => ({
 
 import { getPublicClient } from "~/lib/public-client";
 import {
+  decodeHomeAmbMessage,
   executeOmnibridgeBurn,
   executeOmnibridgeClaim,
   executeOmnibridgeDeposit,
@@ -62,6 +70,18 @@ const MESSAGE_ID = `0x${"ab".repeat(32)}` as Hex;
 const ENCODED_DATA = `0x${"1234".repeat(40)}` as Hex; // arbitrary 80-byte AMB message
 
 const PROCESSED_FLAG = 1n << 255n;
+
+/**
+ * Real egress AMB messages (`UserRequestForSignature.encodedData` from HOME_AMB on Gnosis).
+ * USDC: tx 0xd793957c6e60cb9bbd4a8e2118d38d2f6f29452aa9ca25729661066a934fa195 (block 49729486),
+ *   TokensBridgingInitiated(token USD//C on xDai, value 10000000).
+ * GNO: tx 0xf42073240e10c141a80216c3f9fb3a8dca801c03a5cc05ca629ef0a01cebce21 (block 49729218),
+ *   TokensBridgingInitiated(token GNO on Gnosis, value 69954696054453413778).
+ */
+const USDC_EGRESS_MESSAGE =
+  "0x00050000a7823d6f1e31569f51861e345b30c6bebf70ebe7000000000001fb5ff6a78083ca3e2a662d6dd1703c939c8ace2e268d88ad09518695c6c3712ac10a214be5109a655671000927c00101806401272255bb000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48000000000000000000000000abf4d2f725728fc91e0f1b732187353fcf98e3110000000000000000000000000000000000000000000000000000000000989680" as Hex;
+const GNO_EGRESS_MESSAGE =
+  "0x00050000a7823d6f1e31569f51861e345b30c6bebf70ebe7000000000001fb5ef6a78083ca3e2a662d6dd1703c939c8ace2e268d88ad09518695c6c3712ac10a214be5109a655671000927c00101806401272255bb0000000000000000000000006810e776880c02933d47db1b9fc05908e5386b9600000000000000000000000006557ea3c1492e304bbd9db0ed6b24f82a6cc679000000000000000000000000000000000000000000000003cad1016cf81da792" as Hex;
 
 const homeAmbEventAbi = parseAbi(["event UserRequestForSignature(bytes32 indexed messageId, bytes encodedData)"]);
 const initiatedEventAbi = parseAbi([
@@ -101,6 +121,60 @@ describe("omnibridge", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  describe("decodeHomeAmbMessage", () => {
+    test("reads token, recipient and value", () => {
+      expect(decodeHomeAmbMessage(USDC_EGRESS_MESSAGE)).toEqual({
+        call: "handleNativeTokens",
+        token: USDC[mainnet.id],
+        recipient: "0xabF4D2F725728Fc91e0f1B732187353FCF98e311",
+        value: 10_000_000n,
+      });
+      expect(decodeHomeAmbMessage(GNO_EGRESS_MESSAGE)).toEqual({
+        call: "handleNativeTokens",
+        token: GNO_ON_MAINNET,
+        recipient: "0x06557Ea3c1492e304BBd9Db0ED6B24F82a6CC679",
+        value: 69954696054453413778n,
+      });
+    });
+
+    // Header: messageId(32) | sender(20) | executor(20) | gasLimit(4) | srcLen(1) | dstLen(1) | dataType(1)
+    //   | srcChainId(1) | dstChainId(1) | mediator call. The call starts at byte 81 (hex char 162 + "0x").
+    const CALL_AT = 2 + 81 * 2;
+    const withSelector = (message: Hex, selector: Hex): Hex =>
+      `${message.slice(0, CALL_AT)}${selector.slice(2)}${message.slice(CALL_AT + 8)}` as Hex;
+
+    test("reads handleBridgedTokens (a Gnosis-native token) as such", () => {
+      const message = withSelector(
+        GNO_EGRESS_MESSAGE,
+        toFunctionSelector("function handleBridgedTokens(address,address,uint256)"),
+      );
+      expect(decodeHomeAmbMessage(message).call).toBe("handleBridgedTokens");
+    });
+
+    test("rejects calls with data, token deployments, foreign senders and executors, and other chains", () => {
+      expect(() =>
+        decodeHomeAmbMessage(
+          withSelector(
+            GNO_EGRESS_MESSAGE,
+            toFunctionSelector("function handleNativeTokensAndCall(address,address,uint256,bytes)"),
+          ),
+        ),
+      ).toThrow(/mediator call/);
+      // sender (bytes 32..52) and executor (52..72)
+      const sender = USDC_EGRESS_MESSAGE.slice(2 + 64, 2 + 104);
+      const executor = USDC_EGRESS_MESSAGE.slice(2 + 104, 2 + 144);
+      expect(() => decodeHomeAmbMessage(USDC_EGRESS_MESSAGE.replace(sender, "11".repeat(20)) as Hex)).toThrow(/sender/);
+      expect(() => decodeHomeAmbMessage(USDC_EGRESS_MESSAGE.replace(executor, "11".repeat(20)) as Hex)).toThrow(
+        /executor/,
+      );
+      // destination chain id byte (80) = 0x01
+      const otherChain = `${USDC_EGRESS_MESSAGE.slice(0, 2 + 160)}05${USDC_EGRESS_MESSAGE.slice(2 + 162)}` as Hex;
+      expect(() => decodeHomeAmbMessage(otherChain)).toThrow(/chain/);
+      expect(() => decodeHomeAmbMessage(USDC_EGRESS_MESSAGE.slice(0, -2) as Hex)).toThrow();
+      expect(() => decodeHomeAmbMessage(`${USDC_EGRESS_MESSAGE}00` as Hex)).toThrow();
+    });
   });
 
   describe("packSignatures", () => {

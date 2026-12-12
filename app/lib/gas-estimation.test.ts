@@ -55,6 +55,7 @@ vi.mock("~/data/supported-chains", () => ({
   },
 }));
 
+import { USDC_ON_XDAI } from "~/data/omnibridge-contracts";
 import { getPublicClient } from "./public-client";
 
 const mockGetPublicClient = vi.mocked(getPublicClient);
@@ -71,9 +72,10 @@ import {
   fetchFastFees,
   formatGasCostNative,
   getNativeSymbol,
+  routeStepOperations,
   simulateRouteSteps,
 } from "./gas-estimation";
-import type { TokenAmount, TransactionStep } from "./types";
+import type { RouteStepData, TokenAmount, TransactionStep } from "./types";
 
 beforeEach(() => {
   // Reset to default mock behavior between tests so per-test overrides
@@ -199,7 +201,7 @@ describe("gas-estimation", () => {
   });
 
   describe("estimateOperationsForChainWallet", () => {
-    // Gnosis (100) never routes through Settler, so these see the Delora swap ops.
+    // An unrouted chain (BSC, 56) never routes through Settler, so these see the Delora swap ops.
     const USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
 
     test("source chain with mixed tokens generates approvals + swap + bridge ops", () => {
@@ -208,7 +210,7 @@ describe("gas-estimation", () => {
         { token: zeroAddress, symbol: "ETH", decimals: 18, amount: 1n },
       ];
 
-      const ops = estimateOperationsForChainWallet(tokens, 100, 8453, USDC);
+      const ops = estimateOperationsForChainWallet(tokens, 56, 8453, USDC);
 
       expect(ops).toContain("erc20-approval");
       // One single-input swap per token (WETH + native).
@@ -222,7 +224,7 @@ describe("gas-estimation", () => {
         { token: "0x1111111111111111111111111111111111111111" as Address, symbol: "WETH", decimals: 18, amount: 1n },
       ];
 
-      const ops = estimateOperationsForChainWallet(tokens, 100, 100, USDC);
+      const ops = estimateOperationsForChainWallet(tokens, 56, 56, USDC);
 
       expect(ops).toContain("erc20-approval");
       expect(ops).toContain("swap");
@@ -233,7 +235,7 @@ describe("gas-estimation", () => {
     test("single native token on source chain generates swap + bridge ops", () => {
       const tokens = [{ token: zeroAddress, symbol: "ETH", decimals: 18, amount: 1n }];
 
-      const ops = estimateOperationsForChainWallet(tokens, 100, 8453, USDC);
+      const ops = estimateOperationsForChainWallet(tokens, 56, 8453, USDC);
 
       expect(ops).toContain("swap");
       expect(ops).not.toContain("erc20-approval");
@@ -255,10 +257,10 @@ describe("gas-estimation", () => {
       expect(routed).not.toContain("swap");
       expect(routed).toContain("erc20-approval");
       expect(routed).toContain("cctp-burn");
-      // Gnosis never routes through Settler: Delora swaps only.
-      const gnosisOps = estimateOperationsForChainWallet(tokens, 100, 100, USDC);
-      expect(gnosisOps.filter((op) => op === "swap")).toHaveLength(2);
-      expect(gnosisOps).not.toContain("settler-route");
+      // An unrouted chain never routes through Settler: Delora swaps only.
+      const unroutedOps = estimateOperationsForChainWallet(tokens, 56, 56, USDC);
+      expect(unroutedOps.filter((op) => op === "swap")).toHaveLength(2);
+      expect(unroutedOps).not.toContain("settler-route");
     });
   });
 
@@ -793,6 +795,18 @@ describe("gas-estimation", () => {
       inputTokens: legs.map((l) => l.input) as [TokenAmount, ...TokenAmount[]],
       outputToken: baseToken({ amount: 2_997_000_000n }),
       route: { mode, settler: SETTLER, legs, outputToken: USDC, ending: { kind: "payout", recipient: WALLET } },
+    });
+
+    test("routeStepOperations adds two relays for a USDC omnibridge route, one for a twin", () => {
+      const base = routeStep("allowance-holder", [leg(WETH, 10n ** 18n, 3_000_000_000n)]);
+      const withEnding = (bridgedToken: Address): TransactionStep => ({
+        ...base,
+        route: { ...(base.route as RouteStepData), ending: { kind: "omnibridge", receiver: WALLET, bridgedToken } },
+      });
+      const usdc = routeStepOperations(withEnding(USDC_ON_XDAI));
+      expect(usdc.filter((op) => op === "omnibridge-relay")).toHaveLength(2);
+      expect(usdc).toContain("settler-route");
+      expect(routeStepOperations(withEnding(DAI)).filter((op) => op === "omnibridge-relay")).toHaveLength(1);
     });
 
     test("route step sim ops follow mode", async () => {

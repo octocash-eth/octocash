@@ -1,6 +1,7 @@
 import { USDC_ETHEREUM, USDC_OPTIMISM, WALLET } from "test/test-helpers";
 import { type Address, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import { USDC_ON_XDAI } from "~/data/omnibridge-contracts";
 import { PINNED_SETTLER } from "~/data/settler";
 import type { AccountsMap, SafeAccount } from "./accounts";
 import type { PlanArtifacts } from "./gas-estimation";
@@ -15,6 +16,11 @@ const planned = vi.hoisted(() => ({ artifacts: undefined as unknown }));
 vi.mock("./delora");
 vi.mock("./cctp");
 vi.mock("./routing", () => ({ getOwnQuote: vi.fn() }));
+vi.mock("./omnibridge", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./omnibridge")>()),
+  getOmnibridgeMinPerTx: vi.fn(),
+  resolveOmnibridgeTokenPair: vi.fn(),
+}));
 vi.mock("./public-client", () => ({
   getPublicClient: vi.fn(() => ({
     getCode: vi.fn(({ address }: { address: string }) =>
@@ -68,7 +74,12 @@ vi.mock("./gas-estimation", () => ({
     return planned.artifacts;
   },
   formatGasCostNative: vi.fn((wei: bigint) => (Number(wei) / 1e18).toString()),
-  GAS_BUDGETS: { "cctp-approval": 65_000n, "cctp-burn": 200_000n },
+  GAS_BUDGETS: {
+    "cctp-approval": 65_000n,
+    "cctp-burn": 200_000n,
+    "erc20-approval": 65_000n,
+    "omnibridge-relay": 350_000n,
+  },
 }));
 
 import { fetchDeloraPrices } from "./api/delora";
@@ -76,6 +87,7 @@ import { getBridgeFee } from "./cctp";
 import { getSwapQuote, getSwapQuoteWithLegs } from "./delora";
 import { getNativeBalance } from "./gas";
 import { measureOpsGas, simulateRouteSteps } from "./gas-estimation";
+import { getOmnibridgeMinPerTx, resolveOmnibridgeTokenPair } from "./omnibridge";
 import { planConsolidation } from "./planning";
 import { getPublicClient } from "./public-client";
 import { getOwnQuote } from "./routing";
@@ -90,6 +102,8 @@ const USDC_ARBITRUM = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831" as Address;
 const USDC_GNOSIS = "0x2a22f9c3b484c3629090FeED35F17Ff8F88f76F0" as Address;
 const WBTC_GNOSIS = "0x8e5bBbb09Ed1ebdE8674Cda39A0c169401db4252" as Address;
 const BRIDGE_FEE = 100n;
+/** Stands in for the Gnosis Settler, which has no pinned address yet. */
+const GNOSIS_SETTLER = "0x5e771e5e771e5e771e5e771e5e771e5e771e5e77" as Address;
 
 const erc20 = (
   token: Address,
@@ -168,9 +182,12 @@ beforeEach(() => {
       },
       output: { ...target, chainId: input.chainId, walletAddress: input.walletAddress, amount },
       gasUnits: 150_000n,
-      settler: PINNED_SETTLER[input.chainId],
+      settler: PINNED_SETTLER[input.chainId] ?? GNOSIS_SETTLER,
     };
   });
+  vi.mocked(simulateRouteSteps).mockImplementation(async (steps) => steps.map(() => "ok"));
+  vi.mocked(getOmnibridgeMinPerTx).mockResolvedValue(0n);
+  vi.mocked(resolveOmnibridgeTokenPair).mockResolvedValue(null);
   vi.mocked(getPublicClient).mockImplementation(
     () =>
       ({
@@ -281,6 +298,30 @@ describe("planConsolidation with own Settler routes", () => {
     expect(bridge.outputToken.amount).toBe(6_000_000n - BRIDGE_FEE);
   });
 
+  test("Safe with three tokens bridging to Ethereum stays one atomic burn step where an EOA would swap then bridge", async () => {
+    ownOut.set(TOKEN_A, 1_000_000n).set(TOKEN_B, 2_000_000n).set(TOKEN_C, 3_000_000n);
+
+    const steps = await planConsolidation(
+      [
+        erc20(TOKEN_A, 10n ** 18n, 10, SAFE, "AAA"),
+        erc20(TOKEN_B, 10n ** 18n, 10, SAFE, "BBB"),
+        erc20(TOKEN_C, 10n ** 18n, 10, SAFE, "CCC"),
+      ],
+      usdcSpec(USDC_ETHEREUM, 1, WALLET),
+      [WALLET, OWNER, SAFE],
+      undefined,
+      safeAccounts([10, 1]),
+    );
+
+    const routes = steps.filter((s) => s.type === "route");
+    expect(routes).toHaveLength(1);
+    expect(steps.some((s) => s.type === "bridge")).toBe(false);
+    expect(routes[0].route).toMatchObject({
+      mode: "atomic",
+      ending: { kind: "burn", destinationChainId: 1, mintRecipient: SAFE },
+    });
+  });
+
   test("Safe on Optimism creates one atomic route step with all legs", async () => {
     ownOut.set(TOKEN_A, 1_000_000n).set(TOKEN_B, 2_000_000n);
     deloraOut.set(TOKEN_A, 900_000n).set(TOKEN_B, 1_900_000n);
@@ -340,9 +381,11 @@ describe("planConsolidation with own Settler routes", () => {
     expect(bridge.outputToken.amount).toBe(3_500_000n - BRIDGE_FEE);
   });
 
-  test("Gnosis sources keep their existing steps", async () => {
+  test("Gnosis sources keep their existing steps while no Settler is pinned there", async () => {
     deloraOut.set(WBTC_GNOSIS.toLowerCase(), 50_000_000n);
-    ownOut.set(WBTC_GNOSIS.toLowerCase(), 60_000_000n);
+    vi.mocked(getOwnQuote).mockRejectedValue(
+      Object.assign(new Error("Settler on chain 100 unavailable"), { name: "SettlerUnavailableError" }),
+    );
     vi.mocked(getSwapQuote).mockImplementation(async (input, output) => {
       const amount = deloraOut.get((Array.isArray(input) ? input[0] : input).token.toLowerCase());
       if (amount === undefined) throw new Error("NO_AVAILABLE_QUOTES");
@@ -363,7 +406,6 @@ describe("planConsolidation with own Settler routes", () => {
         "gnosis-claim",
       ]
     `);
-    expect(getOwnQuote).not.toHaveBeenCalled();
   });
 
   test("existing USDC on an EOA chain still gets a plain bridge step", async () => {
@@ -867,5 +909,318 @@ describe("planConsolidation with own Settler routes", () => {
       expect(steps.filter((s) => s.type === "route").map((s) => s.inputTokens[0].token)).toEqual([TOKEN_A]);
       expect(nativeDecision()).toMatchObject({ provider: "none", reason: "no-own-route" });
     });
+  });
+});
+
+describe("planConsolidation on Gnosis exits", () => {
+  const USDC_MAINNET = usdcSpec(USDC_ETHEREUM, 1, WALLET);
+  const gnosisErc20 = (token: Address, wallet: Address, symbol: string) =>
+    erc20(token, 10n ** 18n, 100, wallet, symbol);
+  const usdcE = (wallet: Address, amount: bigint): TokenAmount => ({
+    ...usdcSpec(USDC_GNOSIS, 100, wallet),
+    symbol: "USDC.e",
+    amount,
+  });
+  const decisions = () => (planned.artifacts as PlanArtifacts).routeDecisions;
+
+  test("gnosis egress, Safe, own wins: one atomic omnibridge route step, no gnosis-bridge, wait and claim take its output", async () => {
+    ownOut.set(TOKEN_A, 2_000_000n).set(TOKEN_B, 3_000_000n);
+    deloraOut.set(TOKEN_A, 1_900_000n).set(TOKEN_B, 2_900_000n);
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, SAFE, "AAA"), gnosisErc20(TOKEN_B, SAFE, "BBB")],
+      USDC_MAINNET,
+      [WALLET, OWNER, SAFE],
+      undefined,
+      safeAccounts([100, 1]),
+    );
+
+    // Strict Safe custody: the Safe is its own mainnet hub, then the claimed USDC moves to the destination.
+    expect(steps.map((s) => s.type)).toEqual(["route", "gnosis-wait", "gnosis-claim", "transfer"]);
+    const [route, wait, claim] = steps;
+    expect(route.chainId).toBe(100);
+    expect(route.route).toMatchObject({
+      mode: "atomic",
+      outputToken: USDC_GNOSIS,
+      ending: { kind: "omnibridge", receiver: SAFE, bridgedToken: USDC_ON_XDAI },
+    });
+    expect(route.outputToken).toMatchObject({
+      token: USDC_ETHEREUM,
+      chainId: 1,
+      walletAddress: SAFE,
+      amount: 5_000_000n,
+      provenance: route.id,
+    });
+    expect(wait.inputTokens.map((t) => t.provenance)).toEqual([route.id]);
+    expect(claim.inputTokens.map((t) => t.provenance)).toEqual([route.id]);
+    expect(wait.outputToken.amount).toBe(5_000_000n);
+    expect(claim.outputToken).toMatchObject({ token: USDC_ETHEREUM, amount: 5_000_000n, walletAddress: SAFE });
+    expect(route.execution).toMatchObject({ via: "safe", safeAddress: SAFE });
+    expect(getOmnibridgeMinPerTx).toHaveBeenCalledWith("egress", USDC_ON_XDAI);
+  });
+
+  test("gnosis egress, Safe whose atomic relay loses a leg to Delora pays out and bridges once", async () => {
+    ownOut.set(TOKEN_A, 2_000_000n).set(TOKEN_B, 3_000_000n);
+    deloraOut.set(TOKEN_A, 1_000_000n).set(TOKEN_B, 1_000_000n);
+    vi.mocked(simulateRouteSteps).mockImplementation(async (drafts) =>
+      drafts.map((d) => (d.inputTokens.some((t) => t.token === TOKEN_B) ? "reverted" : "ok")),
+    );
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, SAFE, "AAA"), gnosisErc20(TOKEN_B, SAFE, "BBB")],
+      USDC_MAINNET,
+      [WALLET, OWNER, SAFE],
+      undefined,
+      safeAccounts([100, 1]),
+    );
+
+    expect(steps.map((s) => s.type)).toEqual([
+      "route",
+      "swap",
+      "gnosis-bridge",
+      "gnosis-wait",
+      "gnosis-claim",
+      "transfer",
+    ]);
+    const [route, swap, bridge] = steps;
+    expect(route.route?.ending).toEqual({ kind: "payout", recipient: SAFE });
+    expect(bridge.inputTokens.map((t) => t.provenance).sort()).toEqual([route.id, swap.id].sort());
+  });
+
+  test("gnosis egress, EOA with 3 tokens: own payouts plus one gnosis-bridge, one message", async () => {
+    ownOut.set(TOKEN_A, 1_000_000n).set(TOKEN_B, 2_000_000n).set(TOKEN_C, 3_000_000n);
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, WALLET, "AAA"), gnosisErc20(TOKEN_B, WALLET, "BBB"), gnosisErc20(TOKEN_C, WALLET, "CCC")],
+      USDC_MAINNET,
+      [WALLET],
+    );
+
+    expect(steps.map((s) => s.type)).toEqual([
+      "route",
+      "route",
+      "route",
+      "gnosis-bridge",
+      "gnosis-wait",
+      "gnosis-claim",
+    ]);
+    const routes = steps.filter((s) => s.type === "route");
+    for (const route of routes) {
+      expect(route.route).toMatchObject({ mode: "allowance-holder", ending: { kind: "payout", recipient: WALLET } });
+      expect(route.outputToken).toMatchObject({ token: USDC_GNOSIS, chainId: 100 });
+    }
+    const bridge = steps.find((s) => s.type === "gnosis-bridge") as TransactionStep;
+    expect(bridge.inputTokens.map((t) => t.provenance).sort()).toEqual(routes.map((r) => r.id).sort());
+    expect(bridge.outputToken.amount).toBe(6_000_000n);
+  });
+
+  test("gnosis egress, wallet holds USDC.e and WETH: payout plus one gnosis-bridge carrying both", async () => {
+    ownOut.set(TOKEN_A, 2_000_000n);
+    deloraOut.set(TOKEN_A, 1_000_000n);
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, WALLET, "WETH"), usdcE(WALLET, 7_000_000n)],
+      USDC_MAINNET,
+      [WALLET],
+    );
+
+    expect(steps.map((s) => s.type)).toEqual(["route", "gnosis-bridge", "gnosis-wait", "gnosis-claim"]);
+    const [route, bridge] = steps;
+    expect(route.route?.ending).toEqual({ kind: "payout", recipient: WALLET });
+    expect(bridge.inputTokens).toEqual([
+      expect.objectContaining({ provenance: route.id, amount: 2_000_000n }),
+      expect.objectContaining({ token: USDC_GNOSIS, amount: 7_000_000n }),
+    ]);
+    expect(bridge.outputToken.amount).toBe(9_000_000n);
+  });
+
+  test("gnosis egress, held USDC.e keeps a Safe off the relaying shape too", async () => {
+    ownOut.set(TOKEN_A, 2_000_000n).set(TOKEN_B, 3_000_000n);
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, SAFE, "AAA"), gnosisErc20(TOKEN_B, SAFE, "BBB"), usdcE(SAFE, 7_000_000n)],
+      USDC_MAINNET,
+      [WALLET, OWNER, SAFE],
+      undefined,
+      safeAccounts([100, 1]),
+    );
+
+    expect(steps.filter((s) => s.type === "gnosis-bridge")).toHaveLength(1);
+    expect(steps.filter((s) => s.route?.ending.kind === "omnibridge")).toHaveLength(0);
+    // One atomic payout step (one Safe proposal), not one allowance-holder step per token.
+    const routes = steps.filter((s) => s.type === "route");
+    expect(routes).toHaveLength(1);
+    expect(routes[0].route).toMatchObject({ mode: "atomic", ending: { kind: "payout", recipient: SAFE } });
+    expect(routes[0].route?.legs.map((l) => l.input.token)).toEqual([TOKEN_A, TOKEN_B]);
+  });
+
+  test("gnosis egress, Safe relay below the Omnibridge minimum: one atomic payout step plus one gnosis-bridge", async () => {
+    ownOut.set(TOKEN_A, 2_000_000n).set(TOKEN_B, 3_000_000n);
+    vi.mocked(getOmnibridgeMinPerTx).mockResolvedValue(5_000_001n);
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, SAFE, "AAA"), gnosisErc20(TOKEN_B, SAFE, "BBB")],
+      USDC_MAINNET,
+      [WALLET, OWNER, SAFE],
+      undefined,
+      safeAccounts([100, 1]),
+    );
+
+    expect(steps.map((s) => s.type)).toEqual(["route", "gnosis-bridge", "gnosis-wait", "gnosis-claim", "transfer"]);
+    const [route, bridge] = steps;
+    expect(route.route).toMatchObject({ mode: "atomic", ending: { kind: "payout", recipient: SAFE } });
+    expect(bridge.inputTokens.map((t) => t.provenance)).toEqual([route.id]);
+  });
+
+  test("gnosis egress, single-token EOA below the Omnibridge minimum per tx: not relaying", async () => {
+    ownOut.set(TOKEN_A, 2_000_000n);
+    vi.mocked(getOmnibridgeMinPerTx).mockResolvedValue(2_000_001n);
+
+    const steps = await planConsolidation([gnosisErc20(TOKEN_A, WALLET, "AAA")], USDC_MAINNET, [WALLET]);
+
+    expect(steps.map((s) => s.type)).toEqual(["route", "gnosis-bridge", "gnosis-wait", "gnosis-claim"]);
+    expect(steps[0].route?.ending.kind).toBe("payout");
+    expect(getOmnibridgeMinPerTx).toHaveBeenCalledWith("egress", USDC_ON_XDAI);
+  });
+
+  test("gnosis egress, single-token EOA at the Omnibridge minimum relays in the route", async () => {
+    ownOut.set(TOKEN_A, 2_000_000n);
+    vi.mocked(getOmnibridgeMinPerTx).mockResolvedValue(2_000_000n);
+
+    const steps = await planConsolidation([gnosisErc20(TOKEN_A, WALLET, "AAA")], USDC_MAINNET, [WALLET]);
+
+    expect(steps.map((s) => s.type)).toEqual(["route", "gnosis-wait", "gnosis-claim"]);
+    expect(steps[0].route).toMatchObject({
+      mode: "allowance-holder",
+      ending: { kind: "omnibridge", receiver: WALLET, bridgedToken: USDC_ON_XDAI },
+    });
+  });
+
+  test("gnosis egress, Safe relay that drops below the minimum after a dropped leg pays out and bridges once", async () => {
+    // 5M clears the minimum before verification; B's leg reverts and Delora can't route it.
+    ownOut.set(TOKEN_A, 2_000_000n).set(TOKEN_B, 3_000_000n);
+    vi.mocked(getOmnibridgeMinPerTx).mockResolvedValue(4_000_000n);
+    vi.mocked(simulateRouteSteps).mockImplementation(async (drafts) =>
+      drafts.map((d) => (d.inputTokens.some((t) => t.token === TOKEN_B) ? "reverted" : "ok")),
+    );
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, SAFE, "AAA"), gnosisErc20(TOKEN_B, SAFE, "BBB")],
+      USDC_MAINNET,
+      [WALLET, OWNER, SAFE],
+      undefined,
+      safeAccounts([100, 1]),
+    );
+
+    expect(steps.map((s) => s.type)).toEqual(["route", "gnosis-bridge", "gnosis-wait", "gnosis-claim", "transfer"]);
+    const [route, bridge] = steps;
+    expect(route.route).toMatchObject({ mode: "atomic", ending: { kind: "payout", recipient: SAFE } });
+    expect(route.inputTokens.map((t) => t.token)).toEqual([TOKEN_A]);
+    expect(bridge.inputTokens.map((t) => t.provenance)).toEqual([route.id]);
+    expect(bridge.outputToken.amount).toBe(2_000_000n);
+  });
+
+  test("gnosis egress, a failed minimum lookup falls back to swap-then-bridge", async () => {
+    ownOut.set(TOKEN_A, 2_000_000n);
+    vi.mocked(getOmnibridgeMinPerTx).mockRejectedValue(new Error("RPC down"));
+
+    const steps = await planConsolidation([gnosisErc20(TOKEN_A, WALLET, "AAA")], USDC_MAINNET, [WALLET]);
+
+    expect(steps.map((s) => s.type)).toEqual(["route", "gnosis-bridge", "gnosis-wait", "gnosis-claim"]);
+  });
+
+  test("gnosis egress, Settler unavailable: Delora swaps plus gnosis-bridge as before, decisions logged settler-unavailable", async () => {
+    vi.mocked(getOwnQuote).mockRejectedValue(
+      Object.assign(new Error("Settler on chain 100 unavailable"), { name: "SettlerUnavailableError" }),
+    );
+    deloraOut.set(TOKEN_A, 1_000_000n).set(TOKEN_B, 2_000_000n);
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, WALLET, "AAA"), gnosisErc20(TOKEN_B, WALLET, "BBB")],
+      USDC_MAINNET,
+      [WALLET],
+    );
+
+    // Snapshot of the plan before Gnosis exits raced (same inputs, base commit).
+    expect(steps.map((s) => s.type)).toMatchInlineSnapshot(`
+      [
+        "swap",
+        "swap",
+        "gnosis-bridge",
+        "gnosis-wait",
+        "gnosis-claim",
+      ]
+    `);
+    expect(decisions().map((d) => [d.token, d.provider, d.reason])).toEqual([
+      [TOKEN_A, "delora", "settler-unavailable"],
+      [TOKEN_B, "delora", "settler-unavailable"],
+    ]);
+  });
+
+  // Safe-held and address-held tokens can't share a plan, so the relaying wallet here is a
+  // single-token EOA rather than a Safe.
+  test("gnosis egress, two wallets (one relaying, one bridging): one wait whose inputs are both outputs", async () => {
+    ownOut.set(TOKEN_A, 1_000_000n).set(TOKEN_B, 2_000_000n).set(TOKEN_C, 3_000_000n);
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, OWNER, "AAA"), gnosisErc20(TOKEN_B, WALLET, "BBB"), gnosisErc20(TOKEN_C, WALLET, "CCC")],
+      USDC_MAINNET,
+      [WALLET, OWNER],
+    );
+
+    const relaying = steps.filter((s) => s.route?.ending.kind === "omnibridge");
+    const bridges = steps.filter((s) => s.type === "gnosis-bridge");
+    expect(relaying).toHaveLength(1);
+    expect(relaying[0].inputTokens.map((t) => t.walletAddress)).toEqual([OWNER]);
+    expect(relaying[0].route?.ending).toEqual({ kind: "omnibridge", receiver: WALLET, bridgedToken: USDC_ON_XDAI });
+    expect(bridges).toHaveLength(1);
+    expect(bridges[0].inputTokens.map((t) => t.walletAddress)).toEqual([WALLET, WALLET]);
+    expect(bridges[0].outputToken.walletAddress).toBe(WALLET);
+    const waits = steps.filter((s) => s.type === "gnosis-wait");
+    expect(waits).toHaveLength(1);
+    expect(waits[0].inputTokens.map((t) => t.provenance).sort()).toEqual([relaying[0].id, bridges[0].id].sort());
+    expect(waits[0].outputToken.amount).toBe(6_000_000n);
+    const claim = steps.find((s) => s.type === "gnosis-claim") as TransactionStep;
+    expect(claim.inputTokens.map((t) => t.provenance).sort()).toEqual([relaying[0].id, bridges[0].id].sort());
+    expect(claim.outputToken).toMatchObject({ amount: 6_000_000n, walletAddress: WALLET });
+  });
+
+  test("gnosis egress on a direct route relays the destination token's twin", async () => {
+    const GNO_GNOSIS = "0x9C58BAcC331c9aa871AFD802DB6379a98e80CEdb" as Address;
+    const GNO_MAINNET = "0x6810e776880C02933D47DB1b9fc05908e5386b96" as Address;
+    vi.mocked(resolveOmnibridgeTokenPair).mockResolvedValue({ gnosisToken: GNO_GNOSIS, mainnetToken: GNO_MAINNET });
+    ownOut.set(TOKEN_A, 2n * 10n ** 18n);
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, WALLET, "AAA")],
+      { token: GNO_MAINNET, chainId: 1, walletAddress: WALLET, symbol: "GNO", decimals: 18 },
+      [WALLET],
+    );
+
+    expect(steps.map((s) => s.type)).toEqual(["route", "gnosis-wait", "gnosis-claim"]);
+    expect(steps[0].route).toMatchObject({
+      outputToken: GNO_GNOSIS,
+      ending: { kind: "omnibridge", receiver: WALLET, bridgedToken: GNO_GNOSIS },
+    });
+    expect(steps[0].outputToken).toMatchObject({ token: GNO_MAINNET, chainId: 1, symbol: "GNO", decimals: 18 });
+    expect(getOmnibridgeMinPerTx).toHaveBeenCalledWith("egress", GNO_GNOSIS);
+  });
+
+  test("gnosis-only plan: Gnosis swaps race with a payout ending", async () => {
+    ownOut.set(TOKEN_A, 2_000_000n).set(TOKEN_B, 3_000_000n);
+    deloraOut.set(TOKEN_A, 1_000_000n).set(TOKEN_B, 1_000_000n);
+
+    const steps = await planConsolidation(
+      [gnosisErc20(TOKEN_A, WALLET, "AAA"), gnosisErc20(TOKEN_B, WALLET, "BBB")],
+      { ...usdcSpec(USDC_GNOSIS, 100, WALLET), symbol: "USDC.e" },
+      [WALLET],
+    );
+
+    expect(steps.map((s) => s.type)).toEqual(["route", "route"]);
+    for (const route of steps) {
+      expect(route.chainId).toBe(100);
+      expect(route.route?.ending).toEqual({ kind: "payout", recipient: WALLET });
+    }
+    expect(getOmnibridgeMinPerTx).not.toHaveBeenCalled();
   });
 });
