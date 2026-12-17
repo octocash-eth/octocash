@@ -188,40 +188,65 @@ function ActionContent({ step, result }: { step: TransactionStep; result?: StepR
       const outputToken = result?.actualOutput ?? step.outputToken;
       const inputWallets = [...new Set(step.inputTokens.map((t) => t.walletAddress))];
 
+      const walletsLabel = (output: TokenAmount) => (
+        <span className="text-xs text-muted-foreground/80 inline-flex items-center gap-1">
+          (
+          {inputWallets.map((wallet) => (
+            <span key={wallet}>
+              {inputWallets.indexOf(wallet) > 0 && ","}
+              <AddressInline address={wallet} />
+            </span>
+          ))}
+          {!inputWallets.includes(output.walletAddress) && (
+            <>
+              {" → "}
+              <AddressInline address={output.walletAddress} />
+            </>
+          )}
+          )
+        </span>
+      );
+
       // Consolidate input tokens by token address to avoid showing duplicates
       const consolidatedInputs = consolidateTokenAmounts(step.inputTokens);
 
+      const inputs = consolidatedInputs.map((token, index) => {
+        const key = `${token.token}`;
+        return (
+          <span key={key}>
+            {index > 0 && <span className="text-muted-foreground"> + </span>}
+            <TokenAmountInlineFor token={token} />
+          </span>
+        );
+      });
+
+      // A route that burns USDC for a CCTP bridge swaps and bridges in one transaction. Its output
+      // token is USDC on the destination chain, and its wallet is the mint recipient.
+      const ending = step.type === "route" ? step.route?.ending : undefined;
+      const burnDestChainId = ending?.kind === "burn" ? ending.destinationChainId : undefined;
+      if (burnDestChainId !== undefined) {
+        const destChain = chains[burnDestChainId as keyof typeof chains]?.name || `Chain ${burnDestChainId}`;
+        return (
+          <>
+            <span className="text-foreground">{isPast ? "Swapped" : isExecuting ? "Swapping" : "Swap"}</span> {inputs}{" "}
+            <span className="text-foreground">
+              {isPast ? "and bridged" : isExecuting ? "and bridging" : "and bridge"}
+            </span>{" "}
+            <TokenAmountInlineFor token={step.outputToken} amount={result?.actualOutput?.amount} />{" "}
+            <span className="text-muted-foreground">from</span> <ChainBadge chainId={step.chainId} name={chainName} />{" "}
+            <span className="text-muted-foreground">to</span> <ChainBadge chainId={burnDestChainId} name={destChain} />{" "}
+            {provider && <span className="text-xs text-muted-foreground">{provider}</span>}{" "}
+            {walletsLabel(step.outputToken)}
+          </>
+        );
+      }
+
       return (
         <>
-          <span className="text-foreground">{isPast ? "Swapped" : isExecuting ? "Swapping" : "Swap"}</span>{" "}
-          {consolidatedInputs.map((token, index) => {
-            const key = `${token.token}`;
-            return (
-              <span key={key}>
-                {index > 0 && <span className="text-muted-foreground"> + </span>}
-                <TokenAmountInlineFor token={token} />
-              </span>
-            );
-          })}{" "}
+          <span className="text-foreground">{isPast ? "Swapped" : isExecuting ? "Swapping" : "Swap"}</span> {inputs}{" "}
           <span className="text-muted-foreground">→</span> <TokenAmountInlineFor token={outputToken} />{" "}
           <span className="text-muted-foreground">on</span> <ChainBadge chainId={step.chainId} name={chainName} />{" "}
-          {provider && <span className="text-xs text-muted-foreground">{provider}</span>}{" "}
-          <span className="text-xs text-muted-foreground/80 inline-flex items-center gap-1">
-            (
-            {inputWallets.map((wallet) => (
-              <span key={wallet}>
-                {inputWallets.indexOf(wallet) > 0 && ","}
-                <AddressInline address={wallet} />
-              </span>
-            ))}
-            {!inputWallets.includes(outputToken.walletAddress) && (
-              <>
-                {" → "}
-                <AddressInline address={outputToken.walletAddress} />
-              </>
-            )}
-            )
-          </span>
+          {provider && <span className="text-xs text-muted-foreground">{provider}</span>} {walletsLabel(outputToken)}
         </>
       );
     }

@@ -1,5 +1,7 @@
 import { screen } from "@testing-library/react";
+import { createContext, useContext } from "react";
 import { makeStep, makeToken, renderWithWallet as render, USDC_ETHEREUM, WALLET } from "test/test-helpers";
+import { formatUnits } from "viem";
 import { describe, expect, test, vi } from "vitest";
 import type { StepResult, TransactionStep } from "~/lib/types";
 import { ERROR_CODES } from "~/lib/types";
@@ -28,38 +30,48 @@ vi.mock("~/components/address/address-display", () => ({
   AddressDisplayText: () => <span data-testid="address-display-text">0x1234...7890</span>,
 }));
 
-// Mock TokenDisplay components that use wagmi hooks
+// Mock TokenDisplay components that use wagmi hooks. Symbol and amount are rendered for real
+// (same adaptive grouping as the app) so tests can read the sentence a step produces.
+const MockToken = createContext({ symbol: "", decimals: 18 });
+
 vi.mock("~/components/token/token-display", () => ({
   TokenDisplayRoot: ({
     children,
     tokenAddress,
     chainId,
+    symbol,
+    decimals,
     className,
   }: {
     children: React.ReactNode;
     tokenAddress: string;
     chainId: number;
+    symbol: string;
+    decimals: number;
     className?: string;
   }) => (
     <div className={className} data-testid="token-display-root" data-token={tokenAddress} data-chain={chainId}>
-      {children}
+      <MockToken.Provider value={{ symbol, decimals }}>{children}</MockToken.Provider>
     </div>
   ),
   TokenDisplayIcon: ({ className }: { className?: string }) => (
     <div className={className} data-testid="token-display-icon" />
   ),
-  TokenDisplaySymbol: () => <span data-testid="token-display-symbol">TOKEN</span>,
+  TokenDisplaySymbol: () => <span data-testid="token-display-symbol"> {useContext(MockToken).symbol}</span>,
   TokenDisplayAmount: ({ amount }: { amount: bigint }) => (
-    <span data-testid="token-display-amount">{amount.toString()}</span>
+    <span data-testid="token-display-amount">
+      {Number(formatUnits(amount, useContext(MockToken).decimals)).toLocaleString("en-US", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 6,
+      })}
+    </span>
   ),
 }));
 
 // Mock ChainIcon component
 vi.mock("~/components/chain/chain-icon", () => ({
   ChainIcon: ({ chain, className }: { chain: string; className?: string }) => (
-    <div className={className} data-testid="chain-icon">
-      {chain}
-    </div>
+    <div className={className} data-testid="chain-icon" data-chain={chain} />
   ),
 }));
 
@@ -191,5 +203,84 @@ describe("PlanCard", () => {
   test("labels swap steps as via Delora", () => {
     render(<PlanCard step={{ ...mockStep, type: "swap", status: "pending" }} stepNumber={1} />);
     expect(screen.getByText("via Delora")).toBeInTheDocument();
+  });
+
+  describe("route steps", () => {
+    const ARB = 42161;
+    const BASE = 8453;
+    const USDC_ARB = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831" as const;
+    const USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" as const;
+    const USDT_ARB = "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9" as const;
+    const MINT_RECIPIENT = "0x00000000000000000000000000000000000000b2" as const;
+    const hop = (venue: string) => ({ venue });
+    const text = (container: HTMLElement) => (container.textContent ?? "").replace(/\s+/g, " ").trim();
+
+    const weth = makeToken(WETH_ADDRESS, 500000000000000000n, ARB, { symbol: "WETH", decimals: 18 });
+    const burnStep = (overrides: Partial<TransactionStep> = {}): TransactionStep =>
+      ({
+        ...makeStep({
+          id: "route-1",
+          type: "route",
+          status: "pending",
+          chainId: ARB,
+          inputTokens: [weth],
+          outputToken: makeToken(USDC_BASE, 1700000000n, BASE, { walletAddress: MINT_RECIPIENT }),
+        }),
+        route: {
+          mode: "allowance-holder",
+          legs: [{ route: { hops: [hop("uniswap-v3")] } }],
+          ending: { kind: "burn", destinationChainId: BASE, mintRecipient: MINT_RECIPIENT },
+        },
+        ...overrides,
+      }) as unknown as TransactionStep;
+    const payoutStep = (): TransactionStep =>
+      ({
+        ...makeStep({
+          id: "route-2",
+          type: "route",
+          status: "pending",
+          chainId: ARB,
+          inputTokens: [weth],
+          outputToken: makeToken(USDC_ARB, 1700000000n, ARB),
+        }),
+        route: {
+          mode: "allowance-holder",
+          legs: [{ route: { hops: [hop("uniswap-v3")] } }],
+          ending: { kind: "payout", recipient: WALLET },
+        },
+      }) as unknown as TransactionStep;
+
+    test("a burn route reads 'Swap 0.5 WETH and bridge 1,700 USDC from Arbitrum One to Base'", () => {
+      const { container } = render(<PlanCard step={burnStep()} stepNumber={1} />);
+      expect(text(container)).toContain("Swap 0.50 WETH and bridge 1,700.00 USDC from Arbitrum One to Base");
+    });
+
+    test("executing: 'Swapping … and bridging …'; done: 'Swapped … and bridged …'", () => {
+      const executing = render(<PlanCard step={burnStep({ status: "executing" })} stepNumber={1} />);
+      expect(text(executing.container)).toContain("Swapping 0.50 WETH and bridging 1,700.00 USDC");
+      executing.unmount();
+      const done = render(<PlanCard step={burnStep({ status: "success" })} stepNumber={1} />);
+      expect(text(done.container)).toContain("Swapped 0.50 WETH and bridged 1,700.00 USDC");
+    });
+
+    test("a burn route with two inputs lists both", () => {
+      const usdt = makeToken(USDT_ARB, 100000000n, ARB, { symbol: "USDT" });
+      const { container } = render(<PlanCard step={burnStep({ inputTokens: [weth, usdt] })} stepNumber={1} />);
+      expect(text(container)).toContain("Swap 0.50 WETH + 100.00 USDT and bridge");
+    });
+
+    test("a payout route still reads 'Swap … → … on Arbitrum One'", () => {
+      const { container } = render(<PlanCard step={payoutStep()} stepNumber={1} />);
+      expect(text(container)).toContain("Swap 0.50 WETH → 1,700.00 USDC on Arbitrum One");
+      expect(text(container)).not.toContain("bridge");
+    });
+
+    test("both keep the 'via Octocash route (…)' text", () => {
+      const burn = render(<PlanCard step={burnStep()} stepNumber={1} />);
+      expect(screen.getByText("via Octocash route (Uniswap V3)")).toBeInTheDocument();
+      burn.unmount();
+      render(<PlanCard step={payoutStep()} stepNumber={1} />);
+      expect(screen.getByText("via Octocash route (Uniswap V3)")).toBeInTheDocument();
+    });
   });
 });
