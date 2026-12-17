@@ -28,6 +28,7 @@ vi.mock("./cctp", async (importOriginal) => ({
 }));
 
 import { getSafeTx, proposeSafeTx } from "./api/safe-transaction-service";
+import { SendUncertainError } from "./errors";
 import { getPublicClient } from "./public-client";
 import { approvedHashSignature, readSafeInfo, signSafeTx } from "./safe";
 import { prepareStepSendCalls, type SafeStepHooks, type StepSendHooks } from "./safe-send-calls";
@@ -523,5 +524,159 @@ describe("stale-proposal refresh", () => {
     expect(proposeSafeTx).toHaveBeenCalledTimes(1);
     expect(vi.mocked(proposeSafeTx).mock.calls[0][2]).toMatchObject({ nonce: 7 });
     expect(hooks.persisted.at(-1)).toMatchObject({ status: "proposed", safeNonce: 7 });
+  });
+});
+
+describe("never replacing a transaction that was executed", () => {
+  const record = (overrides: Partial<SafeProposalRecord> = {}): SafeProposalRecord => ({
+    chainId: 10,
+    safeAddress: SAFE,
+    stepIds: ["step-1"],
+    safeTxHash: `0x${"aa".repeat(32)}` as Hex,
+    safeNonce: 6,
+    tx: { to: EOA, value: "0", data: "0xabcdef", operation: 0 },
+    threshold: 2,
+    confirmations: [{ owner: OWNER, signature: "0x5170" as Hex }],
+    executor: OWNER,
+    proposedAt: 0,
+    status: "proposed",
+    ...overrides,
+  });
+  const safeInfo = (nonce: number, threshold = 2) => ({
+    address: SAFE,
+    owners: [OWNER, CO_SIGNER],
+    threshold,
+    nonce,
+    version: "1.4.1",
+  });
+  const setup = (threshold: number, existing?: SafeProposalRecord, findExecution?: SafeStepHooks["findExecution"]) => {
+    const step = makeStep(threshold);
+    const state = makeState(step, existing);
+    const hooks = makeHooks(state);
+    hooks.safe.findExecution = findExecution;
+    return { hooks, sendCalls: prepareStepSendCalls(walletClient, step, state, hooks) };
+  };
+
+  test("resume: the nonce was consumed by our own transaction, so it settles", async () => {
+    const { hooks, sendCalls } = setup(2, record(), async () => ({ kind: "success", hash: "0xours" }));
+
+    const [hash] = await sendCalls("swap", 10, SAFE, CALLS);
+
+    expect(hash).toBe("0xours");
+    expect(hooks.persisted.map((r) => r.status)).toEqual(["executed"]);
+    expect(eoaSend).not.toHaveBeenCalled();
+  });
+
+  test("resume: the nonce was consumed and no event shows ours, so it is superseded", async () => {
+    const { hooks, sendCalls } = setup(2, record(), async () => ({ kind: "none" }));
+
+    await expect(sendCalls("swap", 10, SAFE, CALLS)).rejects.toThrow(/SafeTxSupersededError/);
+    expect(hooks.persisted.at(-1)).toMatchObject({ status: "superseded" });
+  });
+
+  test("resume: the events can't be read, so the proposal stays", async () => {
+    const { hooks, sendCalls } = setup(2, record(), async () => {
+      throw new Error("block range too large");
+    });
+
+    await expect(sendCalls("swap", 10, SAFE, CALLS)).rejects.toThrow(SendUncertainError);
+    expect(hooks.persisted).toEqual([]);
+  });
+
+  test("our execTransaction landed although waiting for it failed: settled, not superseded", async () => {
+    vi.mocked(readSafeInfo).mockResolvedValueOnce(safeInfo(7, 1)).mockResolvedValue(safeInfo(8, 1));
+    eoaSend.mockRejectedValue(new SendCallsError("timed out", { transactionHash: "0xours" }));
+    const { hooks, sendCalls } = setup(1, undefined, async () => ({ kind: "success", hash: "0xours" }));
+
+    const [hash] = await sendCalls("swap", 10, SAFE, CALLS);
+
+    expect(hash).toBe("0xours");
+    expect(hooks.persisted.at(-1)).toMatchObject({ status: "executed", executedTxHash: "0xours" });
+  });
+
+  test("a stale proposal isn't rebuilt at a later nonce when ours was executed meanwhile", async () => {
+    // The nonce check after the revert fails, so only the rebuild itself sees that the nonce moved.
+    vi.mocked(readSafeInfo)
+      .mockResolvedValueOnce(safeInfo(7, 1))
+      .mockRejectedValueOnce(new Error("down"))
+      .mockResolvedValue(safeInfo(8, 1));
+    eoaSend.mockRejectedValueOnce(new SendCallsError("Transaction would revert: GS026"));
+    const { hooks, sendCalls } = setup(1, undefined, async () => ({ kind: "success", hash: "0xours" }));
+    hooks.safe.rebuildCalls = vi.fn().mockResolvedValue(CALLS);
+
+    const [hash] = await sendCalls("swap", 10, SAFE, CALLS);
+
+    expect(hash).toBe("0xours");
+    expect(eoaSend).toHaveBeenCalledTimes(1);
+  });
+
+  test("a refreshed proposal remembers the one it replaces, which co-signers can still execute", async () => {
+    vi.mocked(readSafeInfo).mockResolvedValue(safeInfo(7));
+    eoaSend.mockRejectedValueOnce(new SendCallsError("Transaction would revert: GS013"));
+    const stale = record({
+      safeNonce: 7,
+      confirmations: [
+        { owner: OWNER, signature: "0x5170" as Hex },
+        { owner: CO_SIGNER, signature: `0x${"22".repeat(65)}` as Hex },
+      ],
+    });
+    const { hooks, sendCalls } = setup(2, stale);
+    hooks.safe.rebuildCalls = vi.fn().mockResolvedValue([{ to: EOA, data: "0xfe" as Hex, value: 0n }]);
+
+    await expect(sendCalls("swap", 10, SAFE, CALLS)).rejects.toThrow(/SafeTxSupersededError/);
+
+    expect(hooks.persisted.at(-1)).toMatchObject({ status: "proposed", replacedTxHashes: [stale.safeTxHash] });
+  });
+
+  test("a proposal is saved before it is posted, and posted again when the service never got it", async () => {
+    vi.mocked(readSafeInfo).mockResolvedValue(safeInfo(7));
+    vi.mocked(proposeSafeTx).mockRejectedValueOnce(new Error("network down"));
+    const first = setup(2);
+    await expect(first.sendCalls("swap", 10, SAFE, CALLS)).rejects.toThrow("network down");
+    const saved = first.hooks.persisted.at(-1);
+    expect(saved).toMatchObject({ status: "proposed", safeNonce: 7 });
+
+    // The service doesn't know it on resume; after the second post a co-signer confirms.
+    vi.mocked(getSafeTx)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue({
+        isExecuted: false,
+        confirmations: [{ owner: CO_SIGNER, signature: `0x${"11".repeat(65)}`, signatureType: "EOA" }],
+      } as never);
+    const [hash] = await setup(2, saved).sendCalls("swap", 10, SAFE, CALLS);
+
+    expect(hash).toBe("0xexechash");
+    expect(signSafeTx).toHaveBeenCalledTimes(1);
+    const [posted, again] = vi.mocked(proposeSafeTx).mock.calls;
+    expect(again).toEqual(posted);
+  });
+
+  test("a proposal the service refuses is superseded, so Retry makes a new one", async () => {
+    vi.mocked(readSafeInfo).mockResolvedValue(safeInfo(7));
+    vi.mocked(proposeSafeTx).mockRejectedValueOnce(
+      new Error("SafeServiceError: Proposing Safe transaction failed (422): bad signature"),
+    );
+    const { hooks, sendCalls } = setup(2);
+
+    await expect(sendCalls("swap", 10, SAFE, CALLS)).rejects.toThrow(/SafeServiceError/);
+    expect(hooks.persisted.at(-1)).toMatchObject({ status: "superseded" });
+  });
+});
+
+describe("attempt hooks", () => {
+  const attempt = { onBeforeSend: vi.fn(), onSent: vi.fn(), onNotSent: vi.fn() };
+
+  test.each([
+    ["a plain step", EOA],
+    ["a claim sent by the owner of a Safe", OWNER],
+    ["a Safe's execTransaction", SAFE],
+  ])("%s passes them to the wallet's own transaction", async (_name, from) => {
+    const step = makeStep(1);
+    const state = makeState(step);
+    const sendCalls = prepareStepSendCalls(walletClient, step, state, { ...makeHooks(state), attempt });
+
+    await sendCalls("swap", 10, from, CALLS);
+
+    expect(eoaSend.mock.calls[0][6]).toBe(attempt);
   });
 });

@@ -1,0 +1,206 @@
+import { parse, stringify } from "superjson";
+import type { ConsolidationState } from "~/lib/types";
+
+// The records of past runs, kept in localStorage under one key and shared with other tabs.
+// Nothing is remembered from an earlier read: every read and every write starts from what is stored
+// at that moment. Changes that couldn't be written wait in `unsaved` until a write works.
+
+const STORAGE_KEY = "octocash:consolidations";
+
+type Records = Record<string, ConsolidationState>;
+type Stored = { ok: true; records: Records } | { ok: false };
+
+const NONE: Records = Object.freeze({}) as Records;
+
+// Changes of this tab that couldn't be written: the record, or a removal that remembers the updatedAt of
+// the record it removed (a newer stored record, written by another tab since, is not removed).
+type Removal = { removed: true; updatedAt: number };
+const unsaved = new Map<string, ConsolidationState | Removal>();
+let unsavedVersion = 0;
+
+const listeners = new Set<() => void>();
+const notify = () => {
+  for (const listener of [...listeners]) listener();
+};
+
+function readRaw(): string | null | undefined {
+  try {
+    return localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return undefined;
+  }
+}
+
+// Parses the raw value. A missing key is no records; a value that can't be parsed (or storage that
+// throws) is not ok, and nothing may be written over it.
+function parseStored(raw: string | null | undefined): Stored {
+  if (raw === undefined) return { ok: false };
+  if (raw === null) return { ok: true, records: NONE };
+  try {
+    const records = parse<Records>(raw);
+    if (records === null || typeof records !== "object" || Array.isArray(records)) return { ok: false };
+    return { ok: true, records };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function readStored(): Stored {
+  return parseStored(readRaw());
+}
+
+// What is shown: the stored records with the unsaved changes on top. An unsaved record gives way only
+// to a stored one that is newer.
+function withUnsaved(records: Records): Records {
+  if (unsaved.size === 0) return records;
+  const merged = { ...records };
+  for (const [id, change] of unsaved) {
+    if (merged[id] && merged[id].updatedAt > change.updatedAt) {
+      // A newer record was stored since: this change is outdated for good, even if that record goes later.
+      // The version goes up too, or a snapshot cached before would show it again.
+      unsaved.delete(id);
+      unsavedVersion++;
+      continue;
+    }
+    if ("removed" in change) delete merged[id];
+    else merged[id] = change;
+  }
+  return merged;
+}
+
+// Applies a change to the given ids on top of what is stored now. When it is written, everything unsaved
+// goes with it. If that doesn't fit, the change is tried alone, so a large record kept in memory can't
+// block a small write; the unsaved changes for these ids are dropped then, the rest stays.
+function write(ids: string[], change: (records: Records) => void): boolean {
+  const stored = readStored();
+  if (!stored.ok) return false;
+  const attempt = (records: Records) => {
+    change(records);
+    try {
+      localStorage.setItem(STORAGE_KEY, stringify(records));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (attempt(withUnsaved({ ...stored.records }))) {
+    unsaved.clear();
+  } else if (unsaved.size > 0 && attempt({ ...stored.records })) {
+    for (const id of ids) unsaved.delete(id);
+  } else {
+    return false;
+  }
+  unsavedVersion++;
+  notify();
+  return true;
+}
+
+function keep(id: string, change: ConsolidationState | Removal) {
+  unsaved.set(id, change);
+  unsavedVersion++;
+  notify();
+}
+
+// Reads a record straight from localStorage, as another tab wrote it.
+export function readStoredConsolidation(id: string): ConsolidationState | undefined {
+  const stored = readStored();
+  return stored.ok ? stored.records[id] : undefined;
+}
+
+// Writes one record. False when it couldn't be written; what is kept in memory stays as it was,
+// the caller decides what to do.
+export function storeConsolidation(state: ConsolidationState): boolean {
+  return write([state.id], (records) => {
+    records[state.id] = state;
+  });
+}
+
+export function saveConsolidationRecord(state: ConsolidationState) {
+  if (!storeConsolidation(state)) keep(state.id, state);
+}
+
+export function removeConsolidationRecord(id: string) {
+  const stored = readStored();
+  const updatedAt = knownUpdatedAt(id, stored);
+  if (write([id], (records) => delete records[id])) return;
+  keepRemoval(id, updatedAt);
+}
+
+// Removes the given records (the ones shown in this tab); one another tab added a moment ago stays.
+export function clearConsolidationRecords(shown: string[]) {
+  const stored = readStored();
+  const updates = shown.map((id) => [id, knownUpdatedAt(id, stored)] as const);
+  if (
+    write(shown, (records) => {
+      for (const id of shown) delete records[id];
+    })
+  ) {
+    return;
+  }
+  if (!stored.ok) {
+    // Nothing readable is stored, so there is nothing to hide; the user asked to delete everything.
+    try {
+      localStorage.setItem(STORAGE_KEY, stringify({}));
+      unsaved.clear();
+    } catch {
+      for (const id of shown) unsaved.delete(id);
+    }
+  } else {
+    for (const [id, updatedAt] of updates) keepRemoval(id, updatedAt, false);
+  }
+  unsavedVersion++;
+  notify();
+}
+
+// The updatedAt of what this tab shows for the id, from storage and unsaved; undefined if nothing.
+function knownUpdatedAt(id: string, stored: Stored): number | undefined {
+  const times = [stored.ok ? stored.records[id]?.updatedAt : undefined, unsaved.get(id)?.updatedAt];
+  const known = times.filter((time): time is number => time !== undefined);
+  return known.length > 0 ? Math.max(...known) : undefined;
+}
+
+// Remembers a removal that couldn't be written. Nothing to hide when nothing is known for the id.
+function keepRemoval(id: string, updatedAt: number | undefined, announce = true) {
+  if (updatedAt === undefined) unsaved.delete(id);
+  else unsaved.set(id, { removed: true, updatedAt });
+  if (announce) {
+    unsavedVersion++;
+    notify();
+  }
+}
+
+// For tests: forget what this tab kept in memory.
+export function forgetUnsavedConsolidations() {
+  unsaved.clear();
+  unsavedVersion++;
+  notify();
+}
+
+// useSyncExternalStore: the snapshot is the same object until the raw string or the unsaved changes change.
+let cache: { raw: string | null | undefined; version: number; view: Records } | undefined;
+
+export function getSnapshot(): Records {
+  const raw = readRaw();
+  if (cache && cache.raw === raw && cache.version === unsavedVersion) return cache.view;
+  const stored = parseStored(raw);
+  const view = withUnsaved(stored.ok ? stored.records : NONE);
+  cache = { raw, version: unsavedVersion, view };
+  return view;
+}
+
+export function getServerSnapshot(): Records {
+  return NONE;
+}
+
+export function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  // Other tabs: the browser's "storage" event, with key null when storage was cleared.
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === STORAGE_KEY) listener();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    listeners.delete(listener);
+    window.removeEventListener("storage", onStorage);
+  };
+}

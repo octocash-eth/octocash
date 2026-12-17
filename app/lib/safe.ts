@@ -1,7 +1,9 @@
 import {
   type Address,
+  BaseError,
   type Call,
   type Chain,
+  ContractFunctionZeroDataError,
   concatHex,
   encodeFunctionData,
   encodePacked,
@@ -9,14 +11,17 @@ import {
   type Hex,
   type HttpTransport,
   hashTypedData,
+  type Log,
   pad,
   parseAbi,
+  parseEventLogs,
   size,
   type Account as ViemAccount,
   type WalletClient,
 } from "viem";
 import { multiSendCallOnlyFor } from "~/data/safe-contracts";
 import { getPublicClient, retryOnRateLimit } from "~/lib/public-client";
+import type { SafeProposalRecord } from "~/lib/types";
 
 /**
  * Minimal Gnosis Safe (>=1.3.0) transaction primitives, hand-rolled on viem —
@@ -292,6 +297,92 @@ export async function readSafeInfo(chainId: number, safe: Address): Promise<Safe
     nonce: Number(nonce),
     version,
   };
+}
+
+// Both share a topic per name: `txHash` is indexed since 1.4.1 and part of the data before that.
+const EXECUTION_EVENTS = parseAbi([
+  "event ExecutionSuccess(bytes32 txHash, uint256 payment)",
+  "event ExecutionFailure(bytes32 txHash, uint256 payment)",
+]);
+const EXECUTION_EVENTS_INDEXED = parseAbi([
+  "event ExecutionSuccess(bytes32 indexed txHash, uint256 payment)",
+  "event ExecutionFailure(bytes32 indexed txHash, uint256 payment)",
+]);
+
+/** The Safe transactions `logs` show as executed by `safe`, and whether their calls succeeded. */
+export function safeExecutionsIn(logs: Log[], safe: Address): { safeTxHash: Hex; success: boolean; hash: Hex }[] {
+  return parseEventLogs({ abi: [...EXECUTION_EVENTS, ...EXECUTION_EVENTS_INDEXED], logs })
+    .filter((log) => log.address.toLowerCase() === safe.toLowerCase())
+    .map((log) => ({
+      safeTxHash: log.args.txHash,
+      success: log.eventName === "ExecutionSuccess",
+      hash: log.transactionHash as Hex,
+    }));
+}
+
+export type SafeExecution = { kind: "success" | "failure"; hash: Hex } | { kind: "none" };
+
+/** First step back when looking for the block that used a Safe nonce; each next step is four times larger. */
+const NONCE_SEARCH_START = 1_000n;
+
+/**
+ * What became of a Safe transaction whose nonce was used, read from the chain:
+ * `none` means another transaction took the nonce. Throws whenever the chain
+ * doesn't show it for certain, because the caller may build a replacement.
+ *
+ * Only one block can hold the answer, the one where the Safe's nonce passed
+ * ours. It is looked up by nonce rather than by time, so neither a wrong clock
+ * nor an RPC's limit on log ranges can hide the event.
+ */
+export async function findSafeExecution(
+  tx: Pick<SafeProposalRecord, "chainId" | "safeAddress" | "safeTxHash" | "safeNonce" | "replacedTxHashes">,
+): Promise<SafeExecution> {
+  const client = getPublicClient(tx.chainId);
+  const nonceAt = (blockNumber: bigint): Promise<bigint> =>
+    retryOnRateLimit(() =>
+      client.readContract({ address: tx.safeAddress, abi: SAFE_ABI, functionName: "nonce", blockNumber }),
+    );
+  const usedAt = async (blockNumber: bigint): Promise<boolean> => {
+    try {
+      return (await nonceAt(blockNumber)) > BigInt(tx.safeNonce);
+    } catch (error) {
+      // No code at that block: the Safe didn't exist yet, or the RPC dropped state that old (checked below).
+      if (error instanceof BaseError && error.walk((e) => e instanceof ContractFunctionZeroDataError)) return false;
+      throw error;
+    }
+  };
+
+  let used = await client.getBlockNumber({ cacheTime: 0 });
+  if (!(await usedAt(used))) throw new Error(`Safe ${tx.safeAddress}: the node is behind, nonce not used yet`);
+  let unused = -1n;
+  for (let step = NONCE_SEARCH_START; used - step > 0n; step *= 4n) {
+    const block = used - step;
+    if (!(await usedAt(block))) {
+      unused = block;
+      break;
+    }
+    used = block;
+  }
+  while (used - unused > 1n) {
+    const middle = (used + unused) / 2n;
+    if (await usedAt(middle)) used = middle;
+    else unused = middle;
+  }
+
+  // Our nonce was the next one right before this block. Anything else means the search went wrong.
+  if (used === 0n || (await nonceAt(used - 1n)) !== BigInt(tx.safeNonce)) {
+    throw new Error(`Safe ${tx.safeAddress}: can't read when nonce ${tx.safeNonce} was used`);
+  }
+
+  const logs = await retryOnRateLimit(() =>
+    client.getLogs({ address: tx.safeAddress, events: EXECUTION_EVENTS, fromBlock: used, toBlock: used }),
+  );
+  const executions = safeExecutionsIn(logs as Log[], tx.safeAddress);
+  // Using a nonce always leaves an event, so none at all means the logs are incomplete.
+  if (executions.length === 0) throw new Error(`Safe ${tx.safeAddress}: no execution event in block ${used}`);
+  const hashes = [tx.safeTxHash, ...(tx.replacedTxHashes ?? [])].map((hash) => hash.toLowerCase());
+  const ours = executions.find((execution) => hashes.includes(execution.safeTxHash.toLowerCase()));
+  return ours ? { kind: ours.success ? "success" : "failure", hash: ours.hash } : { kind: "none" };
 }
 
 /** True when `owner` (case-insensitive) is among the Safe's owners. */

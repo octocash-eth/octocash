@@ -13,6 +13,7 @@ import {
   EIP7702_DELEGATION_PREFIX,
   executorFor,
   isSafeAccount,
+  stepGasPayer,
 } from "./accounts";
 import { deloraPriceKey, fetchDeloraPrices } from "./api/delora";
 import { getBridgeFee } from "./cctp";
@@ -191,16 +192,6 @@ async function reconcileGasGaps(
   const requirements = new Map<string, bigint>();
   for (const [key, group] of groups) requirements.set(key, group.gasWei + group.nativeSpendWei);
   return { gaps, requirements };
-}
-
-/**
- * Who pays a step's gas: the plan-stamped executor for Safe steps (see
- * {@link assignSafeExecutors}), otherwise {@link executorFor}'s default —
- * the owner EOA for a Safe, the wallet itself for an EOA or smart account.
- */
-function stepGasPayer(step: TransactionStep, accounts: AccountsMap | undefined): Address {
-  if (step.execution?.via === "safe") return step.execution.executorAddress ?? step.execution.ownerAddress;
-  return executorFor(accounts, step.inputTokens[0].walletAddress);
 }
 
 /**

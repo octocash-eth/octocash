@@ -1,4 +1,5 @@
 import type { Address } from "viem";
+import type { TransactionStep } from "./types";
 
 /**
  * Account-kind model. A "wallet" elsewhere in the app is just an `Address`
@@ -150,4 +151,14 @@ export function atomicOn(account: WalletAccount, chainId: number): boolean {
 export function executorFor(accounts: AccountsMap | undefined, wallet: Address): Address {
   const account = accountFor(accounts, wallet);
   return account.kind === "safe" ? account.ownerAddress : wallet;
+}
+
+/**
+ * Who pays a step's gas: the plan-stamped executor for Safe steps (see
+ * `assignSafeExecutors` in planning.ts), otherwise {@link executorFor}'s default —
+ * the owner EOA for a Safe, the wallet itself for an EOA or smart account.
+ */
+export function stepGasPayer(step: TransactionStep, accounts: AccountsMap | undefined): Address {
+  if (step.execution?.via === "safe") return step.execution.executorAddress ?? step.execution.ownerAddress;
+  return executorFor(accounts, step.inputTokens[0].walletAddress);
 }

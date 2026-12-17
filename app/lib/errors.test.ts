@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createTransactionError, ERROR_MESSAGES, getErrorMessage } from "./errors";
+import { createTransactionError, ERROR_MESSAGES, getErrorMessage, SendUncertainError } from "./errors";
 import { RouteLegConflictError } from "./routing/route-calls";
 import { ERROR_CODES, type ErrorCode } from "./types";
 
@@ -477,5 +477,22 @@ describe("errors", () => {
         }
       });
     });
+  });
+});
+
+describe("SendUncertainError", () => {
+  it("SendUncertainError maps to SEND_UNCERTAIN and is recoverable", () => {
+    const error = createTransactionError(new SendUncertainError("no hash was saved"));
+    expect(error.code).toBe(ERROR_CODES.SEND_UNCERTAIN);
+    expect(error.recoverable).toBe(true);
+    expect(error.title).toBe("We can't tell if this was sent");
+    expect(error.message).toBe(
+      "Check your wallet's activity. If the request is still open in your wallet, reject it first.",
+    );
+  });
+
+  it("maps by name even when the message looks like another error", () => {
+    const error = createTransactionError(new SendUncertainError("user rejected the network timeout"));
+    expect(error.code).toBe(ERROR_CODES.SEND_UNCERTAIN);
   });
 });

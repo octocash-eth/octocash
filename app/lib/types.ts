@@ -132,6 +132,10 @@ export interface TransactionStep {
     maxPriorityFeePerGas?: bigint;
   };
 
+  // Set before a step with several payments is first tried: its wallet requests are saved, so
+  // no attempt means nothing was sent. Missing when an earlier version tried it.
+  tracked?: boolean;
+
   // Gas top-up specific (only for gas-topup and gas-topup-wait steps)
   gasTopUpDestinations?: { chainId: number; address: Address; amountWei: string }[];
 
@@ -147,6 +151,36 @@ export interface TransactionStep {
   // transactions. Claim steps for Safe recipients are deliberately NOT
   // tagged — they're permissionless and run from the owner EOA directly.
   execution?: StepExecution;
+
+  // Saved before the wallet is asked to send, so a resumed run can tell whether
+  // this step may already have gone out. Absent on steps that send nothing.
+  attempt?: SendAttempt;
+}
+
+/** One try at sending a step's transactions: the nonce chosen up front and each hash the wallet returned. */
+export interface SendAttempt {
+  nonce?: number; // absent when the RPC couldn't tell
+  startedAt: number;
+  // Replaced by the mined hash once that is known.
+  sent: {
+    hash: Hex;
+    isFinalCall: boolean;
+    maxFeePerGas?: bigint;
+    maxPriorityFeePerGas?: bigint;
+    item?: number; // which gas deposit it was, for a top-up (see depositOrder)
+    nonce?: number; // in `earlier`; in `sent` it is the attempt's own
+    cancelled?: boolean; // the user cancelled it in the wallet, so it can't be mined anymore
+  }[];
+  // Every call of the step as it was built for this attempt (see paid-calls.ts).
+  callKeys?: string[];
+  // The gas deposit being asked for.
+  item?: number;
+  // The wallet was asked again at this nonce and hasn't answered, so `sent` may miss a hash.
+  open?: boolean;
+  // What was sent for this step before this call, when that can have moved money too (e.g. the first of two gas deposits).
+  earlier?: SendAttempt["sent"];
+  // The run paused because this attempt's outcome is unknown: a Retry is the user's answer and may send.
+  reported?: boolean;
 }
 
 export type StepExecution = SafeStepExecution | SmartStepExecution;
@@ -208,9 +242,15 @@ export interface SendCallsBundleRecord {
   stepIds: string[];
   /** Sub-call index in sequential (non-atomic) mode; absent for atomic bundles. */
   callIndex?: number;
+  /** How many sub-calls the step had in sequential mode; absent on records saved before it was kept. */
+  callCount?: number;
+  /** Contract and function of each of those sub-calls (see paid-calls.ts), to find the place in a list built again. */
+  callKeys?: string[];
   atomic: boolean;
   sentAt: number;
   status: "sent" | "confirmed" | "failed";
+  /** The failure was reported or seen on chain; earlier versions also saved a success without receipts as failed. */
+  proven?: boolean;
   transactionHash?: Hex;
 }
 
@@ -226,6 +266,8 @@ export interface SafeProposalRecord {
   stepIds: string[];
   safeTxHash: Hex;
   safeNonce: number;
+  /** Earlier versions of this transaction at the same Safe nonce; one of those may still be executed instead. */
+  replacedTxHashes?: Hex[];
   /** Full SafeTx payload (bigints as strings for persistence). */
   tx: { to: Address; value: string; data: Hex; operation: 0 | 1 };
   threshold: number;
@@ -298,6 +340,13 @@ export interface ConsolidationState {
   // resumed execution doesn't depend on live discovery. Absent => all-EOA.
   accounts?: AccountsRecord;
 
+  // Kind of run; absent on records saved before runs had a page (a consolidation).
+  kind?: "consolidation" | "payment";
+  // USD prices at the start, keyed by `chainId:token` (lowercase); only tokens that had a price.
+  prices?: Record<string, number>;
+  // Whether the destination was one of the person's own wallets when the run started.
+  destinationIsOwn?: boolean;
+
   // Execution metadata (intermediate data between steps)
   metadata?: {
     attestations?: Attestation[];
@@ -348,6 +397,7 @@ export const ERROR_CODES = {
   RPC_ERROR: "RPC_ERROR",
   TIMEOUT: "TIMEOUT",
   TX_NOT_BROADCAST: "TX_NOT_BROADCAST",
+  SEND_UNCERTAIN: "SEND_UNCERTAIN",
   ATTESTATION_TIMEOUT: "ATTESTATION_TIMEOUT",
   OMNIBRIDGE_TIMEOUT: "OMNIBRIDGE_TIMEOUT",
   GAS_TOPUP_TIMEOUT: "GAS_TOPUP_TIMEOUT",

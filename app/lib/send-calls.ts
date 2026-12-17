@@ -1,7 +1,14 @@
 import type { Account, Address, Call, Chain, Client, Hex, HttpTransport, WalletClient } from "viem";
 import { BaseError, ExecutionRevertedError, encodeFunctionData, parseAbi } from "viem";
-import { estimateGas, getTransactionCount, waitForTransactionReceipt } from "viem/actions";
+import {
+  estimateGas,
+  getTransactionCount,
+  type ReplacementReturnType,
+  type WaitForTransactionReceiptReturnType,
+  waitForTransactionReceipt,
+} from "viem/actions";
 import { chains } from "~/data/supported-chains";
+import { isUserRejection, SendUncertainError } from "./errors";
 import { fetchFastFees } from "./gas-estimation";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 
@@ -108,6 +115,50 @@ export interface RetryHints {
   maxPriorityFeePerGas?: bigint;
 }
 
+/**
+ * Called around every wallet request of a normal wallet, so the run can save
+ * what it is about to send before it can go out.
+ */
+export interface AttemptHooks {
+  /** Right before the wallet is asked; `nonce` is missing when the RPC couldn't tell. */
+  onBeforeSend?: (a: { nonce?: number }) => void;
+  /** As soon as the wallet returns a hash, before any waiting. */
+  onSent?: (a: { hash: Hex; isFinalCall: boolean; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint }) => void;
+  /** The wallet certainly didn't send it: the user rejected. Never called for a timeout or an unknown error. */
+  onNotSent?: () => void;
+  /** The user sped up `hash` in the wallet, so it was mined as `mined`; null when they cancelled it. */
+  onReplaced?: (a: { hash: Hex; mined: Hex | null }) => void;
+}
+
+/**
+ * Waits for a transaction through `wait` and returns its receipt with the hash
+ * it was mined under. The user can replace it in the wallet: a speed-up is
+ * still our transaction, a cancellation is not, and for anything else there is
+ * no telling, so that throws `SendUncertainError`.
+ */
+export async function waitForSent(
+  hash: Hex,
+  wait: (onReplaced: (replacement: ReplacementReturnType) => void) => Promise<WaitForTransactionReceiptReturnType>,
+  hooks?: AttemptHooks,
+): Promise<{ receipt: WaitForTransactionReceiptReturnType; hash: Hex }> {
+  let replacement: ReplacementReturnType | undefined;
+  const receipt = await wait((found) => {
+    replacement = found;
+  });
+  if (replacement && replacement.reason !== "repriced") {
+    // A call to the wallet itself with data can do anything (EIP-7702), so only an empty one is a cancellation.
+    if (replacement.reason !== "cancelled" || replacement.transaction.input !== "0x") {
+      throw new SendUncertainError(`Transaction ${hash} was replaced by another one, ${receipt.transactionHash}`);
+    }
+    hooks?.onReplaced?.({ hash, mined: null });
+    // Without the hash: the one that was mined succeeded, but it isn't this step.
+    throw new SendCallsError(`Transaction ${hash} was cancelled in the wallet`);
+  }
+  const mined = receipt.transactionHash ?? hash;
+  if (mined !== hash) hooks?.onReplaced?.({ hash, mined });
+  return { receipt, hash: mined };
+}
+
 /** Window over which the mempool watchdog gives up; matches MetaMask STX's cancellation window. */
 const MEMPOOL_WATCHDOG_TIMEOUT_MS = 60_000;
 /** Interval between `eth_getTransactionByHash` polls — 15 polls over the 60s window. */
@@ -137,6 +188,7 @@ const waitForReceiptWithMempoolCheck = (
   hash: Hex,
   chainId: number,
   context: SendContext = {},
+  onReplaced?: (replacement: ReplacementReturnType) => void,
 ) => {
   return new Promise<Awaited<ReturnType<typeof waitForTransactionReceipt>>>((resolve, reject) => {
     let stopped = false;
@@ -175,7 +227,7 @@ const waitForReceiptWithMempoolCheck = (
       }
     })();
 
-    waitForReceipt(client, { hash }).then(
+    waitForReceipt(client, { hash, onReplaced }).then(
       (receipt) => {
         stopped = true;
         resolveWatchdog();
@@ -212,6 +264,13 @@ const waitForReceiptWithMempoolCheck = (
  */
 const isNonceTooLowError = (error: unknown): boolean => {
   if (!(error instanceof Error)) return false;
+  // viem reports these as NonceTooLowError too, but they mean the node already
+  // has this very transaction: sending it at the next nonce would pay twice.
+  for (let current: unknown = error, depth = 0; current && depth < 10; depth++) {
+    const { message, details, cause } = current as { message?: string; details?: string; cause?: unknown };
+    if (/transaction already imported|already known/i.test(`${message} ${details}`)) return false;
+    current = cause;
+  }
   if (error instanceof BaseError) {
     const found = error.walk((e) => (e as { name?: string }).name === "NonceTooLowError");
     if (found) return true;
@@ -219,7 +278,7 @@ const isNonceTooLowError = (error: unknown): boolean => {
   // Fallback to message inspection (covers RpcError shapes coming from wallet
   // providers that viem hasn't wrapped into NonceTooLowError).
   const msg = (error.message ?? "").toLowerCase();
-  return /nonce too low|transaction already imported|already known/.test(msg);
+  return /nonce too low/.test(msg);
 };
 
 /**
@@ -311,9 +370,10 @@ export const switchChain = async (client: WalletClient<HttpTransport, Chain, Acc
  * verify-before-retry path should reconcile it on the next attempt.
  *
  * The returned context (nonce, fees) is attached to errors thrown later so
- * the caller can persist it on the failed step.
+ * the caller can persist it on the failed step. `attempt` hears about every
+ * request to the wallet, before and right after it.
  */
-const estimateAndSendTransaction = async (
+export const estimateAndSendTransaction = async (
   client: WalletClient<HttpTransport, Chain, Account>,
   params: {
     account: Address;
@@ -323,6 +383,7 @@ const estimateAndSendTransaction = async (
     chain: Chain;
   },
   retryHints?: RetryHints,
+  attempt?: { isFinalCall: boolean; hooks?: AttemptHooks },
 ): Promise<{ hash: Hex; nonce?: number; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint }> => {
   let gas: bigint | undefined;
   let maxFeePerGas: bigint | undefined;
@@ -388,7 +449,9 @@ const estimateAndSendTransaction = async (
     const hintedMax = retryHints.maxFeePerGas * 2n;
     const currentMax = maxFeePerGas !== undefined ? maxFeePerGas * 2n : 0n;
     // biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.max throws on bigints
-    maxFeePerGas = hintedMax > currentMax ? hintedMax : currentMax;
+    const bid = hintedMax > currentMax ? hintedMax : currentMax;
+    // No hash was saved, so no fee either, and the current one is unknown: the wallet decides.
+    maxFeePerGas = bid > 0n ? bid : undefined;
     if (retryHints.maxPriorityFeePerGas !== undefined || maxPriorityFeePerGas !== undefined) {
       const hintedPri = (retryHints.maxPriorityFeePerGas ?? 0n) * 2n;
       const currentPri = (maxPriorityFeePerGas ?? 0n) * 2n;
@@ -436,18 +499,28 @@ const estimateAndSendTransaction = async (
     }
   }
 
-  const send = (nonce: number | undefined) =>
-    client.sendTransaction({
-      account: params.account,
-      to: params.to,
-      data: params.data,
-      value: params.value,
-      gas,
-      maxFeePerGas,
-      maxPriorityFeePerGas,
-      nonce,
-      chain: params.chain,
-    });
+  const send = async (nonce: number | undefined): Promise<Hex> => {
+    attempt?.hooks?.onBeforeSend?.({ nonce });
+    let hash: Hex;
+    try {
+      hash = await client.sendTransaction({
+        account: params.account,
+        to: params.to,
+        data: params.data,
+        value: params.value,
+        gas,
+        maxFeePerGas,
+        maxPriorityFeePerGas,
+        nonce,
+        chain: params.chain,
+      });
+    } catch (error) {
+      if (isUserRejection(error)) attempt?.hooks?.onNotSent?.();
+      throw error;
+    }
+    attempt?.hooks?.onSent?.({ hash, isFinalCall: attempt.isFinalCall, maxFeePerGas, maxPriorityFeePerGas });
+    return hash;
+  };
 
   let nonce: number | undefined = retryHints?.nonce ?? (await getNextNonce(client, params.account));
 
@@ -480,6 +553,10 @@ const BUNDLE_STATUS_TIMEOUT_MS = 10 * 60_000;
 const BUNDLE_POLL_INTERVAL_MS = 4_000;
 
 export interface BundleHooks {
+  /** Right before the wallet is asked for the bundle. */
+  onBeforeSend?: () => void;
+  /** The user rejected the bundle. */
+  onNotSent?: () => void;
   /** Fires with the id IMMEDIATELY after wallet_sendCalls returns — persist before any waiting. */
   onBundleSent?: (id: string) => void;
   onBundleSettled?: (id: string, status: "confirmed" | "failed", transactionHash?: Hex) => void;
@@ -515,16 +592,22 @@ export const sendCallsBundle = async (
   if (bundleId === undefined) {
     // Errors here carry no bundleId/hash — nothing was accepted, so the
     // caller's USER_REJECTED / revert classification works through `cause`.
-    const sent = await client.sendCalls({
-      account: params.from,
-      chain,
-      forceAtomic: params.forceAtomic,
-      // For non-atomic submissions, let viem degrade to sequential
-      // eth_sendTransaction for wallets without wallet_sendCalls at all.
-      experimental_fallback: !params.forceAtomic,
-      calls: params.calls,
-    });
-    bundleId = sent.id;
+    params.hooks?.onBeforeSend?.();
+    try {
+      const sent = await client.sendCalls({
+        account: params.from,
+        chain,
+        forceAtomic: params.forceAtomic,
+        // For non-atomic submissions, let viem degrade to sequential
+        // eth_sendTransaction for wallets without wallet_sendCalls at all.
+        experimental_fallback: !params.forceAtomic,
+        calls: params.calls,
+      });
+      bundleId = sent.id;
+    } catch (error) {
+      if (isUserRejection(error)) params.hooks?.onNotSent?.();
+      throw error;
+    }
     params.hooks?.onBundleSent?.(bundleId);
   }
 
@@ -548,18 +631,19 @@ export const sendCallsBundle = async (
   const receipts = status.receipts ?? [];
   const reverted = receipts.find((receipt) => receipt.status !== "success");
   const transactionHash = receipts.at(-1)?.transactionHash as Hex | undefined;
-  // Terminal success requires the bundle AND every receipt to succeed —
-  // non-atomic bundles can partially fail per receipt — plus a resolvable
-  // transaction hash (the executor's reconcile anchor).
-  if (status.status !== "success" || receipts.length === 0 || reverted || !transactionHash) {
+  // Only a reported failure or a reverted receipt is one: non-atomic bundles
+  // can partially fail per receipt.
+  if (status.status === "failure" || reverted) {
     const failureHash = (reverted?.transactionHash ?? transactionHash) as Hex | undefined;
-    const label =
-      status.status !== "success" ? (status.status ?? "failed") : reverted ? "reverted" : "returned no receipt";
     params.hooks?.onBundleSettled?.(bundleId, "failed", failureHash);
-    throw new SendCallsError(`${params.txId} call bundle ${label}`, {
+    throw new SendCallsError(`${params.txId} call bundle ${status.status === "failure" ? "failure" : "reverted"}`, {
       bundleId,
       transactionHash: failureHash,
     });
+  }
+  // Without a transaction hash there is nothing to settle the step from, but it may well have paid.
+  if (status.status !== "success" || !transactionHash) {
+    throw new SendUncertainError(`${params.txId} call bundle ${bundleId} has no receipt`);
   }
 
   params.hooks?.onBundleSettled?.(bundleId, "confirmed", transactionHash);
@@ -581,6 +665,7 @@ export type SendCallsFn = (
   calls: Call[],
   mode?: SendCallsMode,
   retryHints?: RetryHints,
+  attemptHooks?: AttemptHooks,
 ) => Promise<[string, { address: Address; data: Hex; topics: Hex[] }[][]]>;
 
 /**
@@ -604,7 +689,7 @@ export const prepareSendCalls = (
   waitForReceipt: typeof waitForTransactionReceipt = waitForTransactionReceipt,
   switchChainFn: typeof switchChain = switchChain,
 ): SendCallsFn => {
-  return async (txId, chainId, from, calls, mode = "atomic-steps", retryHints) => {
+  return async (txId, chainId, from, calls, mode = "atomic-steps", retryHints, attemptHooks) => {
     if (!calls?.length) {
       return ["", []];
     }
@@ -650,6 +735,7 @@ export const prepareSendCalls = (
               chain,
             },
             i === 0 ? retryHints : undefined,
+            { isFinalCall: i === calls.length - 1, hooks: attemptHooks },
           );
 
           currentTx = sendResult.hash;
@@ -661,19 +747,23 @@ export const prepareSendCalls = (
 
           // Wait for transaction receipt with mempool watchdog (catches MetaMask
           // Smart Transactions silent cancellations — see TransactionNotBroadcastError).
-          const receipt = await waitForReceiptWithMempoolCheck(
-            client,
-            waitForReceipt,
+          const { receipt, hash: minedHash } = await waitForSent(
             sendResult.hash,
-            chainId,
-            currentContext,
+            (onReplaced) =>
+              waitForReceiptWithMempoolCheck(
+                client,
+                waitForReceipt,
+                sendResult.hash,
+                chainId,
+                currentContext,
+                onReplaced,
+              ),
+            attemptHooks,
           );
 
-          // viem's `waitForTransactionReceipt` follows replacements (wallet
-          // speed-up / cancellation send a new tx at the same nonce, dropping
-          // the original). Record the actually-mined hash so explorer links
-          // resolve and the executor's reconcile path probes the right tx.
-          if (receipt.transactionHash) currentTx = receipt.transactionHash;
+          // Record the actually-mined hash so explorer links resolve and the
+          // executor's reconcile path probes the right tx.
+          currentTx = minedHash;
 
           if (receipt.status === "success") {
             allLogs.push((receipt.logs ?? []) as { address: Address; data: Hex; topics: Hex[] }[]);
@@ -685,7 +775,7 @@ export const prepareSendCalls = (
             });
           }
         } catch (error) {
-          if (error instanceof SendCallsError) throw error;
+          if (error instanceof SendCallsError || error instanceof SendUncertainError) throw error;
           throw new SendCallsError(error instanceof Error ? error.message : String(error), {
             // `currentTx` / `currentContext` are scoped to this iteration:
             // they're undefined unless the wallet actually returned a hash
@@ -718,8 +808,10 @@ export const prepareSendCalls = (
             chain,
           },
           retryHints,
+          { isFinalCall: true, hooks: attemptHooks },
         );
-        multicallHash = sendResult.hash;
+        const sentHash = sendResult.hash;
+        multicallHash = sentHash;
         multicallContext = {
           nonce: sendResult.nonce,
           maxFeePerGas: sendResult.maxFeePerGas,
@@ -728,17 +820,15 @@ export const prepareSendCalls = (
 
         // Wait for transaction receipt with mempool watchdog (catches MetaMask
         // Smart Transactions silent cancellations — see TransactionNotBroadcastError).
-        const receipt = await waitForReceiptWithMempoolCheck(
-          client,
-          waitForReceipt,
-          multicallHash,
-          chainId,
-          multicallContext,
+        const { receipt, hash: minedHash } = await waitForSent(
+          sentHash,
+          (onReplaced) =>
+            waitForReceiptWithMempoolCheck(client, waitForReceipt, sentHash, chainId, multicallContext, onReplaced),
+          attemptHooks,
         );
 
-        // viem follows replacements (wallet speed-up / cancellation); record
-        // the actually-mined hash so explorer links and reconcile probes resolve.
-        if (receipt.transactionHash) multicallHash = receipt.transactionHash;
+        // Record the actually-mined hash so explorer links and reconcile probes resolve.
+        multicallHash = minedHash;
 
         if (receipt.status !== "success") {
           throw new SendCallsError(`${txId} transaction reverted`, {
@@ -751,7 +841,7 @@ export const prepareSendCalls = (
         const logs = (receipt.logs ?? []) as { address: Address; data: Hex; topics: Hex[] }[];
         return [multicallHash, [logs]];
       } catch (error) {
-        if (error instanceof SendCallsError) throw error;
+        if (error instanceof SendCallsError || error instanceof SendUncertainError) throw error;
         throw new SendCallsError(error instanceof Error ? error.message : String(error), {
           transactionHash: multicallHash,
           ...(multicallContext ?? {}),
@@ -762,6 +852,13 @@ export const prepareSendCalls = (
 
     // Batch mode (EIP-5792): hardened shared primitive — status timeout,
     // per-receipt success requirement, bundle-id error context.
-    return sendCallsBundle(client, { txId, chainId, from, calls, forceAtomic: true });
+    return sendCallsBundle(client, {
+      txId,
+      chainId,
+      from,
+      calls,
+      forceAtomic: true,
+      hooks: { onBeforeSend: () => attemptHooks?.onBeforeSend?.({}), onNotSent: attemptHooks?.onNotSent },
+    });
   };
 };

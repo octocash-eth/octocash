@@ -1,59 +1,42 @@
-import { parse, stringify } from "superjson";
-import useLocalStorageState from "use-local-storage-state";
+import { useSyncExternalStore } from "react";
+import {
+  clearConsolidationRecords,
+  getServerSnapshot,
+  getSnapshot,
+  removeConsolidationRecord,
+  saveConsolidationRecord,
+  subscribe,
+} from "~/lib/consolidation-store";
 import type { ConsolidationState } from "~/lib/types";
 
-const STORAGE_KEY = "octocash:consolidations";
+export { readStoredConsolidation, storeConsolidation } from "~/lib/consolidation-store";
 
 export function useConsolidationRecords() {
-  const [consolidations, setConsolidations] = useLocalStorageState<Record<string, ConsolidationState>>(STORAGE_KEY, {
-    defaultValue: {},
-    serializer: { stringify, parse },
-  });
-
-  // Save or update a consolidation
-  const saveConsolidation = (state: ConsolidationState) => {
-    setConsolidations((prev) => ({
-      ...prev,
-      [state.id]: state,
-    }));
-  };
+  const records = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 
   // Get all consolidations sorted by most recent
   const getAllConsolidations = (): ConsolidationState[] => {
-    return Object.values(consolidations).sort((a, b) => b.updatedAt - a.updatedAt);
+    return Object.values(records).sort((a, b) => b.updatedAt - a.updatedAt);
   };
 
   // Get a single consolidation by ID
   const getConsolidation = (id: string): ConsolidationState | undefined => {
-    return consolidations[id];
-  };
-
-  // Remove a consolidation
-  const removeConsolidation = (id: string) => {
-    setConsolidations((prev) => {
-      const { [id]: _, ...rest } = prev;
-      return rest;
-    });
-  };
-
-  // Clear all consolidations
-  const clearAll = () => {
-    setConsolidations({});
+    return records[id];
   };
 
   // Get incomplete consolidations (for recovery)
   const getIncompleteConsolidations = (): ConsolidationState[] => {
-    return Object.values(consolidations).filter(
+    return Object.values(records).filter(
       (state) => state.status === "executing" || state.status === "paused" || state.status === "ready",
     );
   };
 
   return {
     consolidations: getAllConsolidations(),
-    saveConsolidation,
+    saveConsolidation: saveConsolidationRecord,
     getConsolidation,
-    removeConsolidation,
-    clearAll,
+    removeConsolidation: removeConsolidationRecord,
+    clearAll: () => clearConsolidationRecords(Object.keys(records)),
     getIncompleteConsolidations,
   };
 }

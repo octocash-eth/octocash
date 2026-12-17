@@ -25,6 +25,10 @@ export const ERROR_MESSAGES: Record<ErrorCode, [string, string]> = {
     "Transaction wasn't broadcast",
     "Your wallet signed the transaction, but it wasn't broadcast to the network. Please try again.",
   ],
+  [ERROR_CODES.SEND_UNCERTAIN]: [
+    "We can't tell if this was sent",
+    "Check your wallet's activity. If the request is still open in your wallet, reject it first.",
+  ],
   [ERROR_CODES.ATTESTATION_TIMEOUT]: [
     "Bridge attestation not received within 20 minutes",
     "The money may be stuck in CCTPv2, use the history page to resume the transaction.",
@@ -77,6 +81,28 @@ export const ERROR_MESSAGES: Record<ErrorCode, [string, string]> = {
 };
 
 /**
+ * A step may already have been sent (no hash was saved) so sending again could pay twice.
+ * Mapped by name in {@link createTransactionError}, never by message text.
+ */
+export class SendUncertainError extends Error {
+  override name = "SendUncertainError";
+}
+
+/**
+ * Whether the user said no in the wallet, which proves nothing was sent. Looks
+ * through the causes, since viem wraps what the wallet answered.
+ */
+export function isUserRejection(error: unknown): boolean {
+  let current = error as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown } | null | undefined;
+  for (let depth = 0; depth < 10 && current; depth++) {
+    if (current.code === 4001 || current.name === "UserRejectedRequestError") return true;
+    if (typeof current.message === "string" && /user rejected|user_rejected/i.test(current.message)) return true;
+    current = current.cause as typeof current;
+  }
+  return false;
+}
+
+/**
  * Get user-friendly error message from error code
  * @param code - Error code
  * @returns User-friendly message
@@ -117,6 +143,8 @@ export function createTransactionError(
     recoverable = false;
   } else if (errName === "InsufficientInputBalanceError") {
     code = ERROR_CODES.INSUFFICIENT_INPUT_BALANCE;
+  } else if (errName === "SendUncertainError" || error instanceof SendUncertainError) {
+    code = ERROR_CODES.SEND_UNCERTAIN;
   } else if (errName === "TransactionNotBroadcastError") {
     code = ERROR_CODES.TX_NOT_BROADCAST;
   } else if (messageIncludes("USER_REJECTED") || messageIncludes("user rejected")) {

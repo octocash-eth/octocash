@@ -1,6 +1,9 @@
 import type { Account, Address, Call, Chain, Hex, HttpTransport, WalletClient } from "viem";
+import { SendUncertainError } from "./errors";
+import { callKeys, indexAfterPaid } from "./paid-calls";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 import {
+  type AttemptHooks,
   type BundleHooks,
   encodeMulticall3Call,
   SendCallsError,
@@ -8,7 +11,7 @@ import {
   sendCallsBundle,
   switchChain,
 } from "./send-calls";
-import type { SendCallsBundleRecord, SmartStepExecution } from "./types";
+import type { SendCallsBundleRecord, SmartStepExecution, TokenAmount } from "./types";
 
 /** Progress signal for the smart-wallet submission UI. */
 export interface SmartStepProgress {
@@ -52,17 +55,18 @@ interface SmartSendContext {
   execution: SmartStepExecution;
   stepIds: string[];
   calls: Call[];
+  /** What the calls spend, to recognise the list when it is built again. */
+  inputs?: TokenAmount[];
   mode: SendCallsMode | undefined;
   hooks: SmartStepHooks;
+  /** Saves that the wallet is being asked; the bundle record takes over once there is an id. */
+  attempt?: AttemptHooks;
 }
 
 type Logs = { address: Address; data: Hex; topics: Hex[] }[][];
 
 /** What the RESUME reconciliation decided. */
-type ReconcileOutcome =
-  | { kind: "done"; result: [string, Logs] }
-  | { kind: "resume-at"; index: number } // sequential: calls 0..index-1 already mined
-  | { kind: "fresh" }; // prior bundle definitively failed — full fresh attempt
+type ReconcileOutcome = { kind: "done"; result: [string, Logs] } | { kind: "resume"; record: SendCallsBundleRecord }; // see resumeIndex
 
 /**
  * The EIP-5792 smart-account submission path. Deliberately much smaller than
@@ -80,7 +84,8 @@ type ReconcileOutcome =
  *              SEQUENTIAL — except in `atomic-batch` mode, which fails instead.
  * SEQUENTIAL — one single-call bundle per call, record overwritten per
  *              sub-bundle (callIndex), stop on first failure with
- *              per-iteration error scoping.
+ *              per-iteration error scoping. A resume finds its place in the
+ *              newly built list by the calls that already moved money.
  */
 export async function sendCallsViaSmart(context: SmartSendContext): Promise<[string, Logs]> {
   const { client, chainId, execution, hooks } = context;
@@ -98,10 +103,13 @@ export async function sendCallsViaSmart(context: SmartSendContext): Promise<[str
 
   let startIndex = 0;
   const existing = hooks.getBundle();
-  if (existing && existing.chainId === chainId && existing.status !== "failed") {
-    const outcome = await reconcileBundle(context, existing, calls.length);
+  if (existing && existing.chainId === chainId) {
+    const outcome: ReconcileOutcome =
+      existing.status === "failed"
+        ? { kind: "resume", record: existing }
+        : await reconcileBundle(context, existing, calls.length);
     if (outcome.kind === "done") return outcome.result;
-    if (outcome.kind === "resume-at") startIndex = Math.min(outcome.index, calls.length - 1);
+    startIndex = resumeIndex(outcome.record, calls, context.inputs);
   }
 
   // Several wallets reject wallet_sendCalls whose chainId isn't the active
@@ -120,7 +128,9 @@ export async function sendCallsViaSmart(context: SmartSendContext): Promise<[str
         hooks: bundleHooks(context, undefined),
       });
     } catch (error) {
-      if (!isAtomicityUnsupported(error) || atomicOnly) throw error;
+      if (!isAtomicityUnsupported(error)) throw error;
+      context.attempt?.onNotSent?.();
+      if (atomicOnly) throw error;
       // Stale capability snapshot — the wallet can't batch atomically after
       // all. Nothing was accepted, so degrading to sequential is safe.
     }
@@ -129,16 +139,71 @@ export async function sendCallsViaSmart(context: SmartSendContext): Promise<[str
   return sendSequential(context, calls, startIndex);
 }
 
+/**
+ * Where to go on in `calls` after the sub-bundle in `record`. The list was
+ * built again since, so its index alone says nothing: skipping a call leaves
+ * a payment out, and starting too early repeats one.
+ */
+function resumeIndex(record: SendCallsBundleRecord, calls: Call[], inputs?: TokenAmount[]): number {
+  if (record.callIndex === undefined) return 0;
+  // Sub-bundles go out one at a time, so everything before a failed one was confirmed.
+  const done = record.status === "failed" ? record.callIndex : record.callIndex + 1;
+  let index: number | null;
+  if (record.callKeys) {
+    index = indexAfterPaid(callKeys(calls, inputs), record.callKeys.slice(0, done), record.callKeys);
+  } else if (record.callCount !== undefined) {
+    index = calls.length - (record.callCount - done);
+  } else {
+    // Saved by an earlier version. The executor pauses on those before it gets here (see settleBundle).
+    index = record.status === "failed" ? 0 : Math.min(done, calls.length - 1);
+  }
+  if (index === null || index < 0 || index >= calls.length) {
+    throw new SendUncertainError(`Can't tell which calls after bundle ${record.id} still have to be sent`);
+  }
+  return index;
+}
+
+/** Waits for a bundle that is still pending and saves its outcome; throws when it failed or takes too long. */
+export async function waitForBundle(
+  client: WalletClient<HttpTransport, Chain, Account>,
+  txId: string,
+  record: SendCallsBundleRecord,
+  hooks: SmartStepHooks,
+): Promise<void> {
+  hooks.onProgress?.({
+    phase: "confirming",
+    chainId: record.chainId,
+    bundleId: record.id,
+    ...(record.callIndex !== undefined && record.callCount !== undefined
+      ? { call: { index: record.callIndex, total: record.callCount } }
+      : {}),
+  });
+  await sendCallsBundle(client, {
+    txId,
+    chainId: record.chainId,
+    from: record.account,
+    calls: [], // unused on the resume path
+    forceAtomic: record.atomic,
+    hooks: {
+      onBundleSettled: (_id, status, transactionHash) => hooks.persistBundle({ ...record, status, transactionHash }),
+    },
+    existingBundleId: record.id,
+  });
+}
+
 /** Per-bundle persistence hooks: the record survives BEFORE any waiting. */
-function bundleHooks(context: SmartSendContext, callIndex: number | undefined): BundleHooks {
+function bundleHooks(context: SmartSendContext, callIndex: number | undefined, keys?: string[]): BundleHooks {
   const base = {
     chainId: context.chainId,
     account: context.execution.smartAddress,
     stepIds: context.stepIds,
     atomic: callIndex === undefined,
     ...(callIndex !== undefined ? { callIndex } : {}),
+    ...(callIndex !== undefined && keys ? { callCount: keys.length, callKeys: keys } : {}),
   };
   return {
+    onBeforeSend: () => context.attempt?.onBeforeSend?.({}),
+    onNotSent: () => context.attempt?.onNotSent?.(),
     onBundleSent: (id) => {
       context.hooks.persistBundle({ ...base, id, sentAt: Date.now(), status: "sent" });
       context.hooks.onProgress?.({
@@ -162,6 +227,7 @@ function bundleHooks(context: SmartSendContext, callIndex: number | undefined): 
 
 async function sendSequential(context: SmartSendContext, calls: Call[], startIndex: number): Promise<[string, Logs]> {
   const { client, chainId, execution, hooks } = context;
+  const keys = callKeys(calls, context.inputs);
   const allLogs: Logs = [];
   let lastHash = "";
 
@@ -177,7 +243,7 @@ async function sendSequential(context: SmartSendContext, calls: Call[], startInd
       from: execution.smartAddress,
       calls: [calls[index]],
       forceAtomic: false,
-      hooks: bundleHooks(context, index),
+      hooks: bundleHooks(context, index, keys),
     });
     allLogs.push(...logs);
     lastHash = hash;
@@ -197,13 +263,15 @@ async function reconcileBundle(
   totalCalls: number,
 ): Promise<ReconcileOutcome> {
   const { client, hooks } = context;
-  const isLastPiece = record.callIndex === undefined || record.callIndex >= totalCalls - 1;
+  // The list may be shorter now (an approval that went through isn't built again), so prefer the count from then.
+  const isLastPiece = record.callIndex === undefined || record.callIndex >= (record.callCount ?? totalCalls) - 1;
 
   const settleConfirmed = async (transactionHash: Hex | undefined): Promise<ReconcileOutcome> => {
-    hooks.persistBundle({ ...record, status: "confirmed", transactionHash });
-    if (!isLastPiece) return { kind: "resume-at", index: (record.callIndex ?? 0) + 1 };
+    const confirmed: SendCallsBundleRecord = { ...record, status: "confirmed", transactionHash };
+    hooks.persistBundle(confirmed);
+    if (!isLastPiece) return { kind: "resume", record: confirmed };
     // The whole submission already executed — settle from its receipt logs.
-    if (!transactionHash) return { kind: "fresh" };
+    if (!transactionHash) throw new SendUncertainError(`Call bundle ${record.id} was confirmed without a receipt`);
     const receipt = await retryOnRateLimit(() =>
       getPublicClient(context.chainId).getTransactionReceipt({ hash: transactionHash }),
     );
@@ -227,21 +295,27 @@ async function reconcileBundle(
         from: context.execution.smartAddress,
         calls: [], // unused on the resume path
         forceAtomic: record.atomic,
-        hooks: bundleHooks(context, record.callIndex),
+        hooks: {
+          onBundleSettled: (_id, settled, transactionHash) =>
+            hooks.persistBundle({ ...record, status: settled, transactionHash }),
+        },
         existingBundleId: record.id,
       });
-      return isLastPiece ? { kind: "done", result } : { kind: "resume-at", index: (record.callIndex ?? 0) + 1 };
+      return isLastPiece ? { kind: "done", result } : { kind: "resume", record: { ...record, status: "confirmed" } };
     }
 
     const receipts = status.receipts ?? [];
-    const allSucceeded =
-      status.status === "success" && receipts.length > 0 && receipts.every((r) => r.status === "success");
-    if (allSucceeded) {
+    if (status.status !== "failure" && receipts.every((r) => r.status === "success")) {
+      if (status.status !== "success" || receipts.length === 0) {
+        throw new SendUncertainError(`Call bundle ${record.id} has no receipt`);
+      }
       return settleConfirmed(receipts.at(-1)?.transactionHash as Hex | undefined);
     }
-    hooks.persistBundle({ ...record, status: "failed" });
-    return record.callIndex !== undefined ? { kind: "resume-at", index: record.callIndex } : { kind: "fresh" };
-  } catch {
+    const failed: SendCallsBundleRecord = { ...record, status: "failed" };
+    hooks.persistBundle(failed);
+    return { kind: "resume", record: failed };
+  } catch (error) {
+    if (error instanceof SendUncertainError) throw error;
     // The wallet doesn't know the id (restarted session, different wallet —
     // ids are wallet-scoped). Fall back to the chain-verifiable anchor.
     if (record.transactionHash) {
@@ -250,8 +324,9 @@ async function reconcileBundle(
           getPublicClient(context.chainId).getTransactionReceipt({ hash: record.transactionHash as Hex }),
         );
         if (receipt.status === "success") return settleConfirmed(record.transactionHash);
-        hooks.persistBundle({ ...record, status: "failed" });
-        return record.callIndex !== undefined ? { kind: "resume-at", index: record.callIndex } : { kind: "fresh" };
+        const failed: SendCallsBundleRecord = { ...record, status: "failed" };
+        hooks.persistBundle(failed);
+        return { kind: "resume", record: failed };
       } catch {
         // Receipt not found either — keep the record, pause recoverably.
       }

@@ -282,6 +282,28 @@ describe("sendCallsViaSmart", () => {
     expect(vi.mocked(sendCallsBundle).mock.calls[0][1]).not.toHaveProperty("existingBundleId", "bundle-1");
   });
 
+  test.each([
+    ["the wallet reports success without receipts", record()],
+    ["the record was confirmed without a hash", record({ status: "confirmed" })],
+  ])("resume: a success that can't be settled is never sent again (%s)", async (_name, existing) => {
+    getCallsStatusMock.mockResolvedValue({ status: "success", receipts: [] });
+    const hooks = makeHooks(existing);
+
+    await expect(
+      sendCallsViaSmart({
+        client,
+        txId: "swap",
+        chainId: 10,
+        execution: execution(true),
+        stepIds: ["step-1"],
+        calls: CALLS,
+        mode: "atomic-steps",
+        hooks,
+      }),
+    ).rejects.toMatchObject({ name: "SendUncertainError" });
+    expect(sendCallsBundle).not.toHaveBeenCalled();
+  });
+
   test("sequential resume: a confirmed mid-way sub-bundle resumes at the NEXT call", async () => {
     getCallsStatusMock.mockResolvedValue({
       status: "success",

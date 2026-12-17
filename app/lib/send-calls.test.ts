@@ -1,5 +1,5 @@
 import type { Account, Address, Chain, Hex, HttpTransport, WalletClient } from "viem";
-import { BaseError, ExecutionRevertedError } from "viem";
+import { BaseError, ExecutionRevertedError, NonceTooLowError, UserRejectedRequestError } from "viem";
 import type { WaitForTransactionReceiptReturnType } from "viem/actions";
 import { beforeEach, describe, expect, type Mock, test, vi } from "vitest";
 import { prepareSendCalls, SendCallsError, switchChain, TransactionNotBroadcastError } from "./send-calls";
@@ -945,6 +945,143 @@ describe("sendCalls", () => {
             expect.objectContaining({ maxFeePerGas: 42_000_000_000n }),
           );
         });
+      });
+    });
+
+    describe("attempt hooks", () => {
+      const FROM = "0x1111111111111111111111111111111111111111" as Address;
+      const call = (data: Hex) => ({ to: "0x2222222222222222222222222222222222222222" as Address, data, value: 0n });
+
+      test("onBeforeSend fires with the nonce before the wallet is asked", async () => {
+        const order: string[] = [];
+        vi.mocked(getTransactionCount).mockResolvedValue(7);
+        vi.mocked(mockClient.sendTransaction).mockImplementation(async () => {
+          order.push("wallet");
+          return "0xhash";
+        });
+        mockWaitForReceipt.mockResolvedValue(createMockReceipt("success"));
+        const onBeforeSend = vi.fn(() => void order.push("before"));
+
+        await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          "t",
+          1,
+          FROM,
+          [call("0x01")],
+          "atomic-steps",
+          undefined,
+          {
+            onBeforeSend,
+            onSent: () => void order.push("sent"),
+          },
+        );
+
+        expect(order).toEqual(["before", "wallet", "sent"]);
+        expect(onBeforeSend).toHaveBeenCalledWith({ nonce: 7 });
+      });
+
+      test("approve + burn: onSent isFinalCall is false, then true", async () => {
+        vi.mocked(mockClient.sendTransaction).mockResolvedValueOnce("0xapprove").mockResolvedValueOnce("0xburn");
+        mockWaitForReceipt.mockResolvedValue(createMockReceipt("success"));
+        const onSent = vi.fn();
+
+        await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          "burn",
+          1,
+          FROM,
+          [call("0x01"), call("0x02")],
+          "atomic-steps",
+          undefined,
+          { onSent },
+        );
+
+        expect(onSent.mock.calls.map(([a]) => [a.hash, a.isFinalCall])).toEqual([
+          ["0xapprove", false],
+          ["0xburn", true],
+        ]);
+        expect(onSent.mock.calls[0][0]).toMatchObject({
+          maxFeePerGas: 42_000_000_000n,
+          maxPriorityFeePerGas: 2_000_000_000n,
+        });
+      });
+
+      test.each(["atomic-steps", "atomic-multicall"] as const)(
+        "onSent fires before the receipt arrives (%s)",
+        async (mode) => {
+          mockWaitForReceipt.mockReturnValue(new Promise(() => {}));
+          const onSent = vi.fn();
+
+          void prepareSendCalls(mockClient, mockWaitForReceipt)("t", 1, FROM, [call("0x01")], mode, undefined, {
+            onSent,
+          });
+
+          await vi.waitFor(() => expect(onSent).toHaveBeenCalledTimes(1));
+          expect(onSent.mock.calls[0][0]).toMatchObject({ hash: "0xmocktxhash", isFinalCall: true });
+        },
+      );
+
+      test.each([
+        [
+          "code 4001",
+          Object.assign(new Error("MetaMask Tx Signature: User denied transaction signature."), { code: 4001 }),
+        ],
+        ["viem's wrapped rejection", new Error("failed", { cause: new UserRejectedRequestError(new Error("no")) })],
+      ])("onNotSent fires when the user rejects: %s", async (_name, error) => {
+        vi.mocked(mockClient.sendTransaction).mockRejectedValue(error);
+        const hooks = { onSent: vi.fn(), onNotSent: vi.fn() };
+
+        await expect(
+          prepareSendCalls(mockClient, mockWaitForReceipt)("t", 1, FROM, [call("0x01")], undefined, undefined, hooks),
+        ).rejects.toThrow();
+
+        expect(hooks.onNotSent).toHaveBeenCalledTimes(1);
+        expect(hooks.onSent).not.toHaveBeenCalled();
+      });
+
+      test.each(["request timed out", "Internal JSON-RPC error.", "insufficient funds", "already known"])(
+        "onNotSent stays silent when the wallet only says: %s",
+        async (message) => {
+          vi.mocked(mockClient.sendTransaction).mockRejectedValue(new Error(message));
+          const onNotSent = vi.fn();
+
+          await expect(
+            prepareSendCalls(mockClient, mockWaitForReceipt)("t", 1, FROM, [call("0x01")], undefined, undefined, {
+              onNotSent,
+            }),
+          ).rejects.toThrow();
+
+          expect(onNotSent).not.toHaveBeenCalled();
+        },
+      );
+
+      test.each([
+        ["a plain error", new Error("already known")],
+        ["viem's NonceTooLowError", new NonceTooLowError({ cause: new BaseError("already known"), nonce: 5 })],
+      ])("'already known' is never sent again at the next nonce: %s", async (_name, error) => {
+        vi.mocked(getTransactionCount).mockResolvedValueOnce(5).mockResolvedValue(6);
+        vi.mocked(mockClient.sendTransaction).mockRejectedValue(error);
+
+        await expect(prepareSendCalls(mockClient, mockWaitForReceipt)("t", 1, FROM, [call("0x01")])).rejects.toThrow();
+
+        expect(mockClient.sendTransaction).toHaveBeenCalledTimes(1);
+      });
+
+      test("a retry without known fees bids twice the current fee, never zero", async () => {
+        mockWaitForReceipt.mockResolvedValue(createMockReceipt("success"));
+
+        await prepareSendCalls(mockClient, mockWaitForReceipt)("t", 1, FROM, [call("0x01")], undefined, {
+          nonce: 9,
+          maxFeePerGas: 0n,
+        });
+        mockPublicClient.getBlock.mockRejectedValueOnce(new Error("down"));
+        mockPublicClient.getGasPrice.mockRejectedValueOnce(new Error("down"));
+        await prepareSendCalls(mockClient, mockWaitForReceipt)("t", 1, FROM, [call("0x01")], undefined, {
+          nonce: 9,
+          maxFeePerGas: 0n,
+        });
+
+        const sent = vi.mocked(mockClient.sendTransaction).mock.calls.map(([tx]) => tx);
+        expect(sent[0]).toMatchObject({ nonce: 9, maxFeePerGas: 84_000_000_000n });
+        expect(sent[1]).toMatchObject({ nonce: 9, maxFeePerGas: undefined });
       });
     });
 
