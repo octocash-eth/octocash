@@ -6,6 +6,7 @@ import {
   formatUnits,
   getAddress,
   isAddressEqual,
+  parseUnits,
   zeroAddress,
 } from "viem";
 import { chains, supportedChains, transports } from "~/data/supported-chains";
@@ -61,6 +62,20 @@ export function getChainName(chainId: number): string {
  */
 export function formatTokenAmount(token: TokenAmount): string {
   return formatUnits(token.amount, token.decimals);
+}
+
+/**
+ * The entered amount, or the whole balance if none was ever entered or the balance has dropped below it. An emptied
+ * field is an entered amount: it counts as 0. Planning doesn't compare amounts with balances, so it would plan for more
+ * than the wallet holds.
+ */
+export function capToBalance(entered: string | undefined, token: TokenAmount): string {
+  if (entered === undefined) return formatTokenAmount(token);
+  try {
+    return parseUnits(entered, token.decimals) > token.amount ? formatTokenAmount(token) : entered;
+  } catch {
+    return entered; // Not a plain decimal number
+  }
 }
 
 /**

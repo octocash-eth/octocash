@@ -16,9 +16,20 @@ interface FilterDropdownProps {
   label: string;
   selectedValues: readonly string[];
   options: readonly FilterOption[];
-  onToggle: (value: string, isSelected: boolean) => void;
+  onToggle: (value: string) => void;
   onClear: () => void;
   emptyMessage: string;
+}
+
+/** How many filter values are active; nothing when there are none. */
+export function FilterCount({ count }: { count: number }) {
+  if (count === 0) return null;
+  return (
+    <>
+      {" "}
+      <span className="rounded-full bg-primary px-2 py-0.5 text-xs text-primary-foreground">{count}</span>
+    </>
+  );
 }
 
 export function FilterDropdown({
@@ -36,16 +47,11 @@ export function FilterDropdown({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="sm" className="flex gap-2">
-          <Icon className="h-4 w-4 text-pink-500" />
+        <Button variant="outline" size="lg">
+          <Icon />
           {label}
-          {selectedCount > 0 ? (
-            <span className="ml-1 rounded-full bg-primary text-primary-foreground px-2 py-0.5 text-xs">
-              {selectedCount}
-            </span>
-          ) : (
-            <ChevronDown className="h-4 w-4" />
-          )}
+          <FilterCount count={selectedCount} />
+          {selectedCount === 0 && <ChevronDown />}
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-56">
@@ -54,7 +60,7 @@ export function FilterDropdown({
             <DropdownMenuCheckboxItem
               key={option.value}
               checked={selectedValues.includes(option.value)}
-              onCheckedChange={(checked) => onToggle(option.value, checked === true)}
+              onCheckedChange={() => onToggle(option.value)}
               onSelect={(event) => event.preventDefault()}
             >
               {option.label}

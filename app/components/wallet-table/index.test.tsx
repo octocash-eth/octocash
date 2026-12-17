@@ -21,32 +21,24 @@ vi.mock("~/lib/api", async (importOriginal) => ({
   checkRoutableToUsdc: vi.fn().mockResolvedValue(false),
 }));
 vi.mock("~/context/token-price-provider", () => ({
-  usePriceMap: () => ({ priceFor: () => 1, isPending: false }),
+  usePriceMap: () => ({ priceFor: () => 1, isPending: () => false, refresh: () => {} }),
   useRegisterPrices: () => {},
 }));
 vi.mock("~/components/consolidate-tokens-modal", () => ({ ConsolidateTokensModal: () => null }));
 vi.mock("./data-table", () => ({
-  DataTable: ({
-    data,
-    onRefresh,
-    isRefreshing,
-  }: {
-    data: TokenAmount[];
-    onRefresh: () => void;
-    isRefreshing: boolean;
-  }) => (
-    <div>
-      <span data-testid="refreshing">{String(isRefreshing)}</span>
-      <button type="button" onClick={onRefresh}>
-        refresh
-      </button>
-      <ul>
-        {data.map((t) => (
-          <li key={`${t.chainId}:${t.token}:${t.walletAddress}`}>{`${t.chainId}:${t.symbol}:${t.walletAddress}`}</li>
-        ))}
-      </ul>
-    </div>
+  DataTable: ({ data }: { data: TokenAmount[] }) => (
+    <ul>
+      {data.map((t) => (
+        <li key={`${t.chainId}:${t.token}:${t.walletAddress}`}>{`${t.chainId}:${t.symbol}:${t.walletAddress}`}</li>
+      ))}
+    </ul>
   ),
+}));
+vi.mock("wagmi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("wagmi")>()),
+  useEnsName: () => ({ data: undefined }),
+  useEnsAddress: () => ({ data: undefined }),
+  useEnsAvatar: () => ({ data: undefined, isLoading: false }),
 }));
 let records: ConsolidationState[] = [];
 vi.mock("~/hooks/use-consolidation-records", () => ({
@@ -100,9 +92,14 @@ const lastMainnetExtras = () =>
     .at(-1)?.[2]
     .map((r) => r.token);
 
+const refreshButton = () => screen.getByRole("button", { name: "Refresh balances" });
+
 describe("WalletTable balance sourcing", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.matchMedia = vi
+      .fn()
+      .mockReturnValue({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() });
     records = [];
     vi.mocked(fetchDeloraTokensForChain).mockImplementation((chainId) =>
       Promise.resolve(chainId === 1 ? mainnetCatalog : new Map()),
@@ -145,7 +142,7 @@ describe("WalletTable balance sourcing", () => {
     const scansBefore = vi.mocked(fetchTokenBalances).mock.calls.length;
 
     await act(async () => {
-      fireEvent.click(screen.getByText("refresh"));
+      fireEvent.click(refreshButton());
     });
 
     await waitFor(() => expect(vi.mocked(fetchTokenBalances).mock.calls.length).toBeGreaterThan(scansBefore));
@@ -181,7 +178,7 @@ describe("WalletTable balance sourcing", () => {
     renderTable([W1]);
 
     expect(await screen.findByText(`1:USDC:${W1}`)).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByTestId("refreshing")).toHaveTextContent("false"));
+    await waitFor(() => expect(refreshButton()).toBeEnabled());
     // The out-of-catalog pass ran without waiting for discovery.
     expect(
       vi.mocked(fetchTokenBalances).mock.calls.some(([c, , r]) => c === 1 && !r.some((t) => t.token === USDC)),

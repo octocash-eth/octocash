@@ -42,6 +42,30 @@ export interface DeloraCatalogToken {
   priceUSD?: number;
 }
 
+/** How long a catalog or price request may take, its body included. */
+const REQUEST_TIMEOUT_MS = 15_000;
+
+/** Runs `request` with a signal that aborts when the caller's does, or after {@link REQUEST_TIMEOUT_MS}. */
+async function withTimeout<T>(
+  callerSignal: AbortSignal | undefined,
+  request: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const abort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) abort();
+  callerSignal?.addEventListener("abort", abort);
+  const timer = setTimeout(
+    () => controller.abort(new DOMException("Delora did not answer in time", "TimeoutError")),
+    REQUEST_TIMEOUT_MS,
+  );
+  try {
+    return await request(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", abort);
+  }
+}
+
 /** Lowercased address → catalog entry. */
 export type DeloraCatalog = ReadonlyMap<string, DeloraCatalogToken>;
 
@@ -50,7 +74,7 @@ export type DeloraCatalog = ReadonlyMap<string, DeloraCatalogToken>;
  *
  * Returns a Map keyed by lowercased address. Entries that aren't plain EVM
  * addresses (mainnet lists a few `facet_0x…` ids) are dropped. Throws on
- * non-2xx so callers (e.g. TanStack Query) can observe the failure and decide
+ * non-2xx and after {@link REQUEST_TIMEOUT_MS} so callers (e.g. TanStack Query) can observe the failure and decide
  * whether to fail open. Native ETH is represented in the response as
  * `0x0000…0000`, which matches the `zeroAddress` we use internally — no
  * special-casing required.
@@ -59,16 +83,18 @@ export async function fetchDeloraTokensForChain(chainId: number, signal?: AbortS
   const url = new URL(`${deloraBaseUrl()}/v1/tokens`);
   url.searchParams.set("chains", String(chainId));
 
-  const response = await fetch(url.toString(), {
-    headers: deloraHeaders({ accept: "application/json" }),
-    signal,
+  const data = await withTimeout(signal, async (signal): Promise<Record<string, DeloraTokenInfo[]>> => {
+    const response = await fetch(url.toString(), {
+      headers: deloraHeaders({ accept: "application/json" }),
+      signal,
+    });
+
+    if (!response.ok) {
+      throw new Error(`Delora /v1/tokens failed for chain ${chainId}: ${response.status} ${response.statusText}`);
+    }
+
+    return response.json();
   });
-
-  if (!response.ok) {
-    throw new Error(`Delora /v1/tokens failed for chain ${chainId}: ${response.status} ${response.statusText}`);
-  }
-
-  const data: Record<string, DeloraTokenInfo[]> = await response.json();
   const catalog = new Map<string, DeloraCatalogToken>();
   for (const t of data[String(chainId)] ?? []) {
     if (!isAddress(t.address, { strict: false })) continue;
@@ -195,7 +221,9 @@ const PRICES_CHUNK_SIZE = 50;
  * - Returned map keys are `${chainId}:${lowercase address}`. Use
  *   `deloraPriceKey()`. Stale-flagged entries are still included — a slightly
  *   old price beats a gap, and the price context refreshes every poll.
- * - Failures are swallowed and logged; missing keys mean "no price".
+ * - Failures are swallowed and logged; missing keys mean "no price". That
+ *   includes a request that takes longer than {@link REQUEST_TIMEOUT_MS}; the
+ *   prices of the other requests are kept.
  */
 export async function fetchDeloraPrices(
   tokens: ReadonlyArray<Pick<TokenAmount, "chainId" | "token">>,
@@ -222,20 +250,23 @@ export async function fetchDeloraPrices(
         const url = new URL(`${deloraBaseUrl()}/v1/prices`);
         url.searchParams.set("tokens", chunk.join(","));
 
-        const response = await fetch(url.toString(), {
-          headers: deloraHeaders({ accept: "application/json" }),
-          signal,
+        const data = await withTimeout(signal, async (signal): Promise<DeloraPricesResponse | undefined> => {
+          const response = await fetch(url.toString(), {
+            headers: deloraHeaders({ accept: "application/json" }),
+            signal,
+          });
+
+          if (!response.ok) {
+            console.warn(`[DeloraPrices] Failed to fetch prices: ${response.status}`);
+            return undefined;
+          }
+
+          return response.json();
         });
-
-        if (!response.ok) {
-          console.warn(`[DeloraPrices] Failed to fetch prices: ${response.status}`);
-          return;
-        }
-
-        const data: DeloraPricesResponse = await response.json();
-        for (const entry of data.prices ?? []) {
+        for (const entry of data?.prices ?? []) {
           const price = Number(entry.priceUSD);
-          if (Number.isFinite(price)) {
+          // 0 means Delora has no price, as in the token catalog.
+          if (Number.isFinite(price) && price > 0) {
             prices.set(deloraPriceKey(entry.chainId, entry.token as Address), price);
           }
         }

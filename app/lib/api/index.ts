@@ -3,6 +3,7 @@ export {
   checkDeloraRoutableToUsdc,
   type DeloraCatalog,
   type DeloraCatalogToken,
+  deloraPriceKey,
   EXTRA_TOKENS,
   fetchDeloraTokensForChain,
   type RoutabilityProbe,

@@ -1,24 +1,21 @@
-import { MoreHorizontal } from "lucide-react";
-import type * as React from "react";
+import { Copy, ExternalLink, MoreHorizontal } from "lucide-react";
 import { zeroAddress } from "viem";
 import { Button } from "~/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { supportedChains } from "~/data/supported-chains";
 import type { TokenAmount } from "~/lib/types";
 
-export function getExplorerUrl(chainId: number, tokenAddress: string | undefined, walletAddress: string): string {
+function getExplorerUrl(chainId: number, tokenAddress: string, walletAddress: string): string {
   const chain = supportedChains.find((c) => c.id === chainId);
   if (!chain) {
     return "";
   }
-  if (!tokenAddress || tokenAddress === zeroAddress) {
+  if (tokenAddress === zeroAddress) {
     return `${chain.explorerUrl}/address/${walletAddress}`;
   }
   return `${chain.explorerUrl}/token/${tokenAddress}?a=${walletAddress}`;
@@ -26,40 +23,39 @@ export function getExplorerUrl(chainId: number, tokenAddress: string | undefined
 
 interface TokenActionsMenuProps {
   token: TokenAmount;
-  trigger?: React.ReactNode;
+  /** Says which token the menu is for, such as "USDC on Base, 0x7A3f..C8E2". */
+  tokenLabel: string;
 }
 
-/**
- * The row actions menu shared by the desktop table column and the mobile card
- * list, so both surfaces expose the exact same actions. Pass `trigger` to
- * override the default "three dots" button.
- */
-export function TokenActionsMenu({ token, trigger }: TokenActionsMenuProps) {
+/** The "⋯" menu of a token card. */
+export function TokenActionsMenu({ token, tokenLabel }: TokenActionsMenuProps) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        {trigger ?? (
-          <Button variant="ghost" className="h-8 w-8 p-0">
-            <span className="sr-only">Open menu</span>
-            <MoreHorizontal className="h-4 w-4" />
-          </Button>
-        )}
+        <Button
+          variant="ghost"
+          aria-label={`Actions for ${tokenLabel}`}
+          className="h-11 w-7 p-0 text-pink-700 has-[>svg]:px-0 dark:text-pink-400"
+        >
+          <MoreHorizontal />
+        </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        <DropdownMenuLabel>Actions</DropdownMenuLabel>
-        <DropdownMenuItem onClick={() => navigator.clipboard.writeText(token.walletAddress)}>
+        {token.token !== zeroAddress && (
+          <DropdownMenuItem onSelect={() => navigator.clipboard.writeText(token.token)}>
+            <Copy />
+            Copy token address
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuItem onSelect={() => navigator.clipboard.writeText(token.walletAddress)}>
+          <Copy />
           Copy wallet address
         </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem>View details</DropdownMenuItem>
         <DropdownMenuItem
-          onClick={() => {
-            if (token.token) {
-              window.open(getExplorerUrl(token.chainId, token.token, token.walletAddress), "_blank");
-            }
-          }}
+          onSelect={() => window.open(getExplorerUrl(token.chainId, token.token, token.walletAddress), "_blank")}
         >
-          View on explorer
+          <ExternalLink />
+          View token on explorer
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>

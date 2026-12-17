@@ -104,6 +104,26 @@ describe("delora", () => {
       expect(tokensParam.split(",")).toHaveLength(1);
     });
 
+    test("a price of 0 counts as no price", async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve(
+            pricesResponse([
+              [1, ADDR_1, "0"],
+              [1, ADDR_2, "0.5"],
+            ]),
+          ),
+      });
+
+      const result = await fetchDeloraPrices([
+        { chainId: 1, token: ADDR_1 },
+        { chainId: 1, token: ADDR_2 },
+      ]);
+
+      expect([...result]).toEqual([[deloraPriceKey(1, ADDR_2), 0.5]]);
+    });
+
     test("returns prices keyed by lowercase address", async () => {
       const UPPER = "0xAaaaAaaaAaAaAaaaAAAAAAaaAAaaaaAAaaAaAaAa" as Address;
       mockFetch.mockResolvedValueOnce({
@@ -336,6 +356,63 @@ describe("delora", () => {
       controller.abort();
 
       await expect(fetchDeloraTokensForChain(1, controller.signal)).rejects.toThrow();
+    });
+  });
+
+  describe("requests that never answer", () => {
+    const TOKEN = "0x1111111111111111111111111111111111111111" as Address;
+
+    /** Like the real `fetch`, rejects with the signal's reason. */
+    const untilAborted = (init?: RequestInit) =>
+      new Promise<never>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      mockFetch.mockImplementation((_url: string, init?: RequestInit) => untilAborted(init));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    test("the catalog fails after 15 s", async () => {
+      const result = expect(fetchDeloraTokensForChain(1)).rejects.toMatchObject({ name: "TimeoutError" });
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await result;
+    });
+
+    test("so does one whose body never ends", async () => {
+      mockFetch.mockImplementation(async (_url: string, init?: RequestInit) => ({
+        ok: true,
+        json: () => untilAborted(init),
+      }));
+      const result = expect(fetchDeloraTokensForChain(1)).rejects.toMatchObject({ name: "TimeoutError" });
+      await vi.advanceTimersByTimeAsync(15_000);
+      await result;
+    });
+
+    test("prices come back empty after 15 s, also with a caller's signal", async () => {
+      const prices = fetchDeloraPrices([{ chainId: 1, token: TOKEN }], new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect((await prices).size).toBe(0);
+      expect(console.error).toHaveBeenCalledTimes(1);
+    });
+
+    test("the caller's abort ends them at once, as an abort", async () => {
+      const controller = new AbortController();
+      const catalog = expect(fetchDeloraTokensForChain(1, controller.signal)).rejects.toMatchObject({
+        name: "AbortError",
+      });
+      const prices = fetchDeloraPrices([{ chainId: 1, token: TOKEN }], controller.signal);
+      controller.abort();
+      await catalog;
+      expect((await prices).size).toBe(0);
+      expect(console.error).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
     });
   });
 

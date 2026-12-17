@@ -23,6 +23,8 @@ interface TokenPriceRegistry {
    * This callback is stable across renders.
    */
   registerTokens: (tokens: ReadonlyArray<TokenIdentity>) => () => void;
+  /** Asks for the prices of all registered tokens now, also those that are still fresh. */
+  refresh: () => void;
 }
 
 /**
@@ -136,10 +138,11 @@ export function TokenPriceProvider({ children }: { children: React.ReactNode }) 
         : registeredTokens.filter(
             (t) => !accumulatedPricesRef.current.has(deloraPriceKey(t.chainId, t.token as Address)),
           );
-      if (fullRefresh) lastFullFetchAtRef.current = now;
       if (targets.length === 0) return new Map<PriceKey, number>();
 
       const prices = await fetchDeloraPrices(targets, signal);
+      // A signature change aborts this request. The next one must then still ask for everything.
+      if (fullRefresh && !signal.aborted) lastFullFetchAtRef.current = now;
       // Accumulate so previously-known prices survive even when a later
       // response omits some tokens (e.g. partial chain failure).
       for (const [key, price] of prices) {
@@ -155,12 +158,19 @@ export function TokenPriceProvider({ children }: { children: React.ReactNode }) 
     refetchIntervalInBackground: false,
   });
 
+  const { refetch } = query;
+  const refresh = React.useCallback(() => {
+    lastFullFetchAtRef.current = 0;
+    refetch();
+  }, [refetch]);
+
   const registry = React.useMemo<TokenPriceRegistry>(
     () => ({
       priceFor: (token) => accumulatedPricesRef.current.get(deloraPriceKey(token.chainId, token.token as Address)),
       registerTokens,
+      refresh,
     }),
-    [registerTokens],
+    [registerTokens, refresh],
   );
 
   const data = React.useMemo<TokenPriceData>(() => ({ isFetching: query.isFetching }), [query.isFetching]);
@@ -228,6 +238,8 @@ export function useRegisterPrices(tokens: ReadonlyArray<TokenIdentity>): void {
 export function usePriceMap(): {
   priceFor: (token: TokenIdentity) => number | undefined;
   isPending: (token: TokenIdentity) => boolean;
+  /** Asks for the prices of all registered tokens again. Known prices stay when that fails. */
+  refresh: () => void;
 } {
   const registry = useRegistry();
   const data = React.useContext(TokenPriceDataContext);
@@ -235,6 +247,7 @@ export function usePriceMap(): {
     () => ({
       priceFor: registry.priceFor,
       isPending: (token) => registry.priceFor(token) === undefined && data.isFetching,
+      refresh: registry.refresh,
     }),
     [registry, data.isFetching],
   );

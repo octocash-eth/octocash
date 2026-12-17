@@ -26,7 +26,7 @@ import { USDC } from "~/data/token-contracts";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { type AccountsMap, accountFor, type WalletAccount } from "~/lib/accounts";
 import { isRailgunAddress } from "~/lib/railgun";
-import { formatTokenAmount, getTokenId } from "~/lib/tokens";
+import { capToBalance, getTokenId } from "~/lib/tokens";
 import type { ConsolidationState, DestinationToken, SourceToken, TokenAmount } from "~/lib/types";
 import { CompletionStage } from "./consolidation-stages/completion-stage";
 import { ConfirmPlanStage } from "./consolidation-stages/confirm-plan-stage";
@@ -53,14 +53,17 @@ interface ConsolidateTokensModalProps {
   onComplete?: () => void;
   /** Account-kind lookup for source/destination wallets; absent entries are EOAs. */
   accounts?: AccountsMap;
+  /** Opens the modal instead of the default button. Gets the trigger's props, and disables itself. */
+  trigger?: React.ReactNode;
 }
 
 export function ConsolidateTokensModal({
-  tokens,
-  rowSelection = {},
+  tokens: liveTokens,
+  rowSelection: liveRowSelection = {},
   selectedRows = 0,
   onComplete,
   accounts,
+  trigger,
 }: ConsolidateTokensModalProps) {
   const [destination, setDestination] = React.useState<DestinationSelection>(EMPTY_DESTINATION);
   const [railgunBetaAccepted, setRailgunBetaAccepted] = React.useState(false);
@@ -71,6 +74,18 @@ export function ConsolidateTokensModal({
   const [completedState, setCompletedState] = React.useState<ConsolidationState | null>(null);
   const [isExecuting, setIsExecuting] = React.useState(false);
   const formatFiat = useFormatFiat();
+
+  // A run spends the selected tokens, so a rescan can drop them from the props while it is still going or paused.
+  // From its start, stage 3 works with the tokens and selection of that moment. Leaving stage 3 or closing the modal
+  // goes back to the live ones, so that a new plan starts from what is left.
+  const [atRunStart, setAtRunStart] = React.useState<{
+    tokens: TokenAmount[];
+    rowSelection: Record<string, boolean>;
+  } | null>(null);
+  if (isExecuting && currentStage === 3 && !atRunStart) {
+    setAtRunStart({ tokens: liveTokens, rowSelection: liveRowSelection });
+  }
+  const { tokens, rowSelection } = atRunStart ?? { tokens: liveTokens, rowSelection: liveRowSelection };
 
   // Watch the set of connected addresses (and enabled Safes) so we can drop
   // any stale destination the user selected before switching accounts in
@@ -89,7 +104,7 @@ export function ConsolidateTokensModal({
       .filter((token) => rowSelection[getTokenId(token)])
       .map((token) => {
         const tokenId = getTokenId(token);
-        const amount = tokenAmounts[tokenId] || formatTokenAmount(token);
+        const amount = capToBalance(tokenAmounts[tokenId], token);
         return { ...token, amountToConsolidate: amount };
       });
   }, [rowSelection, tokens, tokenAmounts]);
@@ -206,6 +221,7 @@ export function ConsolidateTokensModal({
       setTokenAmounts({});
       setPlanId("");
       setRailgunBetaAccepted(false);
+      setAtRunStart(null);
     }
   }, [open]);
 
@@ -238,6 +254,7 @@ export function ConsolidateTokensModal({
       if (newStage === 3 && currentStage !== 3) {
         setPlanId(`consolidation-${Date.now()}`);
       }
+      if (newStage !== 3) setAtRunStart(null);
       setCurrentStage(newStage);
     },
     [currentStage],
@@ -320,13 +337,15 @@ export function ConsolidateTokensModal({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogTrigger asChild>
-        <Button
-          size="lg"
-          className={`text-lg font-semibold py-6 px-8 transition-all duration-200 max-md:w-full ${selectedRows > 0 ? "min-w-[240px]" : ""}`}
-          disabled={selectedRows === 0}
-        >
-          {selectedRows === 0 ? "Consolidate Tokens" : <>Consolidate tokens</>}
-        </Button>
+        {trigger ?? (
+          <Button
+            size="lg"
+            className={`text-lg font-semibold py-6 px-8 transition-all duration-200 max-md:w-full ${selectedRows > 0 ? "min-w-[240px]" : ""}`}
+            disabled={selectedRows === 0}
+          >
+            {selectedRows === 0 ? "Consolidate Tokens" : <>Consolidate tokens</>}
+          </Button>
+        )}
       </DialogTrigger>
       <DialogContent
         className="sm:max-w-5xl max-h-[calc(100dvh-1rem)] sm:max-h-[calc(100dvh-2rem)] gap-3 sm:gap-4 p-4 sm:p-6 border-2 border-pink-500 shadow-[10px_8px_0_0_var(--color-pink-600)] dark:shadow-[10px_8px_0_0_var(--color-pink-700)] [&_[data-slot=dialog-close]]:text-primary [&_[data-slot=dialog-close]]:opacity-100"
@@ -350,7 +369,7 @@ export function ConsolidateTokensModal({
           {!completedState && (
             <DialogDescription className="text-center text-xs sm:text-sm">
               {currentStage === 1 &&
-                `Adjust amounts for ${selectedRows} selected token${selectedRows !== 1 ? "s" : ""}.`}
+                `Adjust amounts for ${consolidatedTokens.length} selected token${consolidatedTokens.length !== 1 ? "s" : ""}.`}
               {currentStage === 2 && "Select the destination wallet, chain, and token."}
               {currentStage === 3 && "Review and execute the consolidation plan."}
             </DialogDescription>

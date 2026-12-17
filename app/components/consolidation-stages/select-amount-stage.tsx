@@ -14,7 +14,7 @@ import {
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { useFormatFiat } from "~/context/currency-provider";
 import { usePriceMap, useRegisterPrices } from "~/context/token-price-provider";
-import { formatTokenAmount, getChainName, getTokenId } from "~/lib/tokens";
+import { capToBalance, formatTokenAmount, getChainName, getTokenId } from "~/lib/tokens";
 
 interface SelectAmountStageProps {
   tokens: TokenWithConsolidateAmount[];
@@ -78,7 +78,8 @@ export function SelectAmountStage({ tokens, onAmountsChange }: SelectAmountStage
 
             // Calculate max consolidatable amount (respecting gas threshold for native tokens)
             const maxAmount = calculateMaxConsolidatableAmount(token);
-            const amountValue = amounts[tokenId] ?? "0";
+            // The same rule as the modal uses for the plan. A token can also appear, or its balance drop, after opening.
+            const amountValue = capToBalance(amounts[tokenId], token);
             const totalUsdValue = Number(formatTokenAmount(token)) * price;
             const currentUsdValue = (Number.parseFloat(amountValue) || 0) * price;
 

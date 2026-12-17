@@ -11,7 +11,7 @@ type DataGridPaginationSizeProps = Omit<PaginationSizeProps, "pageSize" | "onPag
 };
 
 function DataGridPaginationSize({ sizes = [5, 10, 25, 50, 100], ...props }: DataGridPaginationSizeProps) {
-  const { table, isLoading } = useDataGrid();
+  const table = useDataGrid();
 
   return (
     <PaginationSize
@@ -19,7 +19,6 @@ function DataGridPaginationSize({ sizes = [5, 10, 25, 50, 100], ...props }: Data
       {...props}
       pageSize={table.state.pagination.pageSize}
       onPageSizeChange={(s) => table.setPageSize(s)}
-      isLoading={isLoading}
     />
   );
 }
@@ -27,7 +26,7 @@ function DataGridPaginationSize({ sizes = [5, 10, 25, 50, 100], ...props }: Data
 type DataGridPaginationNavProps = Omit<PaginationNavProps, "pageIndex" | "pageCount" | "onPageChange" | "isLoading">;
 
 function DataGridPaginationNav(props: DataGridPaginationNavProps) {
-  const { table, isLoading } = useDataGrid();
+  const table = useDataGrid();
 
   return (
     <PaginationNav
@@ -35,7 +34,6 @@ function DataGridPaginationNav(props: DataGridPaginationNavProps) {
       pageIndex={table.state.pagination.pageIndex}
       pageCount={table.getPageCount()}
       onPageChange={(i) => table.setPageIndex(i)}
-      isLoading={isLoading}
     />
   );
 }

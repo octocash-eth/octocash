@@ -1,38 +1,20 @@
 import {
-  type CellData,
-  type Column,
   columnFilteringFeature,
-  columnSizingFeature,
   constructFilterFn,
   createFilteredRowModel,
   createPaginatedRowModel,
   createSortedRowModel,
-  type Header,
-  type HeaderGroup,
-  metaHelper,
   type ReactTable,
   type Row,
   rowPaginationFeature,
   rowSelectionFeature,
   rowSortingFeature,
-  sortFn_alphanumeric,
   sortFn_basic,
   sortFn_text,
   tableFeatures,
 } from "@tanstack/react-table";
-import type { ReactNode } from "react";
+import { matchesTokenQuery } from "~/lib/token-search";
 import type { TokenAmount } from "~/lib/types";
-
-export interface WalletTableMeta {
-  priceFor?: (row: TokenAmount) => number | undefined;
-  isPending?: (row: TokenAmount) => boolean;
-  canSelectMore?: boolean;
-}
-
-export interface WalletColumnMeta {
-  /** Placeholder rendered in this column's cells while the table is loading. */
-  skeleton?: ReactNode;
-}
 
 /**
  * Keeps rows whose column value (stringified, so numeric chain ids work too)
@@ -44,31 +26,29 @@ const filterFn_isAnyOf = constructFilterFn({
   autoRemove: (filterValue: readonly string[] | undefined) => !filterValue?.length,
 });
 
+/** Keeps tokens that match every word of the search text. A blank search is removed. */
+const filterFn_matchesQuery = constructFilterFn({
+  filter: (token: TokenAmount, query: string) => matchesTokenQuery(token, query),
+  autoRemove: (query: string | undefined) => !query?.trim(),
+});
+
 /**
- * Everything the wallet table registers with TanStack Table v9: the features
- * its grid calls into (column sizing gives the fixed column widths), the
- * client-side row models, the filter and sort functions its columns refer
- * to (including what `"auto"` sorting can resolve to), and its table/column
- * meta types.
+ * Everything the token list registers with TanStack Table v9: the features it
+ * calls into, the client-side row models, and the filter and sort functions
+ * its columns refer to.
  */
 export const walletTableFeatures = tableFeatures({
   columnFilteringFeature,
-  columnSizingFeature,
   rowPaginationFeature,
   rowSelectionFeature,
   rowSortingFeature,
   filteredRowModel: createFilteredRowModel(),
   sortedRowModel: createSortedRowModel(),
   paginatedRowModel: createPaginatedRowModel(),
-  filterFns: { isAnyOf: filterFn_isAnyOf },
-  sortFns: { alphanumeric: sortFn_alphanumeric, basic: sortFn_basic, text: sortFn_text },
-  tableMeta: metaHelper<WalletTableMeta>(),
-  columnMeta: metaHelper<WalletColumnMeta>(),
+  filterFns: { isAnyOf: filterFn_isAnyOf, matchesQuery: filterFn_matchesQuery },
+  sortFns: { basic: sortFn_basic, text: sortFn_text },
 });
 
 export type WalletTableFeatures = typeof walletTableFeatures;
 export type WalletTable = ReactTable<WalletTableFeatures, TokenAmount>;
 export type WalletRow = Row<WalletTableFeatures, TokenAmount>;
-export type WalletColumn<TValue extends CellData = CellData> = Column<WalletTableFeatures, TokenAmount, TValue>;
-export type WalletHeader = Header<WalletTableFeatures, TokenAmount, unknown>;
-export type WalletHeaderGroup = HeaderGroup<WalletTableFeatures, TokenAmount>;

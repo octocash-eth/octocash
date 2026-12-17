@@ -309,13 +309,19 @@ export function SupportWidget() {
   if (!mounted) return null;
 
   return createPortal(
-    <div ref={wrapperRef} data-support-widget>
+    <div
+      ref={wrapperRef}
+      data-support-widget
+      // On mobile, the dashboard's selection bar (125 px) pushes the button up so that it covers none of its controls.
+      // Not while a dialog covers the bar: the button would be on top of the dialog's own controls.
+      className="[--support-bottom:1rem] max-md:[body:has([data-slot=selection-bar]):not(:has([data-slot=dialog-content]))_&]:[--support-bottom:126px]"
+    >
       <Button
         type="button"
         size="lg"
         data-support-trigger
         className={cn(
-          "pointer-events-auto fixed bottom-4 right-4 z-[100] shadow-lg max-md:size-12 max-md:rounded-full max-md:p-0",
+          "pointer-events-auto fixed bottom-(--support-bottom) right-4 z-[100] shadow-lg max-md:size-12 max-md:rounded-full max-md:p-0",
           // Hide the floating trigger while the manual-claim modal is open so
           // it doesn't sit on top of the dialog's dimmed overlay.
           manualClaimOpen && "hidden",
@@ -340,7 +346,7 @@ export function SupportWidget() {
           aria-modal="false"
           aria-labelledby={headingId}
           id={panelId}
-          className="pointer-events-auto fixed bottom-20 right-4 z-[101] w-[22rem] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-border bg-popover text-popover-foreground shadow-2xl"
+          className="pointer-events-auto fixed bottom-[calc(var(--support-bottom)+4rem)] right-4 z-[101] w-[22rem] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-border bg-popover text-popover-foreground shadow-2xl"
         >
           <div className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2.5">
             <div className="flex min-w-0 flex-1 items-center gap-1.5">

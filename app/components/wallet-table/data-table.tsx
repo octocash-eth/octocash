@@ -1,39 +1,44 @@
-import type { ColumnDef, OnChangeFn, RowSelectionState, SortingState } from "@tanstack/react-table";
+import type { OnChangeFn, RowSelectionState } from "@tanstack/react-table";
 import { useTable } from "@tanstack/react-table";
-import { Coins, Link, RotateCw, Wallet } from "lucide-react";
+import { Coins, Link, Wallet } from "lucide-react";
 import * as React from "react";
 import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
 import { TokenDisplayIcon, TokenDisplayRoot, TokenDisplaySymbol } from "~/components/token";
-import { useFormatFiat } from "~/context/currency-provider";
+import { useIsMobile } from "~/hooks/use-is-mobile";
 import { MAX_SOURCE_TOKENS } from "~/lib/planning";
 import { getChainName, getTokenId } from "~/lib/tokens";
 import type { TokenAmount } from "~/lib/types";
 import { ChainIcon } from "../chain/chain-icon";
 import { Button } from "../ui/button";
-import { Card } from "../ui/card";
-import { ScrollArea, ScrollBar } from "../ui/scroll-area";
-import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
-import { getUsdValue } from "./columns";
-import { DataGrid, DataGridContainer } from "./data-grid";
+import { Checkbox } from "../ui/checkbox";
+import { buildColumns, sortingFor, type TokenOrder, type UsdOf } from "./columns";
+import { DataGrid } from "./data-grid";
 import { DataGridPaginationNav, DataGridPaginationSize } from "./data-grid-pagination";
-import { DataGridTable } from "./data-grid-table";
-import { type WalletTableFeatures, walletTableFeatures } from "./features";
-import { MobileTokenList } from "./mobile-token-list";
-import type { WalletTableFilterConfig } from "./wallet-table-filters";
-import { WalletTableFilters } from "./wallet-table-filters";
+import { walletTableFeatures } from "./features";
+import { TokenList, TokenListSkeleton } from "./token-list";
+import { TokenToolbar } from "./token-toolbar";
+import { clearFilters, type WalletTableFilterConfig } from "./wallet-table-filters";
+
+/** How the line above the list describes the order. */
+const ORDER_PHRASES: Record<TokenOrder, string> = {
+  "value-desc": "highest value first",
+  "value-asc": "lowest value first",
+  symbol: "ordered by token",
+  chain: "ordered by chain",
+  wallet: "ordered by wallet",
+};
 
 interface DataTableProps {
-  columns: ColumnDef<WalletTableFeatures, TokenAmount>[];
+  /** The list, for moving focus to it. */
+  ref: React.RefObject<HTMLElement | null>;
+  /** Search and filters are cleared when this changes. */
+  filterScope: string;
   data: TokenAmount[];
-  connectedAddresses?: readonly string[];
+  usdOf: UsdOf;
+  isPricePending: (token: TokenAmount) => boolean;
   rowSelection: RowSelectionState;
   onRowSelectionChange: OnChangeFn<RowSelectionState>;
-  onRefresh?: () => void;
-  isRefreshing?: boolean;
-  priceFor?: (row: TokenAmount) => number | undefined;
-  isPending?: (row: TokenAmount) => boolean;
-  canSelectMore?: boolean;
-  /** Rendered inline at the start of the filter toolbar row. */
+  /** Rendered above the search and filters. */
   toolbarStart?: React.ReactNode;
 }
 
@@ -65,18 +70,19 @@ function RenderedChainCell({ chain }: { chain: string }) {
 }
 
 export function DataTable({
-  columns,
+  ref,
+  filterScope,
   data,
+  usdOf,
+  isPricePending,
   rowSelection,
   onRowSelectionChange,
-  onRefresh,
-  isRefreshing = false,
-  priceFor,
-  isPending,
-  canSelectMore = true,
   toolbarStart,
 }: DataTableProps) {
-  const [sorting, setSorting] = React.useState<SortingState>([]);
+  const isMobile = useIsMobile();
+  const [order, setOrder] = React.useState<TokenOrder>("value-desc");
+  const sorting = React.useMemo(() => sortingFor(order), [order]);
+  const columns = React.useMemo(() => buildColumns(usdOf), [usdOf]);
 
   // One dropdown per filterable column, offering each distinct value in `data`.
   // Option values must match what the column's `isAnyOf` filter compares:
@@ -120,32 +126,34 @@ export function DataTable({
     ];
   }, [data]);
 
-  const meta = React.useMemo(() => ({ priceFor, isPending, canSelectMore }), [priceFor, isPending, canSelectMore]);
-
   const table = useTable({
     features: walletTableFeatures,
     data,
     columns,
-    onSortingChange: setSorting,
     onRowSelectionChange,
     enableRowSelection: true,
     // Keep the user on the current page. The `tokens` pipeline re-derives a
     // fresh `data` array on every render (it flows through `useQueries`
     // results), so the default `autoResetPageIndex` would snap back to page 1
     // on any selection change or streamed price update.
+    // That fresh array is also what re-sorts the list on new prices: `priceFor`,
+    // and so `usdOf` and `columns`, keep their identity, and the table caches
+    // each row's value until `data` changes. If `data` ever becomes stable,
+    // prices must change it. Guarded by "a price update keeps the user on page 2"
+    // in token-list.test.tsx.
     autoResetPageIndex: false,
     getRowId: (row) => getTokenId(row),
-    meta,
     state: {
       sorting,
       rowSelection,
     },
   });
 
-  // Filter changes send the user back to page 1 themselves (see
-  // `WalletTableFilters`). This is the backstop for everything else (a refresh
-  // returning fewer tokens, a page size change): with `autoResetPageIndex` off the user could be stranded on
-  // a now-empty page past the end, so fall back to page 1 there too.
+  // Search, filter and order changes send the user back to page 1 themselves.
+  // This is the backstop for everything else (a refresh returning fewer
+  // tokens, a page size change): with `autoResetPageIndex` off the user could
+  // be stranded on a now-empty page past the end, so fall back to page 1 there
+  // too.
   const pageIndex = table.state.pagination.pageIndex;
   const pageCount = table.getPageCount();
   React.useEffect(() => {
@@ -154,140 +162,131 @@ export function DataTable({
     }
   }, [pageIndex, pageCount, table]);
 
-  const formatFiat = useFormatFiat();
+  // Not a `key` on this component: the tabs that change the scope are inside it and would lose focus.
+  // `table` is a new object on every render, so it can't be a dependency.
+  React.useEffect(() => {
+    clearFilters(table);
+  }, [filterScope]);
 
-  // Total reflects the currently filtered/visible rows; the selection sum
-  // reflects every selected row. Both reuse the value column's `getUsdValue`
-  // so the indicator stays in lockstep with the displayed cell values.
-  // Grand total across every loaded token (ignores filters/selection).
-  const totalUsd = data.reduce((sum, row) => sum + getUsdValue(row, priceFor), 0);
-  const filteredUsd = table
-    .getFilteredRowModel()
-    .rows.reduce((sum, row) => sum + getUsdValue(row.original, priceFor), 0);
-  const selectedRows = table.getSelectedRowModel().rows;
-  const selectedUsd = selectedRows.reduce((sum, row) => sum + getUsdValue(row.original, priceFor), 0);
-  const hasSelection = selectedRows.length > 0;
+  const clearFiltersAndFocus = () => {
+    clearFilters(table);
+    // The button disappears with the filters.
+    ref.current?.focus({ preventScroll: true });
+  };
+
+  const changeOrder = (next: TokenOrder) => {
+    setOrder(next);
+    table.setPageIndex(0);
+  };
+
   const hasActiveFilter = table.state.columnFilters.length > 0;
-
-  const indicatorLabel = hasSelection ? "Selected: " : hasActiveFilter ? "Filtered: " : "Total: ";
-  const indicatorUsd = hasSelection ? selectedUsd : hasActiveFilter ? filteredUsd : totalUsd;
-  const showTotalTooltip = hasSelection || hasActiveFilter;
-
-  const totalIndicator = showTotalTooltip ? (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span className="text-lg whitespace-nowrap text-muted-foreground cursor-default">
-          {indicatorLabel}
-          <span className="font-bold text-primary bg-primary-foreground">{formatFiat(indicatorUsd)}</span>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent className="text-lg text-nowrap">Total: {formatFiat(totalUsd)}</TooltipContent>
-    </Tooltip>
-  ) : (
-    <span className="text-lg whitespace-nowrap text-muted-foreground">
-      {indicatorLabel}
-      <span className="font-bold text-primary bg-primary-foreground">{formatFiat(indicatorUsd)}</span>
-    </span>
-  );
-
   const selectedCount = Object.keys(rowSelection).length;
-  const atSelectionLimit = selectedCount >= MAX_SOURCE_TOKENS;
-  const totalTokens = data.length;
+  const canSelectMore = selectedCount < MAX_SOURCE_TOKENS;
+  const shownCount = table.getFilteredRowModel().rows.length;
+  const tokensText = data.length === 1 ? "token" : "tokens";
 
-  const selectionText =
-    selectedCount === 0
-      ? `${totalTokens} available ${totalTokens === 1 ? "token" : "tokens"}`
-      : `${selectedCount} of ${totalTokens} ${totalTokens === 1 ? "token" : "tokens"} selected${
-          atSelectionLimit ? " (consolidation limit reached)" : ""
-        }`;
+  const pageRows = table.getRowModel().rows;
+  const selectedOnPage = pageRows.filter((row) => row.getIsSelected()).length;
+  const isPageSelected = pageRows.length > 0 && selectedOnPage === pageRows.length;
 
-  const selectionIndicator = (
-    <p className={`text-sm whitespace-nowrap ${atSelectionLimit ? "text-amber-600" : "text-muted-foreground"}`}>
-      {selectionText}
-    </p>
-  );
+  // Selects as much of the page as the limit allows, or deselects it when nothing more can be added. Tokens on other
+  // pages keep their state.
+  const togglePage = () =>
+    onRowSelectionChange((current) => {
+      const next = { ...current };
+      const room = MAX_SOURCE_TOKENS - Object.keys(next).length;
+      const toAdd = pageRows.filter((row) => !next[row.id]).slice(0, room);
+      if (toAdd.length > 0) {
+        for (const row of toAdd) next[row.id] = true;
+      } else {
+        for (const row of pageRows) delete next[row.id];
+      }
+      return next;
+    });
 
-  const refreshButton = onRefresh ? (
-    <Button variant="outline" size="icon" onClick={onRefresh} disabled={isRefreshing}>
-      <RotateCw className={`h-4 w-4 ${isRefreshing ? "animate-spin" : ""}`} />
-      <span className="sr-only">Refresh table data</span>
-    </Button>
-  ) : null;
-
-  // Function to clear all filters
   return (
-    <div className="space-y-4">
-      {/* On mobile, keep the total + filters pinned below the sticky site header. */}
-      <div className="space-y-4 max-md:sticky max-md:top-[57px] max-md:z-30 max-md:-mx-4 max-md:bg-background/95 max-md:px-4 max-md:py-3 max-md:backdrop-blur">
-        {/* Mobile: total + refresh in a dedicated card above the filters. */}
-        <Card className="flex md:hidden flex-row items-center justify-between gap-3 px-4 py-3">
-          <div className="flex min-w-0 flex-col gap-0.5">
-            {totalIndicator}
-            {selectionIndicator}
-          </div>
-          {refreshButton}
-        </Card>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          {toolbarStart}
-          <WalletTableFilters table={table} filterConfigs={filterConfigs} />
-          {/* Desktop: total + refresh inline in the header row. */}
-          <div className="hidden md:flex items-center gap-3 ml-auto">
-            {totalIndicator}
-            {refreshButton}
-          </div>
-        </div>
+    <div className="space-y-3">
+      {/* On mobile, keep the toolbar pinned below the sticky site header. */}
+      <div className="space-y-3 max-md:sticky max-md:top-[57px] max-md:z-30 max-md:-mx-4 max-md:bg-background/95 max-md:px-4 max-md:pt-3 max-md:pb-2 max-md:backdrop-blur">
+        {toolbarStart}
+        <TokenToolbar
+          table={table}
+          filterConfigs={filterConfigs}
+          order={order}
+          onOrderChange={changeOrder}
+          isMobile={isMobile}
+        />
       </div>
 
-      <DataGrid
-        table={table}
-        recordCount={data.length}
-        isLoading={isRefreshing && data.length === 0}
-        emptyMessage="No tokens found"
-        onRowClick={(row) => {
-          if (row.getIsSelected() || canSelectMore) {
-            row.toggleSelected();
-          }
-        }}
-        tableLayout={{
-          headerSticky: true,
-          headerBackground: false,
-          striped: false,
-          cellBorder: false,
-          rowBorder: false,
-          width: "fixed",
-        }}
-        tableClassNames={{
-          bodyRow: "cursor-default",
-        }}
-      >
-        {/* Desktop: the full data grid table with horizontal scroll. */}
-        <DataGridContainer className="hidden md:grid">
-          <ScrollArea className="max-h-[calc(100vh-300px)]">
-            <div className="min-w-5xl">
-              <DataGridTable />
+      {/* `WalletTable` shows its own empty state, so no data here means still loading. */}
+      {data.length === 0 ? (
+        <TokenListSkeleton />
+      ) : (
+        <DataGrid table={table}>
+          <section ref={ref} aria-label="Tokens" tabIndex={-1} className="space-y-3 outline-none">
+            <div className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+              <p aria-live="polite">
+                {hasActiveFilter
+                  ? `${shownCount} of ${data.length} ${tokensText}`
+                  : `${data.length} ${tokensText}, ${ORDER_PHRASES[order]}`}
+              </p>
+              {hasActiveFilter && shownCount > 0 && <ClearFiltersLink onClick={clearFiltersAndFocus} />}
+              {!isMobile && shownCount > 0 && (
+                // biome-ignore lint/a11y/noLabelWithoutControl: the Radix checkbox renders a labelable <button>
+                <label className="ml-auto flex items-center gap-2">
+                  <Checkbox
+                    checked={isPageSelected || (selectedOnPage > 0 && "indeterminate")}
+                    disabled={!canSelectMore && selectedOnPage === 0}
+                    onCheckedChange={togglePage}
+                    className="border-neutral-400 dark:border-input"
+                  />
+                  Select page
+                </label>
+              )}
             </div>
-            <ScrollBar orientation="vertical" />
-            <ScrollBar orientation="horizontal" />
-          </ScrollArea>
-        </DataGridContainer>
 
-        {/* Mobile: card list driven by the same table, with infinite scroll. */}
-        <MobileTokenList
-          table={table}
-          priceFor={priceFor}
-          isPending={isPending}
-          canSelectMore={canSelectMore}
-          className="md:hidden"
-        />
+            {shownCount > 0 ? (
+              <TokenList
+                table={table}
+                usdOf={usdOf}
+                isPricePending={isPricePending}
+                canSelectMore={canSelectMore}
+                endless={isMobile}
+              />
+            ) : (
+              <div className="flex flex-col items-center gap-4 px-5 py-14 text-center">
+                <p className="text-lg font-semibold">No tokens match</p>
+                <Button size="lg" onClick={clearFiltersAndFocus}>
+                  Clear filters
+                </Button>
+              </div>
+            )}
 
-        {/* Pagination is desktop-only; mobile uses infinite scroll. */}
-        <div className="hidden md:grid grid-cols-3 items-center gap-4 px-2 pt-1 pb-2">
-          <div className="justify-self-start -mt-1">{selectionIndicator}</div>
-          <DataGridPaginationNav className="justify-self-center" />
-          <DataGridPaginationSize sizes={[10, 25, 50, 100]} className="justify-self-end" />
-        </div>
-      </DataGrid>
+            {/* Mobile has an endless list instead of pages. */}
+            {!isMobile && shownCount > 0 && (
+              <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-4 py-1 lg:max-xl:flex lg:max-xl:justify-between">
+                <DataGridPaginationNav className="col-start-2" />
+                <DataGridPaginationSize
+                  label="Tokens per page"
+                  sizes={[10, 25, 50, 100]}
+                  className="justify-self-end"
+                />
+              </div>
+            )}
+          </section>
+        </DataGrid>
+      )}
+
+      {/* On mobile, room for the selection bar and the support button. */}
+      <div aria-hidden className="h-36 md:hidden" />
     </div>
+  );
+}
+
+function ClearFiltersLink({ onClick }: { onClick: () => void }) {
+  return (
+    <Button variant="link" className="h-7 px-1 text-pink-700 dark:text-pink-400" onClick={onClick}>
+      Clear filters
+    </Button>
   );
 }
