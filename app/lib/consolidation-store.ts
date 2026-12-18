@@ -23,6 +23,11 @@ const notify = () => {
   for (const listener of [...listeners]) listener();
 };
 
+/** The record with this id. Ids come from the address bar, so "constructor" has to be no record. */
+export function findRecord(records: Records, id: string): ConsolidationState | undefined {
+  return Object.hasOwn(records, id) ? records[id] : undefined;
+}
+
 function readRaw(): string | null | undefined {
   try {
     return localStorage.getItem(STORAGE_KEY);
@@ -55,7 +60,8 @@ function withUnsaved(records: Records): Records {
   if (unsaved.size === 0) return records;
   const merged = { ...records };
   for (const [id, change] of unsaved) {
-    if (merged[id] && merged[id].updatedAt > change.updatedAt) {
+    const current = findRecord(merged, id);
+    if (current && current.updatedAt > change.updatedAt) {
       // A newer record was stored since: this change is outdated for good, even if that record goes later.
       // The version goes up too, or a snapshot cached before would show it again.
       unsaved.delete(id);
@@ -101,10 +107,9 @@ function keep(id: string, change: ConsolidationState | Removal) {
   notify();
 }
 
-// Reads a record straight from localStorage, as another tab wrote it.
-export function readStoredConsolidation(id: string): ConsolidationState | undefined {
-  const stored = readStored();
-  return stored.ok ? stored.records[id] : undefined;
+// Whether the stored records can be read. When they can't, nothing can be written either, and storage isn't full.
+export function canReadRecords(): boolean {
+  return readStored().ok;
 }
 
 // Writes one record. False when it couldn't be written; what is kept in memory stays as it was,
@@ -154,7 +159,7 @@ export function clearConsolidationRecords(shown: string[]) {
 
 // The updatedAt of what this tab shows for the id, from storage and unsaved; undefined if nothing.
 function knownUpdatedAt(id: string, stored: Stored): number | undefined {
-  const times = [stored.ok ? stored.records[id]?.updatedAt : undefined, unsaved.get(id)?.updatedAt];
+  const times = [stored.ok ? findRecord(stored.records, id)?.updatedAt : undefined, unsaved.get(id)?.updatedAt];
   const known = times.filter((time): time is number => time !== undefined);
   return known.length > 0 ? Math.max(...known) : undefined;
 }

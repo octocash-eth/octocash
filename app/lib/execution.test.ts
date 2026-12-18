@@ -743,6 +743,9 @@ describe("executeConsolidationPlan", () => {
         to: USDC_ADDRESS,
         logs: [],
       }),
+      // Nothing was sent after the approve.
+      getTransaction: vi.fn().mockResolvedValue({ from: WALLET, nonce: 7 }),
+      getTransactionCount: vi.fn().mockResolvedValue(8),
       // biome-ignore lint/suspicious/noExplicitAny: minimal stub for verify-before-retry
     } as any);
 
@@ -4118,6 +4121,9 @@ describe("gnosis omnibridge steps", () => {
         to: "0x0392A2F5Ac47388945D8c84212469F545fAE52B2", // the transmuter, not the legacy USDC token
         logs: [],
       }),
+      // Nothing was sent after the withdraw.
+      getTransaction: vi.fn().mockResolvedValue({ from: WALLET, nonce: 7 }),
+      getTransactionCount: vi.fn().mockResolvedValue(8),
       // biome-ignore lint/suspicious/noExplicitAny: minimal stub for verify-before-retry
     } as any);
 

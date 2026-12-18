@@ -1,0 +1,84 @@
+import type { ReactNode } from "react";
+import { formatUnits } from "viem";
+import { useFormatFiat } from "~/context/currency-provider";
+import { runOutcome } from "~/lib/run-outcome";
+import { receiverTitle, runTotals } from "~/lib/run-totals";
+import { formatAdaptiveAmount } from "~/lib/tokens";
+import type { ConsolidationState } from "~/lib/types";
+
+/** A fee of less than a cent isn't free. */
+export function feeText(usd: number, formatFiat: (usd: number) => string): string {
+  return usd > 0 && usd < 0.005 ? `<${formatFiat(0.01)}` : formatFiat(usd);
+}
+
+/** Less money is "-$6.67", more is "+$6.67". */
+function changeText(usd: number, formatFiat: (usd: number) => string): string {
+  if (Math.abs(usd) < 0.005) return formatFiat(0);
+  return `${usd > 0 ? "+" : ""}${formatFiat(usd)}`;
+}
+
+/** "5,269.75 USDC", or how much of that is certain. */
+export function receivedText(state: ConsolidationState, tense: "will" | "did"): string {
+  const { amount, certainty } = runOutcome(state).received;
+  const { decimals, symbol } = state.destinationToken;
+  if (certainty === "less-than-planned") return "Less than planned";
+  if (certainty === "unknown" || (certainty === "at-least" && amount === 0n)) return "Not certain";
+  const text = `${tense === "will" ? "~" : ""}${formatAdaptiveAmount(Number(formatUnits(amount, decimals)))} ${symbol}`;
+  return certainty === "at-least" ? `At least ${text}` : text;
+}
+
+interface RunSummaryProps {
+  state: ConsolidationState;
+  tense: "will" | "did";
+  /** What is going on, above the amounts. */
+  heading?: ReactNode;
+  /** The buttons and what belongs to them. */
+  children?: ReactNode;
+}
+
+/** The sum of a run. A line whose price isn't known is left out. */
+export function RunSummary({ state, tense, heading, children }: RunSummaryProps) {
+  const formatFiat = useFormatFiat();
+  const { usedUsd, notMovedUsd, feesAndPriceUsd, networkFeesUsd } = runTotals(state);
+  const leftovers = runOutcome(state).leftovers.filter(({ kind }) => kind !== "unsure" && kind !== "short");
+  const networkFee = !networkFeesUsd ? undefined : feeText(networkFeesUsd, formatFiat);
+  const lines: [label: string, value: string | false | undefined][] = [
+    [tense === "will" ? "You use" : "You used", usedUsd !== undefined && formatFiat(usedUsd)],
+    // A bridge or an earlier step did move it, when it isn't where it was.
+    [
+      leftovers.every(({ kind }) => kind === "kept")
+        ? "Not moved"
+        : leftovers.every(({ kind }) => kind === "arriving")
+          ? "Arrives by itself"
+          : "Not arrived",
+      notMovedUsd !== undefined && notMovedUsd >= 0.005 && formatFiat(notMovedUsd),
+    ],
+    ["Fees and price changes", feesAndPriceUsd !== undefined && `${changeText(-feesAndPriceUsd, formatFiat)}`],
+    // Always an estimate: what the wallet really paid isn't saved.
+    ["Network fees", networkFee && (networkFee.startsWith("<") ? networkFee : `~${networkFee}`)],
+  ];
+  const shown = lines.filter(([, value]) => value);
+
+  return (
+    <div className="rounded-xl border border-border bg-card px-5 py-4 text-card-foreground max-md:px-4">
+      <section aria-label="Summary">
+        {heading}
+        <dl className="text-sm tabular-nums">
+          {shown.map(([label, value]) => (
+            <div key={label} className="flex justify-between gap-4 py-[3px] text-muted-foreground">
+              <dt>{label}</dt>
+              <dd className="text-right">{value}</dd>
+            </div>
+          ))}
+          <div
+            className={`flex justify-between gap-4 font-semibold ${shown.length > 0 ? "mt-1.5 border-t border-border/60 pt-2.5" : ""}`}
+          >
+            <dt>{receiverTitle(state, tense)}</dt>
+            <dd className="text-right">{receivedText(state, tense)}</dd>
+          </div>
+        </dl>
+      </section>
+      {children}
+    </div>
+  );
+}

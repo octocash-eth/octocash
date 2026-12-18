@@ -553,6 +553,14 @@ describe("SiteHeader", () => {
       expect(screen.getByText("History")).toBeInTheDocument();
     });
 
+    test("the run page is an app page", () => {
+      mockUseLocation.mockReturnValue({ pathname: "/run" });
+      render(<SiteHeader />);
+
+      expect(screen.queryByText("Go to Dashboard")).not.toBeInTheDocument();
+      expect(screen.getByText("History")).toBeInTheDocument();
+    });
+
     test("treats non-app paths as homepage-like (shows home nav)", () => {
       mockUseLocation.mockReturnValue({ pathname: "/some-other-route" });
       render(<SiteHeader />);

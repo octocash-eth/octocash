@@ -1,6 +1,6 @@
 /**
- * Reproduction of the consolidate-modal destination step with a Railgun 0zk
- * destination: real SelectDestinationStage + real TokenSelector + real
+ * Reproduction of the dashboard destination fields with a Railgun 0zk
+ * destination: real DestinationFields + real TokenSelector + real
  * RailgunPoolWarning + real price/currency providers. Only the network edges
  * are mocked (pool balanceOf, Delora prices, CoinGecko rates).
  *
@@ -17,8 +17,8 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { CurrencyProvider } from "~/context/currency-provider";
 import { TokenPriceProvider } from "~/context/token-price-provider";
 import { WBTC } from "~/data/token-contracts";
-import type { DestinationSelection } from "./select-destination-stage";
-import { SelectDestinationStage } from "./select-destination-stage";
+import type { DestinationSelection } from "./destination-fields";
+import { DestinationFields } from "./destination-fields";
 
 vi.mock("wagmi", () => ({
   useAccount: vi.fn(() => ({ addresses: [] })),
@@ -85,7 +85,7 @@ const ZK_ADDRESS = makeRailgunAddress();
 
 function Harness({ initial }: { initial: DestinationSelection }) {
   const [value, setValue] = React.useState(initial);
-  return <SelectDestinationStage value={value} onChange={setValue} />;
+  return <DestinationFields value={value} onChange={setValue} />;
 }
 
 function renderStage(initial: DestinationSelection) {
@@ -115,7 +115,7 @@ beforeEach(() => {
   mockedRates.mockResolvedValue({ USD: 1 });
 });
 
-describe("destination stage with a 0zk address on Arbitrum", () => {
+describe("destination fields with a 0zk address on Arbitrum", () => {
   test("the minted 0zk fixture is accepted by isRailgunAddress", () => {
     expect(isRailgunAddress(ZK_ADDRESS)).toBe(true);
   });

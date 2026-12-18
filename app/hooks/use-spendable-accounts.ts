@@ -1,12 +1,13 @@
 import { useCallback, useMemo } from "react";
-import useLocalStorageState from "use-local-storage-state";
 import type { Address } from "viem";
 import { type AccountsMap, controlledOn, type WalletAccount } from "~/lib/accounts";
 import { useConnectedAddresses } from "./use-connected-addresses";
+import type { SafesStatus } from "./use-consolidation-form";
 import { useEnabledSafeAccounts } from "./use-enabled-safe-accounts";
+import { useEnabledSafes } from "./use-enabled-safes";
 import { useSmartAccounts } from "./use-smart-accounts";
 
-const STORAGE_KEY = "octocash:enabled-safes";
+export { useEnabledSafes } from "./use-enabled-safes";
 
 /**
  * The full set of addresses the app can spend from — connected EOAs plus the
@@ -19,8 +20,8 @@ const STORAGE_KEY = "octocash:enabled-safes";
  */
 export function useSpendableAccounts() {
   const connectedAddresses = useConnectedAddresses();
-  const [enabledSafes, setEnabledSafes] = useLocalStorageState<string[]>(STORAGE_KEY, { defaultValue: [] });
-  const { safes, isLoading } = useEnabledSafeAccounts(enabledSafes);
+  const [enabledSafes, setEnabledSafes] = useEnabledSafes();
+  const { safes, isLoading, error } = useEnabledSafeAccounts(enabledSafes);
   const { smartAccounts } = useSmartAccounts();
 
   const enabledSet = useMemo(() => new Set(enabledSafes.map((address) => address.toLowerCase())), [enabledSafes]);
@@ -73,6 +74,8 @@ export function useSpendableAccounts() {
      */
     enabledSafeCount: enabledSafes.length,
     isDiscovering: isLoading,
+    /** Whether the enabled Safes in `accounts` are still being loaded, failed to load, or are loaded. */
+    safesStatus: (isLoading ? "loading" : error ? "failed" : "loaded") as SafesStatus,
     isSafeEnabled,
     setSafeEnabled,
   };

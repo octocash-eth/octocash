@@ -8,7 +8,7 @@ import {
   waitForTransactionReceipt,
 } from "viem/actions";
 import { chains } from "~/data/supported-chains";
-import { isUserRejection, SendUncertainError } from "./errors";
+import { isUserRejection, RunNotSavedError, SendUncertainError } from "./errors";
 import { fetchFastFees } from "./gas-estimation";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 
@@ -120,7 +120,7 @@ export interface RetryHints {
  * what it is about to send before it can go out.
  */
 export interface AttemptHooks {
-  /** Right before the wallet is asked; `nonce` is missing when the RPC couldn't tell. */
+  /** Right before the wallet is asked, which a throw prevents; `nonce` is missing when the RPC couldn't tell. */
   onBeforeSend?: (a: { nonce?: number }) => void;
   /** As soon as the wallet returns a hash, before any waiting. */
   onSent?: (a: { hash: Hex; isFinalCall: boolean; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint }) => void;
@@ -128,6 +128,8 @@ export interface AttemptHooks {
   onNotSent?: () => void;
   /** The user sped up `hash` in the wallet, so it was mined as `mined`; null when they cancelled it. */
   onReplaced?: (a: { hash: Hex; mined: Hex | null }) => void;
+  /** Its receipt says that it failed. Only to remember that: what happens next doesn't depend on it. */
+  onReverted?: (a: { hash: Hex }) => void;
 }
 
 /**
@@ -156,8 +158,13 @@ export async function waitForSent(
   }
   const mined = receipt.transactionHash ?? hash;
   if (mined !== hash) hooks?.onReplaced?.({ hash, mined });
+  if (receipt.status !== "success") hooks?.onReverted?.({ hash: mined });
   return { receipt, hash: mined };
 }
+
+/** Errors that already say what happened, so they are passed on as they are. */
+const isOwnError = (error: unknown): boolean =>
+  error instanceof SendCallsError || error instanceof SendUncertainError || error instanceof RunNotSavedError;
 
 /** Window over which the mempool watchdog gives up; matches MetaMask STX's cancellation window. */
 const MEMPOOL_WATCHDOG_TIMEOUT_MS = 60_000;
@@ -775,7 +782,7 @@ export const prepareSendCalls = (
             });
           }
         } catch (error) {
-          if (error instanceof SendCallsError || error instanceof SendUncertainError) throw error;
+          if (isOwnError(error)) throw error;
           throw new SendCallsError(error instanceof Error ? error.message : String(error), {
             // `currentTx` / `currentContext` are scoped to this iteration:
             // they're undefined unless the wallet actually returned a hash
@@ -841,7 +848,7 @@ export const prepareSendCalls = (
         const logs = (receipt.logs ?? []) as { address: Address; data: Hex; topics: Hex[] }[];
         return [multicallHash, [logs]];
       } catch (error) {
-        if (error instanceof SendCallsError || error instanceof SendUncertainError) throw error;
+        if (isOwnError(error)) throw error;
         throw new SendCallsError(error instanceof Error ? error.message : String(error), {
           transactionHash: multicallHash,
           ...(multicallContext ?? {}),

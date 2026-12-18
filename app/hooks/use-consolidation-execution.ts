@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Account, Address, Chain, HttpTransport, WalletClient } from "viem";
+import { mainnet } from "viem/chains";
 import { useWalletClient } from "wagmi";
 import { chains } from "~/data/supported-chains";
 import { executeConsolidationPlan, type StepProgressEvent } from "~/lib/execution";
 import { getNativeBalance } from "~/lib/gas";
+import { WAIT_STEPS } from "~/lib/run-record";
 import {
   attestationStageMessage,
   chainNameOf,
@@ -12,7 +14,7 @@ import {
   safeStageMessage,
   smartStageMessage,
 } from "~/lib/step-progress";
-import type { ConsolidationState } from "~/lib/types";
+import type { ConsolidationState, TransactionStep } from "~/lib/types";
 import { useConsolidationRecords } from "./use-consolidation-records";
 
 /**
@@ -22,7 +24,7 @@ import { useConsolidationRecords } from "./use-consolidation-records";
 export interface StepLiveProgress {
   /** When the wait step entered `executing` (drives the elapsed timer). */
   startedAt: number;
-  /** Primary line, e.g. "Bridging to Base…" / "Attestations received 2/3". */
+  /** Primary line, e.g. "Delivering gas to Base…" / "1 of 2 owners have signed". */
   stage: string;
   /** Optional secondary note, e.g. "Gas received on Base ✓". */
   note?: string;
@@ -31,27 +33,128 @@ export interface StepLiveProgress {
 /** Transient, non-persisted execution feedback keyed by step id. */
 export type LiveProgress = Record<string, StepLiveProgress>;
 
-/** Step types that have an observable wait we surface progress for. */
-const WAIT_STEP_TYPES = new Set(["gas-topup-wait", "attestation", "gnosis-wait"]);
-const defaultStageFor = (type: string): string => {
-  if (type === "attestation") return "Waiting for Circle attestation…";
-  if (type === "gnosis-wait") return "Waiting for the Omnibridge…";
-  return "Delivering gas…";
-};
+/** What a wait step shows before its first progress event: the same line that event gives. */
+function firstStage(step: TransactionStep): string {
+  if (step.type === "attestation") return attestationStageMessage();
+  // An exit waits on mainnet, as the executor does.
+  if (step.type === "gnosis-wait") return omnibridgeStageMessage(step.chainId === mainnet.id ? "exit" : "enter");
+  return refuelStageMessage([]);
+}
+
+/**
+ * The last failed step with the others of its batch: members of a batch group
+ * execute as one atomic transaction, so retry and skip act on all of them.
+ */
+function lastFailedIds(state: ConsolidationState): Set<string> {
+  const failed = [...state.plan].reverse().find((step) => step.status === "failed");
+  if (!failed) return new Set();
+  const batchId = failed.execution?.batchId;
+  if (!batchId) return new Set([failed.id]);
+  return new Set(state.plan.filter((step) => step.execution?.batchId === batchId).map((step) => step.id));
+}
+
+/** The run with its last failed step ready to be tried again; null when nothing failed. */
+export function withRetry(state: ConsolidationState): ConsolidationState | null {
+  const affected = lastFailedIds(state);
+  if (affected.size === 0) return null;
+  return {
+    ...state,
+    // Preserve `retryHints` (carried on the failed step) through the spread
+    // so the next execution attempt replaces the pending tx at the same
+    // nonce with a doubled bid. Cleared on success in execution.ts.
+    plan: state.plan.map((step) =>
+      affected.has(step.id) ? { ...step, status: "pending" as const, error: undefined } : step,
+    ),
+    results: Object.fromEntries(Object.entries(state.results).filter(([id]) => !affected.has(id))),
+    status: "ready",
+    currentStepIndex: state.plan.findIndex((step) => affected.has(step.id)),
+    updatedAt: Date.now(),
+  };
+}
+
+/** The run with its last failed step left out; null when nothing failed. */
+export function withSkip(state: ConsolidationState): ConsolidationState | null {
+  const affected = lastFailedIds(state);
+  if (affected.size === 0) return null;
+  const skipped = state.plan
+    .filter((step) => affected.has(step.id))
+    .map((step) => [
+      step.id,
+      {
+        stepId: step.id,
+        chainId: step.chainId,
+        status: "skipped" as const,
+        skipReason: "Skipped by user after failure",
+      },
+    ]);
+  return {
+    ...state,
+    plan: state.plan.map((step) => (affected.has(step.id) ? { ...step, status: "skipped" as const } : step)),
+    results: { ...state.results, ...Object.fromEntries(skipped) },
+    // Skip exactly one failed step (or its whole batch): resume just after it.
+    // The executor always pauses on the next failure, so we never run the
+    // remainder of the plan unattended.
+    currentStepIndex: state.plan.reduce((last, step, index) => (affected.has(step.id) ? index : last), 0) + 1,
+    status: "ready",
+    updatedAt: Date.now(),
+  };
+}
 
 interface UseConsolidationExecutionOptions {
   state: ConsolidationState | null;
   onComplete?: (state: ConsolidationState) => void;
+  /**
+   * Stores every state of the run, instead of `saveConsolidation`. Returns false when it couldn't be stored, and then
+   * nothing is sent that depends on it (see `ExecuteOptions.onInterimState`).
+   */
+  save?: (state: ConsolidationState) => boolean;
+  /**
+   * Gets every change of the state and of the live progress, without a render in between. An execution goes on after
+   * this hook unmounts, and so do these calls.
+   */
+  onChange?: (change: { state?: ConsolidationState; liveProgress?: LiveProgress }) => void;
+  /** Gets what the execution threw. A step that fails doesn't throw: that is in the state. */
+  onError?: (error: unknown) => void;
 }
 
-export function useConsolidationExecution({ state: initialState, onComplete }: UseConsolidationExecutionOptions) {
+export function useConsolidationExecution({
+  state: initialState,
+  onComplete,
+  save,
+  onChange,
+  onError,
+}: UseConsolidationExecutionOptions) {
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
   const [state, setState] = useState<ConsolidationState | null>(initialState);
+  // The same state without waiting for a render, so that `load` can be followed by an action right away.
+  const stateRef = useRef(initialState);
+  const updateState = useCallback((next: ConsolidationState | null) => {
+    if (next === stateRef.current) return;
+    stateRef.current = next;
+    setState(next);
+    if (next) onChangeRef.current?.({ state: next });
+  }, []);
+  const executingRef = useRef(false);
   const [isExecuting, setIsExecuting] = useState(false);
   // Transient bridge feedback. Deliberately NOT part of ConsolidationState:
   // it churns on every poll and must never hit saveConsolidation/localStorage.
   const [liveProgress, setLiveProgress] = useState<LiveProgress>({});
+  const progressRef = useRef(liveProgress);
+  const updateProgress = useCallback((change: (prev: LiveProgress) => LiveProgress) => {
+    const next = change(progressRef.current);
+    if (next === progressRef.current) return;
+    progressRef.current = next;
+    setLiveProgress(next);
+    onChangeRef.current?.({ liveProgress: next });
+  }, []);
   const { data: walletClient } = useWalletClient();
   const { saveConsolidation } = useConsolidationRecords();
+  const saveRef = useRef<(state: ConsolidationState) => unknown>(save ?? saveConsolidation);
+  saveRef.current = save ?? saveConsolidation;
 
   // Raw per-refuel delivery state kept outside React state so successive polls
   // can recompute the aggregated stage without the structured data leaking into
@@ -64,12 +167,12 @@ export function useConsolidationExecution({ state: initialState, onComplete }: U
   // side-channel (the generator can't yield mid-step). Maps each raw event to a
   // human-readable `stage` string; `startedAt`/`note` are preserved.
   const handleStepProgress = useCallback((e: StepProgressEvent) => {
-    setLiveProgress((prev) => {
+    updateProgress((prev) => {
       // Safe/smart events fan out to every member of the batch group: batched
       // steps sign, wait, and execute together, so their rows advance together.
       if (e.kind === "safe" || e.kind === "smart") {
         const stage =
-          e.kind === "safe" ? safeStageMessage(e.phase, e.confirmed, e.threshold) : smartStageMessage(e.phase, e.call);
+          e.kind === "safe" ? safeStageMessage(e.phase, e.confirmed, e.threshold) : smartStageMessage(e.phase);
         const next = { ...prev };
         for (const stepId of e.stepIds) {
           const entry = next[stepId] ?? { startedAt: Date.now(), stage: "" };
@@ -86,9 +189,9 @@ export function useConsolidationExecution({ state: initialState, onComplete }: U
         refuelsRef.current[e.stepId] = byTx;
         stage = refuelStageMessage(Object.values(byTx));
       } else if (e.kind === "omnibridge") {
-        stage = omnibridgeStageMessage(e.direction, e.ready, e.total);
+        stage = omnibridgeStageMessage(e.direction);
       } else {
-        stage = attestationStageMessage(e.received, e.total);
+        stage = attestationStageMessage();
       }
       return { ...prev, [e.stepId]: { ...entry, stage } };
     });
@@ -97,29 +200,26 @@ export function useConsolidationExecution({ state: initialState, onComplete }: U
   // Seed startedAt + a default stage the moment a wait step starts executing
   // (so the timer counts the pre-first-poll seconds too); drop a step's entry
   // once it is no longer executing so the sub-line disappears on
-  // success/failure. Step-type-agnostic: covers gas-topup-wait, attestation,
-  // and any future WAIT_STEP_TYPES member.
+  // success/failure. Step-type-agnostic: covers every member of WAIT_STEPS.
   const syncProgressForState = useCallback((s: ConsolidationState) => {
-    setLiveProgress((prev) => {
-      const activeType = new Map(
-        s.plan
-          .filter((st) => WAIT_STEP_TYPES.has(st.type) && st.status === "executing")
-          .map((st) => [st.id, st.type] as const),
+    updateProgress((prev) => {
+      const activeWaits = new Map(
+        s.plan.filter((st) => WAIT_STEPS.has(st.type) && st.status === "executing").map((st) => [st.id, st] as const),
       );
       // The Safe co-signer wait lives INSIDE regular tx steps (swap/bridge/
-      // transfer), not in WAIT_STEP_TYPES — retain any executing step's live
-      // entry so "Awaiting Safe co-signers 1/2" isn't wiped between events.
+      // transfer), not in WAIT_STEPS — retain any executing step's live
+      // entry so "1 of 2 owners have signed" isn't wiped between events.
       const stillExecuting = new Set(s.plan.filter((st) => st.status === "executing").map((st) => st.id));
       let changed = false;
       const next: LiveProgress = { ...prev };
-      for (const [id, type] of activeType) {
+      for (const [id, step] of activeWaits) {
         if (!next[id]) {
-          next[id] = { startedAt: Date.now(), stage: defaultStageFor(type) };
+          next[id] = { startedAt: Date.now(), stage: firstStage(step) };
           changed = true;
         }
       }
       for (const id of Object.keys(next)) {
-        if (!activeType.has(id) && !stillExecuting.has(id)) {
+        if (!activeWaits.has(id) && !stillExecuting.has(id)) {
           delete next[id];
           delete refuelsRef.current[id];
           changed = true;
@@ -135,7 +235,7 @@ export function useConsolidationExecution({ state: initialState, onComplete }: U
   // replace the current state. This prevents a referentially-new but
   // logically-identical planning memo from resetting progress mid-execution.
   useEffect(() => {
-    setState((prev) => {
+    const accept = (prev: ConsolidationState | null) => {
       // No initial state: reset — unless execution has already advanced past
       // "ready". A mid-execution replan (wallet-key churn) nulls the planner's
       // state while the new query loads; wiping here would let the fresh
@@ -148,14 +248,27 @@ export function useConsolidationExecution({ state: initialState, onComplete }: U
       // Same ID, both ready: only accept if the incoming state is newer
       if (prev.updatedAt >= initialState.updatedAt) return prev;
       return initialState;
-    });
-  }, [initialState]);
+    };
+    updateState(accept(stateRef.current));
+  }, [initialState, updateState]);
+
+  // Puts another run in place, e.g. one read from storage. Only between runs.
+  const load = useCallback(
+    (next: ConsolidationState) => {
+      refuelsRef.current = {};
+      updateProgress(() => ({}));
+      updateState(next);
+    },
+    [updateState],
+  );
 
   // Core execution helper
   const runExecution = useCallback(
     async (nextState: ConsolidationState) => {
-      if (!walletClient) return;
+      // The ref also stops a second call that comes before the next render.
+      if (!walletClient || executingRef.current) return;
 
+      executingRef.current = true;
       setIsExecuting(true);
       try {
         // Consume the generator, updating UI and persisting on each yield
@@ -168,8 +281,8 @@ export function useConsolidationExecution({ state: initialState, onComplete }: U
             // survive a tab close even though the generator only yields
             // between steps.
             onInterimState: (interimState) => {
-              setState(interimState);
-              saveConsolidation(interimState);
+              updateState(interimState);
+              return saveRef.current(interimState);
             },
           },
         );
@@ -178,12 +291,12 @@ export function useConsolidationExecution({ state: initialState, onComplete }: U
 
         for await (const updatedState of generator) {
           // Update UI immediately
-          setState(updatedState);
+          updateState(updatedState);
           // Seed/clear the elapsed timer as gas-topup-wait steps start/finish
           syncProgressForState(updatedState);
 
           // Persist to storage
-          saveConsolidation(updatedState);
+          saveRef.current(updatedState);
 
           finalState = updatedState;
         }
@@ -193,110 +306,32 @@ export function useConsolidationExecution({ state: initialState, onComplete }: U
         }
       } catch (err) {
         console.error("Execution error:", err);
+        onErrorRef.current?.(err);
       } finally {
+        executingRef.current = false;
         setIsExecuting(false);
       }
     },
-    [walletClient, saveConsolidation, onComplete, handleStepProgress, syncProgressForState],
+    [walletClient, onComplete, handleStepProgress, syncProgressForState, updateState],
   );
 
   // Public actions
-  const executeOrResume = useCallback(() => {
-    if (!state || isExecuting) return;
-    void runExecution(state);
-  }, [state, isExecuting, runExecution]);
+  const executeOrResume = useCallback(async () => {
+    if (stateRef.current) await runExecution(stateRef.current);
+  }, [runExecution]);
 
-  // Members of a Safe batch group execute as one atomic transaction, so
-  // retry/skip act on the whole group: the step ids sharing the target's
-  // batchId (or just the target itself for untagged steps).
-  const batchSiblingIds = useCallback((s: ConsolidationState, stepId: string): Set<string> => {
-    const batchId = s.plan.find((st) => st.id === stepId)?.execution?.batchId;
-    if (!batchId) return new Set([stepId]);
-    return new Set(s.plan.filter((st) => st.execution?.batchId === batchId).map((st) => st.id));
-  }, []);
-
-  const retryStep = useCallback(
-    async (stepId: string) => {
-      if (!state) return;
-
-      const affected = batchSiblingIds(state, stepId);
-      const stepIndex = state.plan.findIndex((s) => affected.has(s.id));
-      const remainingResults = Object.fromEntries(Object.entries(state.results).filter(([id]) => !affected.has(id)));
-
-      // Preserve `retryHints` (carried on the failed step) through the spread
-      // so the next execution attempt replaces the pending tx at the same
-      // nonce with a doubled bid. Cleared on success in execution.ts.
-      const newState: ConsolidationState = {
-        ...state,
-        plan: state.plan.map((s) => (affected.has(s.id) ? { ...s, status: "pending" as const, error: undefined } : s)),
-        results: remainingResults,
-        status: "ready",
-        currentStepIndex: stepIndex !== -1 ? stepIndex : state.currentStepIndex,
-        updatedAt: Date.now(),
-      };
-
-      setState(newState);
-      saveConsolidation(newState);
-      await runExecution(newState);
+  const runChanged = useCallback(
+    async (change: (state: ConsolidationState) => ConsolidationState | null) => {
+      const next = stateRef.current && !executingRef.current ? change(stateRef.current) : null;
+      if (!next) return;
+      updateState(next);
+      saveRef.current(next);
+      await runExecution(next);
     },
-    [state, runExecution, saveConsolidation, batchSiblingIds],
+    [runExecution, updateState],
   );
-
-  const skipStep = useCallback(
-    async (stepId: string) => {
-      if (!state) return;
-
-      const step = state.plan.find((s) => s.id === stepId);
-      if (!step) return;
-
-      const affected = batchSiblingIds(state, stepId);
-      const skipResults = Object.fromEntries(
-        state.plan
-          .filter((s) => affected.has(s.id))
-          .map((s) => [
-            s.id,
-            {
-              stepId: s.id,
-              chainId: s.chainId,
-              status: "skipped" as const,
-              skipReason: "Skipped by user after failure",
-            },
-          ]),
-      );
-      const lastAffectedIndex = state.plan.reduce(
-        (last, s, index) => (affected.has(s.id) ? index : last),
-        state.currentStepIndex,
-      );
-      const newState: ConsolidationState = {
-        ...state,
-        plan: state.plan.map((s) => (affected.has(s.id) ? { ...s, status: "skipped" } : s)),
-        results: { ...state.results, ...skipResults },
-        // Skip exactly one failed step (or its whole Safe batch): resume just
-        // after it. The executor always pauses on the next failure, so we
-        // never run the remainder of the plan unattended.
-        currentStepIndex: lastAffectedIndex + 1,
-        status: "ready",
-        updatedAt: Date.now(),
-      };
-
-      setState(newState);
-      saveConsolidation(newState);
-      await runExecution(newState);
-    },
-    [state, runExecution, saveConsolidation, batchSiblingIds],
-  );
-
-  const retryFailedStep = useCallback(async () => {
-    if (!state) return;
-    const failed = [...state.plan].reverse().find((s) => s.status === "failed");
-    if (failed) await retryStep(failed.id);
-  }, [state, retryStep]);
-
-  const skipFailedStep = useCallback(async () => {
-    if (!state) return;
-    const failed = [...state.plan].reverse().find((s) => s.status === "failed");
-    if (failed) await skipStep(failed.id);
-  }, [state, skipStep]);
+  const retryFailedStep = useCallback(() => runChanged(withRetry), [runChanged]);
+  const skipFailedStep = useCallback(() => runChanged(withSkip), [runChanged]);
 
   // Independent on-chain "gas arrived" note: while a gas-topup-wait step is
   // executing, poll each destination's native balance and surface it as the
@@ -343,7 +378,7 @@ export function useConsolidationExecution({ state: initialState, onComplete }: U
             if (balance > (baseline.get(k) ?? 0n)) {
               arrived.add(chainId);
               const note = `Gas received on ${[...arrived].map(chainNameOf).join(" + ")} ✓`;
-              setLiveProgress((prev) =>
+              updateProgress((prev) =>
                 prev[waitStepId] ? { ...prev, [waitStepId]: { ...prev[waitStepId], note } } : prev,
               );
             }
@@ -365,6 +400,9 @@ export function useConsolidationExecution({ state: initialState, onComplete }: U
   return {
     state,
     isExecuting,
+    /** The latest state, also between renders. */
+    currentState: useCallback(() => stateRef.current, []),
+    load,
     executeOrResume,
     retryFailedStep,
     skipFailedStep,

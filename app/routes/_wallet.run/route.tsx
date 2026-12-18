@@ -1,0 +1,176 @@
+import { ChevronLeft, Loader2 } from "lucide-react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
+import { Link, useSearchParams } from "react-router";
+import { useAccount } from "wagmi";
+import { usedText, useOtherRun } from "~/components/run/run-layout";
+import { RunMissing } from "~/components/run/run-missing";
+import { currentPhase, RunPaused, RunProgress } from "~/components/run/run-progress";
+import { RunResult, resultTitle } from "~/components/run/run-result";
+import { RunReview } from "~/components/run/run-review";
+import { SiteHeader } from "~/components/site";
+import { useFormatFiat } from "~/context/currency-provider";
+import { type RunView, useRun, useRunActions } from "~/context/run-provider";
+import { ownDestination } from "~/context/tab-runs";
+import { usePriceMap } from "~/context/token-price-provider";
+import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
+import { snapshotPrices } from "~/lib/run-record";
+import { runTotals } from "~/lib/run-totals";
+import type { ConsolidationState } from "~/lib/types";
+import { generateMeta } from "~/utils/meta";
+
+export function meta() {
+  return generateMeta({
+    title: "Consolidation",
+    description: "Review a consolidation and follow it until it is done",
+    url: "/run",
+    noIndex: true,
+  });
+}
+
+const subscribeToNothing = () => () => {};
+
+/** False in the prerendered page and while React takes it over: until then neither the address nor the records are known. */
+function useIsHydrated() {
+  return useSyncExternalStore(
+    subscribeToNothing,
+    () => true,
+    () => false,
+  );
+}
+
+/** What the page shows of a run. Everything that only exists after the start is filled in for a draft. */
+function useShownState({ state, request }: RunView): ConsolidationState | null {
+  const { priceFor } = usePriceMap();
+  const connected = useConnectedAddresses();
+  if (request && !state?.prices) {
+    const plan: ConsolidationState = state ?? {
+      id: request.id,
+      status: "planning",
+      plan: [],
+      currentStepIndex: 0,
+      results: {},
+      sourceTokens: request.sourceTokens,
+      destinationToken: request.destinationToken,
+      createdAt: 0,
+      updatedAt: 0,
+    };
+    return { ...plan, prices: snapshotPrices(plan, priceFor), ...ownDestination(request, connected) };
+  }
+  if (!state || state.destinationIsOwn !== undefined || state.destinationToken.railgunAddress) return state;
+  // An older record doesn't say whose wallet it was. A connected one is the person's own; of another one we can't tell.
+  const destination = state.destinationToken.walletAddress.toLowerCase();
+  return connected.some((address) => address.toLowerCase() === destination)
+    ? { ...state, destinationIsOwn: true }
+    : state;
+}
+
+export default function RunPage() {
+  const [searchParams] = useSearchParams();
+  const isHydrated = useIsHydrated();
+  const id = isHydrated ? searchParams.get("id") : null;
+  const view = useRun(id);
+  const isLoading = !isHydrated || view.isChecking;
+
+  return (
+    <div className="flex min-h-svh flex-col bg-linear-to-br from-background to-accent/10">
+      <SiteHeader />
+      <main className="flex-1 px-4 pt-6 pb-24 max-md:pb-48 md:pt-8">
+        <div className="mx-auto w-full max-w-7xl">
+          {isLoading ? (
+            <p role="status" className="flex items-center justify-center gap-2 py-24 text-sm text-muted-foreground">
+              <Loader2 aria-hidden className="size-5 animate-spin" />
+              Loading…
+            </p>
+          ) : (
+            // A new page for every run, so that focus goes to its heading.
+            <Run key={id} id={id ?? ""} view={view} />
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function Run({ id, view }: { id: string; view: RunView }) {
+  const { start, resume, retry, skip, replan } = useRunActions();
+  const { status: walletStatus } = useAccount();
+  const otherRun = useOtherRun(id);
+  const formatFiat = useFormatFiat();
+  const state = useShownState(view);
+  const { phase } = view;
+
+  const heading = useRef<HTMLHeadingElement>(null);
+  // Also when the button that had focus went away with the phase.
+  useEffect(() => {
+    if (document.activeElement === null || document.activeElement === document.body) heading.current?.focus();
+  }, [phase]);
+  useEffect(() => heading.current?.focus(), []);
+
+  const titled = (title: string, content: React.ReactNode, now?: string) => (
+    <>
+      <p aria-live="polite" data-testid="run-announcement" className="sr-only">
+        {now ? `${title}. ${now}.` : title}
+      </p>
+      <Link
+        to="/dashboard"
+        className="inline-flex items-center gap-1 text-sm font-medium text-pink-700 hover:underline dark:text-pink-400"
+      >
+        <ChevronLeft aria-hidden className="-ml-1 size-4" />
+        Dashboard
+      </Link>
+      <h1
+        ref={heading}
+        tabIndex={-1}
+        className="mt-2.5 mb-6 font-grotesque text-[26px] leading-8 font-semibold outline-none max-md:mb-4 max-md:text-2xl"
+      >
+        {title}
+      </h1>
+      {content}
+    </>
+  );
+
+  if (!state || phase === "missing") return titled("This plan is no longer open", <RunMissing />);
+
+  switch (phase) {
+    case "planning":
+    case "plan-error":
+    case "review":
+      return titled(
+        "Review consolidation",
+        <RunReview
+          view={view}
+          state={state}
+          otherRun={otherRun}
+          // It resolves when the run ends, and the view follows it.
+          onStart={() => void start()}
+          onReplan={replan}
+        />,
+      );
+    case "running":
+    case "running-elsewhere":
+      return titled(
+        `Consolidating ${usedText(state, runTotals(state).usedUsd, formatFiat)}`,
+        <RunProgress state={state} liveProgress={view.liveProgress} isElsewhere={phase === "running-elsewhere"} />,
+        currentPhase(state),
+      );
+    case "paused":
+      return titled(
+        "Consolidation paused",
+        <RunPaused
+          state={state}
+          missingSigners={view.missingSigners}
+          canSkip={view.canSkip}
+          startError={view.startError}
+          isStarting={view.isStarting}
+          isConnecting={walletStatus === "reconnecting"}
+          mayRunInOlderTab={view.mayRunInOlderTab}
+          otherRun={otherRun}
+          onResume={() => void resume(id)}
+          onRetry={() => void retry(id)}
+          onSkip={() => void skip(id)}
+        />,
+      );
+    case "done":
+      return titled(resultTitle(state), <RunResult state={state} />);
+  }
+}

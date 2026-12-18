@@ -1,4 +1,4 @@
-import { screen } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
 import { createContext, useContext } from "react";
 import { makeStep, makeToken, renderWithWallet as render, USDC_ETHEREUM, WALLET } from "test/test-helpers";
 import { formatUnits } from "viem";
@@ -196,8 +196,10 @@ describe("PlanCard", () => {
         ],
       },
     } as unknown as TransactionStep;
-    render(<PlanCard step={step} stepNumber={1} />);
-    expect(screen.getByText("via Octocash route (Curve → Uniswap V3 → PancakeSwap V3)")).toBeInTheDocument();
+    const { container } = render(<PlanCard step={step} stepNumber={1} />);
+    const label = [...container.querySelectorAll("span")].find((span) => span.textContent?.startsWith("via Octocash"));
+    expect(label?.textContent?.replace(/\s+/g, " ")).toBe("via Octocash route (Curve Uniswap V3 PancakeSwap V3)");
+    expect(within(label as HTMLElement).getAllByRole("img", { name: "to" })).toHaveLength(2);
   });
 
   test("labels swap steps as via Delora", () => {
@@ -269,9 +271,11 @@ describe("PlanCard", () => {
       expect(text(container)).toContain("Swap 0.50 WETH + 100.00 USDT and bridge");
     });
 
-    test("a payout route still reads 'Swap … → … on Arbitrum One'", () => {
+    test("a payout route still reads 'Swap … to … on Arbitrum One', with the solid arrow", () => {
       const { container } = render(<PlanCard step={payoutStep()} stepNumber={1} />);
-      expect(text(container)).toContain("Swap 0.50 WETH → 1,700.00 USDC on Arbitrum One");
+      expect(text(container)).toContain("Swap 0.50 WETH 1,700.00 USDC on Arbitrum One");
+      expect(container.querySelector('path[d="M4 4.5 21 12 4 19.5 7.5 12z"]')).toBeInTheDocument();
+      expect(text(container)).not.toContain("→");
       expect(text(container)).not.toContain("bridge");
     });
 

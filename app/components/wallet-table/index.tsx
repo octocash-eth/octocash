@@ -1,14 +1,16 @@
 import { functionalUpdate, type OnChangeFn, type RowSelectionState } from "@tanstack/react-table";
 import * as React from "react";
-import { createPortal } from "react-dom";
 import type { Address } from "viem";
-import { ConsolidateTokensModal } from "~/components/consolidate-tokens-modal";
+import { AmountField } from "~/components/dashboard/amount-field";
 import { BalanceSidebar } from "~/components/dashboard/balance-sidebar";
+import { ACTION_BUTTON_CLASS, ConsolidatePanel, DestinationStep } from "~/components/dashboard/consolidate-panel";
 import { MobileTotal } from "~/components/dashboard/mobile-total";
 import { SelectionBar } from "~/components/dashboard/selection-bar";
 import { selectionText } from "~/components/dashboard/selection-card";
 import { sumTokens } from "~/components/dashboard/token-sum";
 import { Button } from "~/components/ui/button";
+import { useDashboardForm, useOnRunEnd } from "~/context/run-provider";
+import { type SafesStatus, useConsolidationForm, withSelection } from "~/hooks/use-consolidation-form";
 import { useIsMobile } from "~/hooks/use-is-mobile";
 import { useWalletTokens } from "~/hooks/use-wallet-tokens";
 import { type AccountsMap, accountFor } from "~/lib/accounts";
@@ -26,6 +28,8 @@ interface WalletTableProps {
    * Safe intermediate (funds never transit an EOA).
    */
   showSafesTab?: boolean;
+  /** Of the enabled Safes in `accounts`: a Safe chosen as the destination is waited for while they load. */
+  safesStatus?: SafesStatus;
 }
 
 type WalletTab = "addresses" | "safes";
@@ -40,6 +44,10 @@ const EmptyState = ({ hasAddresses }: { hasAddresses: boolean }) => (
   </div>
 );
 
+function toRowSelection(ids: readonly string[]): RowSelectionState {
+  return Object.fromEntries(ids.map((id) => [id, true as const]));
+}
+
 /** The part of `selection` that belongs to `tokens`. */
 function selectionWithin(tokens: readonly TokenAmount[], selection: RowSelectionState): RowSelectionState {
   return Object.fromEntries(
@@ -50,34 +58,44 @@ function selectionWithin(tokens: readonly TokenAmount[], selection: RowSelection
   );
 }
 
-/** The modal's trigger, shown in `place`, in the sidebar or the mobile bar. */
-function ConsolidateButton({ place, ...props }: { place: HTMLElement | null } & React.ComponentProps<typeof Button>) {
-  if (!place) return null;
-  return createPortal(
-    <Button
-      {...props}
-      // Leaves room for the shadow, which a disabled button doesn't have.
-      className="h-12 w-[calc(100%-3px)] text-base font-semibold disabled:w-full disabled:border-neutral-400 disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100 md:h-[46px] dark:disabled:border-input dark:disabled:bg-transparent dark:disabled:opacity-60"
-    >
-      Consolidate tokens
-    </Button>,
-    place,
-  );
-}
-
-export function WalletTable({ connectedAddresses = [], accounts, showSafesTab = false }: WalletTableProps) {
+export function WalletTable({
+  connectedAddresses = [],
+  accounts,
+  showSafesTab = false,
+  safesStatus,
+}: WalletTableProps) {
   const isMobile = useIsMobile();
-  const [storedSelection, setStoredSelection] = React.useState<RowSelectionState>({});
-  const [buttonPlace, setButtonPlace] = React.useState<HTMLElement | null>(null);
-  const [activeTab, setActiveTab] = React.useState<WalletTab>("addresses");
+  // The selection is part of the tab's one dashboard form, with the amounts and the destination. It is still there when
+  // the person comes back from reviewing a plan.
+  const [form, updateForm] = useDashboardForm();
+  const storedSelection = React.useMemo(() => toRowSelection(form.selection), [form.selection]);
+  const setStoredSelection = React.useCallback(
+    (selection: React.SetStateAction<RowSelectionState>) =>
+      updateForm((current) => {
+        const next = functionalUpdate(selection, toRowSelection(current.selection));
+        return withSelection(
+          current,
+          Object.keys(next).filter((id) => next[id]),
+        );
+      }),
+    [updateForm],
+  );
+  // Part of the form too, so that it is right after "Back", also when the Safes turn up after the page.
+  const activeTab: WalletTab = showSafesTab && form.isFromSafes ? "safes" : "addresses";
+  // On mobile, the destination comes after the tokens, on the same page.
+  const [step, setStep] = React.useState<"tokens" | "destination">("tokens");
+  const tokensScroll = React.useRef(0);
+  const nextReasonId = React.useId();
   const listRef = React.useRef<HTMLElement>(null);
   const showTabs = showSafesTab;
 
   // Selection must never span both kinds — clear it when switching tabs.
-  const switchTab = React.useCallback((tab: WalletTab) => {
-    setActiveTab(tab);
-    setStoredSelection({});
-  }, []);
+  const switchTab = React.useCallback(
+    (tab: WalletTab) => {
+      updateForm((current) => ({ ...withSelection(current, []), isFromSafes: tab === "safes" }));
+    },
+    [updateForm],
+  );
 
   const addresses = React.useMemo(() => Array.from(connectedAddresses) as Address[], [connectedAddresses]);
 
@@ -113,6 +131,33 @@ export function WalletTable({ connectedAddresses = [], accounts, showSafesTab = 
   const selected = tokens.filter((token) => rowSelection[getTokenId(token)]);
   const changeSelection: OnChangeFn<RowSelectionState> = (updater) =>
     setStoredSelection((stored) => functionalUpdate(updater, selectionWithin(tokens, stored)));
+  const consolidation = useConsolidationForm({ tokens, rowSelection, accounts, safesStatus, usdOf });
+  const renderField = (token: TokenAmount) => {
+    const id = getTokenId(token);
+    if (!rowSelection[id]) return null;
+    return (
+      <AmountField
+        token={token}
+        value={consolidation.amounts[id]}
+        error={consolidation.amountError(id)}
+        onChange={(value) => consolidation.setAmount(id, value)}
+      />
+    );
+  };
+  const isInvalid = (token: TokenAmount) =>
+    !!rowSelection[getTokenId(token)] && !!consolidation.amountError(getTokenId(token));
+  const showsDestination = isMobile && step === "destination" && selected.length > 0;
+  const toDestination = () => {
+    tokensScroll.current = window.scrollY;
+    setStep("destination");
+    window.scrollTo(0, 0);
+  };
+  const toTokens = () => {
+    setStep("tokens");
+    // After the list is shown again.
+    requestAnimationFrame(() => window.scrollTo(0, tokensScroll.current));
+  };
+
   const clearSelection = () => {
     setStoredSelection({});
     // "Clear" disappears with the selection, and on mobile so does everything around it.
@@ -122,7 +167,10 @@ export function WalletTable({ connectedAddresses = [], accounts, showSafesTab = 
   const handleRefresh = React.useCallback(() => {
     setStoredSelection({});
     refresh();
-  }, [refresh]);
+  }, [refresh, setStoredSelection]);
+
+  // Not the selection: that can be for the next run already.
+  useOnRunEnd(refresh);
 
   const zerionApiKeyMissing = !import.meta.env.VITE_ZERION_API_KEY;
 
@@ -164,7 +212,12 @@ export function WalletTable({ connectedAddresses = [], accounts, showSafesTab = 
     isRefreshing: isRefreshing || isLoading,
     onRefresh: handleRefresh,
   };
-  const action = <div ref={setButtonPlace} />;
+  const canGoOn = consolidation.amountReason === null;
+  const nothingSelected = (
+    <Button className={ACTION_BUTTON_CLASS} disabled>
+      Consolidate tokens
+    </Button>
+  );
 
   return (
     <div className="space-y-4">
@@ -182,35 +235,60 @@ export function WalletTable({ connectedAddresses = [], accounts, showSafesTab = 
       {tokens.length > 0 || isLoading ? (
         // Below the sidebar, room for the support button.
         <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-6 max-md:gap-2 md:pb-14 lg:grid-cols-[minmax(0,1fr)_368px]">
-          {isMobile && <MobileTotal {...balanceProps} />}
-          <DataTable
-            ref={listRef}
-            filterScope={activeTab}
-            data={tokens}
-            usdOf={usdOf}
-            isPricePending={isPricePending}
-            rowSelection={rowSelection}
-            onRowSelectionChange={changeSelection}
-            toolbarStart={walletTabs}
-          />
+          {/* Hidden, not gone, during the destination step: search, filters and the list are as they were. */}
+          <div hidden={showsDestination} className="min-w-0 space-y-2">
+            {isMobile && <MobileTotal {...balanceProps} />}
+            <DataTable
+              ref={listRef}
+              filterScope={activeTab}
+              data={tokens}
+              usdOf={usdOf}
+              isPricePending={isPricePending}
+              rowSelection={rowSelection}
+              onRowSelectionChange={changeSelection}
+              toolbarStart={walletTabs}
+              renderField={renderField}
+              isInvalid={isInvalid}
+            />
+          </div>
           {!isMobile && (
             // Beside the list it stays in place below the site header. On a low screen it scrolls by itself, with the
             // scrollbar in the page margin, so that the cards keep their width. The room below them is for the support
             // button.
             <div className="max-lg:order-first lg:sticky lg:top-[89px] lg:-mr-4 lg:max-h-[calc(100dvh-105px)] lg:overflow-y-auto lg:[scrollbar-width:thin]">
               <div className="lg:w-[368px] lg:pb-14">
-                <BalanceSidebar {...balanceProps} selected={selected} onClear={clearSelection} action={action} />
+                <BalanceSidebar
+                  {...balanceProps}
+                  selected={selected}
+                  onClear={clearSelection}
+                  action={selected.length === 0 && nothingSelected}
+                >
+                  {selected.length > 0 ? <ConsolidatePanel form={consolidation} accounts={accounts} /> : undefined}
+                </BalanceSidebar>
               </div>
             </div>
           )}
-          {isMobile && selected.length > 0 && (
+          {showsDestination && <DestinationStep form={consolidation} accounts={accounts} onBack={toTokens} />}
+          {isMobile && !showsDestination && selected.length > 0 && (
             <SelectionBar
               count={selected.length}
-              sum={sumTokens(selected, { usdOf, isPricePending })}
+              sum={sumTokens(consolidation.planned, { usdOf, isPricePending })}
               onClear={clearSelection}
-              action={action}
+              action={
+                <Button
+                  className={ACTION_BUTTON_CLASS}
+                  disabled={!canGoOn}
+                  aria-describedby={canGoOn ? undefined : nextReasonId}
+                  onClick={toDestination}
+                >
+                  Next
+                </Button>
+              }
             />
           )}
+          <p id={nextReasonId} hidden>
+            {consolidation.amountReason}
+          </p>
         </div>
       ) : (
         <>
@@ -220,16 +298,6 @@ export function WalletTable({ connectedAddresses = [], accounts, showSafesTab = 
           <EmptyState hasAddresses={connectedAddresses.length > 0} />
         </>
       )}
-      {/* Outside the layout, so that rotating a phone or running out of tokens can't unmount an open modal. Only its
-          button moves. The modal itself keeps the tokens of a running consolidation. */}
-      <ConsolidateTokensModal
-        tokens={tokens}
-        rowSelection={rowSelection}
-        selectedRows={selected.length}
-        onComplete={handleRefresh}
-        accounts={accounts}
-        trigger={<ConsolidateButton place={buttonPlace} disabled={selected.length === 0} />}
-      />
     </div>
   );
 }

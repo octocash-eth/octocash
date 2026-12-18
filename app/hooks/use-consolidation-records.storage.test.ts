@@ -1,12 +1,15 @@
 import { act, renderHook } from "@testing-library/react";
 import { parse, stringify } from "superjson";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { forgetUnsavedConsolidations } from "~/lib/consolidation-store";
+import { findRecord, forgetUnsavedConsolidations, getSnapshot } from "~/lib/consolidation-store";
 import type { ConsolidationState } from "~/lib/types";
-import { readStoredConsolidation, storeConsolidation, useConsolidationRecords } from "./use-consolidation-records";
+import { storeConsolidation, useConsolidationRecords } from "./use-consolidation-records";
 
 // These tests use the real store, the real localStorage and the real superjson.
 const KEY = "octocash:consolidations";
+
+/** The record as the app reads it. */
+const readRecord = (id: string) => findRecord(getSnapshot(), id);
 
 const makeState = (overrides?: Partial<ConsolidationState>): ConsolidationState => ({
   id: "a",
@@ -50,15 +53,15 @@ describe("direct storage access", () => {
   });
   afterEach(() => localStorage.clear());
 
-  test("readStoredConsolidation returns what another tab wrote", () => {
+  test("what another tab wrote is read", () => {
     localStorage.setItem(KEY, stringify({ a: makeState({ updatedAt: 5 }) }));
-    expect(readStoredConsolidation("a")?.updatedAt).toBe(5);
-    expect(readStoredConsolidation("missing")).toBeUndefined();
+    expect(readRecord("a")?.updatedAt).toBe(5);
+    expect(readRecord("missing")).toBeUndefined();
   });
 
-  test("readStoredConsolidation gives undefined for a value that can't be parsed", () => {
+  test("a value that can't be parsed gives no records", () => {
     localStorage.setItem(KEY, "{not json");
-    expect(readStoredConsolidation("a")).toBeUndefined();
+    expect(readRecord("a")).toBeUndefined();
   });
 
   test("a record saved by the current version loads, with bigint and Date intact", () => {
@@ -66,7 +69,7 @@ describe("direct storage access", () => {
       results: { x: { amount: 5n, at: new Date(7) } },
     } as unknown as Partial<ConsolidationState>);
     localStorage.setItem(KEY, stringify({ a: state }));
-    const read = readStoredConsolidation("a") as unknown as { results: { x: { amount: bigint; at: Date } } };
+    const read = readRecord("a") as unknown as { results: { x: { amount: bigint; at: Date } } };
     expect(read.results.x.amount).toBe(5n);
     expect(read.results.x.at).toEqual(new Date(7));
   });
@@ -80,7 +83,7 @@ describe("direct storage access", () => {
 
   test("storeConsolidation works when nothing is stored yet", () => {
     expect(storeConsolidation(makeState())).toBe(true);
-    expect(readStoredConsolidation("a")?.id).toBe("a");
+    expect(readRecord("a")?.id).toBe("a");
   });
 
   test("storeConsolidation is false when setItem throws", () => {
@@ -105,7 +108,7 @@ describe("direct storage access", () => {
     };
     try {
       expect(storeConsolidation(makeState())).toBe(false);
-      expect(readStoredConsolidation("a")).toBeUndefined();
+      expect(readRecord("a")).toBeUndefined();
     } finally {
       Storage.prototype.getItem = original;
     }

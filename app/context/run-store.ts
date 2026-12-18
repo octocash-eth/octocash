@@ -1,0 +1,224 @@
+import type { Address } from "viem";
+import { type LiveProgress, withRetry, withSkip } from "~/hooks/use-consolidation-execution";
+import { findRecord } from "~/lib/consolidation-store";
+import type { PlanningPhase } from "~/lib/planning-progress";
+import { type DashboardForm, missingSigners, type RunRequest } from "~/lib/run-record";
+import type { ConsolidationState } from "~/lib/types";
+
+export type RunPhase =
+  | "missing"
+  | "planning"
+  | "plan-error"
+  | "review"
+  | "running"
+  | "running-elsewhere"
+  | "paused"
+  | "done";
+
+export interface RunView {
+  phase: RunPhase;
+  /** The plan during review, and the run after that. */
+  state: ConsolidationState | null;
+  /** Null for a run that wasn't started in this tab. */
+  request: RunRequest | null;
+  planningPhase: PlanningPhase | null;
+  planError: string;
+  planWarnings: string[];
+  attemptCount: number;
+  liveProgress: LiveProgress;
+  /** Wallets to connect before this can start or go on. */
+  missingSigners: Address[];
+  /** For a paused run: something failed, and without it no wallet is missing. */
+  canSkip: boolean;
+  startError: string | null;
+  /** Its start, resume, retry or skip is being prepared. The phase is still the one from before. */
+  isStarting: boolean;
+  /** We don't know yet whether another tab is busy with it, so "paused" may turn out to be "running-elsewhere". */
+  isChecking: boolean;
+  /**
+   * A paused run that a tab of the version before this one may still be running: that version doesn't take the lock.
+   * It is executing, saved by that version (no `kind`), and not long ago.
+   */
+  mayRunInOlderTab: boolean;
+}
+
+/** How long after its last save a run of the version before may still be going on in a tab of its own. */
+const OLDER_TAB_MS = 30 * 60_000;
+
+/** The draft's plan as the planning hook has it. */
+export interface DraftPlan {
+  state: ConsolidationState | null;
+  isPlanning: boolean;
+  phase: PlanningPhase | null;
+  error: string;
+  warnings: string[];
+  attemptCount: number;
+}
+
+export interface RunSnapshot {
+  /** Set once a wallet is needed, so pages that never open or run anything don't mount the machinery. */
+  isEngineOn: boolean;
+  /** The plan being made or reviewed. Gone once it has started. `revision` tells two drafts with the same id apart. */
+  draft: { request: RunRequest; revision: number } | null;
+  plan: DraftPlan;
+  /** What is chosen on the dashboard, also while its draft is reviewed. Gone when a draft starts or the wallets change. */
+  form: DashboardForm | null;
+  /** The last run of this tab. */
+  run: { state: ConsolidationState; request: RunRequest | null; warnings: string[] } | null;
+  /** The run that is being prepared: waiting for the lock, the wallet and the balances. */
+  startingId: string | null;
+  /** The run this tab is busy with now. */
+  runningId: string | null;
+  liveProgress: LiveProgress;
+  /** The run another tab is busy with. */
+  elsewhereId: string | null;
+  /** Whether `elsewhereId` has been looked up. */
+  isElsewhereKnown: boolean;
+  /** With a `cause` it goes away by itself, once that is over. */
+  startError: { id: string; message: string; cause?: "wallet" | "other-run" } | null;
+}
+
+export const NO_PLAN: DraftPlan = {
+  state: null,
+  isPlanning: true,
+  phase: null,
+  error: "",
+  warnings: [],
+  attemptCount: 0,
+};
+
+const EMPTY: RunSnapshot = {
+  isEngineOn: false,
+  draft: null,
+  plan: NO_PLAN,
+  form: null,
+  run: null,
+  startingId: null,
+  runningId: null,
+  liveProgress: {},
+  elsewhereId: null,
+  isElsewhereKnown: false,
+  startError: null,
+};
+
+/**
+ * Holds what this tab knows about its draft and run. A store instead of context
+ * state, so that progress only renders the components that read it.
+ */
+export class RunStore {
+  private snapshot = EMPTY;
+  private readonly listeners = new Set<() => void>();
+
+  /** The run being started, continued or going on. Set before anything is awaited, so a second call sees it. */
+  busyId: string | null = null;
+  readonly endListeners = new Set<(state: ConsolidationState) => void>();
+
+  readonly get = () => this.snapshot;
+  readonly getServer = () => EMPTY;
+  readonly set = (change: Partial<RunSnapshot>) => {
+    this.snapshot = { ...this.snapshot, ...change };
+    for (const listener of [...this.listeners]) listener();
+  };
+  readonly subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+}
+
+/** The plan that can be started: the one on screen during review. */
+export function startablePlan({ draft, plan }: RunSnapshot): ConsolidationState | null {
+  return draft && !plan.isPlanning && !plan.error ? plan.state : null;
+}
+
+/** The wallets to connect before a stored run can go on, or go on without what failed; null when nothing failed. */
+export function missingToGoOn(
+  state: ConsolidationState,
+  action: "continue" | "skip",
+  connected: readonly Address[],
+): Address[] | null {
+  const next = action === "skip" ? withSkip(state) : (withRetry(state) ?? state);
+  return next && missingSigners(next, connected);
+}
+
+/**
+ * The last run of this tab when it stopped before it was done. It doesn't keep another run from starting, but it
+ * shouldn't go out of sight while money may be halfway.
+ */
+export function pausedRunOf(
+  { run, runningId, elsewhereId }: RunSnapshot,
+  records: Record<string, ConsolidationState>,
+): { id: string; kind: "consolidation" | "payment" } | null {
+  if (!run || runningId !== null) return null;
+  const { id } = run.state;
+  const stored = findRecord(records, id);
+  if (!stored || stored.status === "completed" || stored.status === "partial" || elsewhereId === id) return null;
+  return { id, kind: stored.kind ?? "consolidation" };
+}
+
+/** What to show for a run, from this tab's snapshot and the stored records. */
+export function viewOf(
+  id: string | null,
+  snapshot: RunSnapshot,
+  records: Record<string, ConsolidationState>,
+  connected: readonly Address[],
+): RunView {
+  const { draft, plan, run, startError } = snapshot;
+  const own = id !== null && run?.state.id === id ? run : null;
+  const view: RunView = {
+    phase: "missing",
+    state: null,
+    request: own?.request ?? null,
+    planningPhase: null,
+    planError: "",
+    planWarnings: own?.warnings ?? NO_PLAN.warnings,
+    attemptCount: 0,
+    liveProgress: EMPTY.liveProgress,
+    missingSigners: [],
+    canSkip: false,
+    startError: startError && startError.id === id ? startError.message : null,
+    isStarting: id !== null && snapshot.startingId === id,
+    isChecking: false,
+    mayRunInOlderTab: false,
+  };
+  if (id === null) return view;
+
+  if (own && snapshot.runningId === id) {
+    return { ...view, phase: "running", state: own.state, liveProgress: snapshot.liveProgress };
+  }
+
+  const stored = findRecord(records, id);
+  // A stored run goes before a draft with its id: it may have sent something.
+  if (!stored && draft?.request.id === id) {
+    const state = startablePlan(snapshot);
+    const failed = plan.error !== "" && !plan.isPlanning;
+    return {
+      ...view,
+      phase: state ? "review" : failed ? "plan-error" : "planning",
+      state,
+      request: draft.request,
+      planningPhase: plan.phase,
+      planError: failed ? plan.error : "",
+      planWarnings: plan.warnings,
+      attemptCount: plan.attemptCount,
+      missingSigners: state ? missingSigners(state, connected) : [],
+    };
+  }
+
+  if (!stored) return view;
+  if (stored.status === "completed" || stored.status === "partial") return { ...view, phase: "done", state: stored };
+  if (snapshot.elsewhereId === id) return { ...view, phase: "running-elsewhere", state: stored };
+  return {
+    ...view,
+    phase: "paused",
+    state: stored,
+    missingSigners: missingToGoOn(stored, "continue", connected) ?? [],
+    // Without any wallet nothing can go on.
+    canSkip: connected.length > 0 && missingToGoOn(stored, "skip", connected)?.length === 0,
+    // While this tab has the lock, no other tab can be running it.
+    isChecking: !snapshot.isElsewhereKnown && snapshot.runningId === null,
+    mayRunInOlderTab:
+      stored.kind === undefined && stored.status === "executing" && Date.now() - stored.updatedAt < OLDER_TAB_MS,
+  };
+}

@@ -1,9 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useSyncExternalStore } from "react";
+import { Link, MemoryRouter, Route, Routes } from "react-router";
 import type { Address } from "viem";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type { DestinationSelection } from "~/components/consolidation-stages/select-destination-stage";
+import type { DestinationSelection } from "~/components/dashboard/destination-fields";
+import { RunProvider } from "~/context/run-provider";
+import { forgetTabRuns } from "~/context/tab-runs";
 import { TokenPriceProvider } from "~/context/token-price-provider";
 import type { AccountsMap } from "~/lib/accounts";
 import { discoverZerionTokens, fetchTokenBalances } from "~/lib/api";
@@ -11,8 +15,8 @@ import { planConsolidation } from "~/lib/planning";
 import type { TokenAmount } from "~/lib/types";
 import { WalletTable } from ".";
 
-// The table, the hook, the price provider and the modal are real. Delora is a fake `fetch`; balances, discovery and
-// planning, which read from chains, are replaced, and so is the modal's destination form.
+// The table, the hooks, the price provider and the run provider are real. Delora is a fake `fetch`; balances, discovery
+// and planning, which read from chains, are replaced, and so are the destination fields.
 vi.mock("~/lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/lib/api")>()),
   fetchTokenBalances: vi.fn(),
@@ -24,7 +28,23 @@ vi.mock("~/lib/planning", async (importOriginal) => ({
   planConsolidation: vi.fn(async () => []),
 }));
 vi.mock("~/hooks/use-consolidation-records", () => ({ useConsolidationRecords: () => ({ consolidations: [] }) }));
-vi.mock("~/hooks/use-connected-addresses", () => ({ useConnectedAddresses: () => [] }));
+vi.mock("~/lib/run-balances", () => ({ balanceShortfall: async () => null }));
+const wallets = vi.hoisted(() => ({ connected: [] as string[], listeners: new Set<() => void>() }));
+vi.mock("~/hooks/use-connected-addresses", () => ({
+  useConnectedAddresses: () =>
+    useSyncExternalStore(
+      (listener) => {
+        wallets.listeners.add(listener);
+        return () => wallets.listeners.delete(listener);
+      },
+      () => wallets.connected,
+    ),
+}));
+const connect = (...addresses: string[]) =>
+  act(() => {
+    wallets.connected = addresses;
+    for (const listener of wallets.listeners) listener();
+  });
 vi.mock("~/hooks/use-token", () => ({ useToken: () => ({ data: undefined }) }));
 vi.mock("wagmi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wagmi")>()),
@@ -33,20 +53,41 @@ vi.mock("wagmi", async (importOriginal) => ({
   useEnsAddress: () => ({ data: undefined }),
   useEnsAvatar: () => ({ data: undefined, isLoading: false }),
 }));
-vi.mock("~/components/consolidation-stages/select-destination-stage", () => ({
-  SelectDestinationStage: ({ onChange }: { onChange: (next: DestinationSelection) => void }) => (
-    <button
-      type="button"
-      onClick={() =>
-        onChange({
-          walletAddress: "0x1111111111111111111111111111111111111111",
-          chainId: 1,
-          tokenInfo: { address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals: 6, symbol: "USDC" },
-        })
-      }
-    >
-      Set destination
-    </button>
+vi.mock("~/components/dashboard/destination-fields", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/components/dashboard/destination-fields")>()),
+  DestinationFields: ({
+    value,
+    onChange,
+  }: {
+    value: DestinationSelection;
+    onChange: (next: DestinationSelection) => void;
+  }) => (
+    <>
+      <output aria-label="Destination">{`${value.walletAddress} ${value.chainId} ${value.tokenInfo?.symbol}`}</output>
+      <button
+        type="button"
+        onClick={() =>
+          onChange({
+            walletAddress: "0x1111111111111111111111111111111111111111",
+            chainId: 1,
+            tokenInfo: { address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals: 6, symbol: "USDC" },
+          })
+        }
+      >
+        Set destination
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          onChange({
+            ...value,
+            tokenInfo: { address: "0x6B175474E89094C44Da98b954EedeAC495271d0F", decimals: 18, symbol: "DAI" },
+          })
+        }
+      >
+        Receive DAI
+      </button>
+    </>
   ),
 }));
 
@@ -124,7 +165,15 @@ function renderTable(props: { accounts?: AccountsMap; showSafesTab?: boolean } =
   render(
     <QueryClientProvider client={client}>
       <TokenPriceProvider>
-        <WalletTable connectedAddresses={[W1, W2]} {...props} />
+        <MemoryRouter initialEntries={["/dashboard"]}>
+          <RunProvider>
+            <Link to="/run">Elsewhere</Link>
+            <Routes>
+              <Route path="/dashboard" element={<WalletTable connectedAddresses={[W1, W2]} {...props} />} />
+              <Route path="/run" element={<Link to="/dashboard">Back</Link>} />
+            </Routes>
+          </RunProvider>
+        </MemoryRouter>
       </TokenPriceProvider>
     </QueryClientProvider>,
   );
@@ -147,12 +196,18 @@ const total = () => {
 const button = (name: string) => screen.getByRole("button", { name });
 const select = (symbol: string) => screen.getByRole("checkbox", { name: new RegExp(`^Select ${symbol} on`) });
 const refresh = () => button("Refresh balances");
-const dialog = () => within(screen.getByRole("dialog"));
+/** The value of each amount field, in the order of the cards. */
+const fields = () =>
+  screen.queryAllByRole<HTMLInputElement>("textbox", { name: /^Amount of/ }).map((field) => field.value);
+const field = (symbol: string) =>
+  screen.getByRole<HTMLInputElement>("textbox", { name: new RegExp(`^Amount of ${symbol} `) });
+const selectedValue = () => screen.getByText("Selected").nextElementSibling?.textContent;
 /** Symbol and amount of each token the last plan was made for. */
 const planned = () => vi.mocked(planConsolidation).mock.lastCall?.[0].map((t) => `${t.symbol} ${t.amount}`);
 
 beforeEach(() => {
   held = [];
+  wallets.connected = [W1, W2];
   prices.clear();
   priceRequests = [];
   priceAnswer = () => "ok";
@@ -172,23 +227,35 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
+  forgetTabRuns();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
 describe("what is shown is what is planned", () => {
-  const fields = () =>
-    dialog()
-      .getAllByRole("textbox")
-      .map((field) => (field as HTMLInputElement).value);
-
-  /** From the amounts to the plan, without moving focus, so without a blur that would tidy up the fields. */
+  /** From the fields to the plan, without moving focus, so without a blur. */
   async function plan() {
-    fireEvent.click(button("Next"));
-    fireEvent.click(button("Set destination"));
-    fireEvent.click(button("Next"));
+    fireEvent.click(button("Review"));
     await waitFor(() => expect(planConsolidation).toHaveBeenCalled());
   }
+
+  test("a selected card has a field with its whole balance, and the sidebar the value of the fields", async () => {
+    hold("DAI", { amount: 100 });
+    hold("LINK", { amount: 20 });
+    const { user } = await renderLoaded();
+    expect(fields()).toEqual([]);
+    await user.click(select("DAI"));
+    await user.click(select("LINK"));
+    expect(fields()).toEqual(["100", "20"]);
+    expect(selectedValue()).toBe("$120.00");
+    // Max only where the field is below the balance; it puts in the exact balance.
+    expect(screen.queryByRole("button", { name: /^Max/ })).not.toBeInTheDocument();
+    await user.clear(field("DAI"));
+    await user.type(field("DAI"), "1.5");
+    await user.click(screen.getByRole("button", { name: "Max, 100 DAI" }));
+    expect(field("DAI").value).toBe("100");
+  });
 
   test("an emptied amount counts as 0, also without leaving the field", async () => {
     hold("DAI", { amount: 100 });
@@ -196,15 +263,25 @@ describe("what is shown is what is planned", () => {
     const { user } = await renderLoaded();
     await user.click(select("DAI"));
     await user.click(select("LINK"));
-    await user.click(button("Consolidate tokens"));
-    expect(dialog().getByText("$120.00")).toBeInTheDocument();
 
-    await user.clear(dialog().getAllByRole("textbox")[0]);
+    await user.clear(field("DAI"));
     expect(fields()).toEqual(["", "20"]);
-    expect(dialog().getAllByText("$20.00").length).toBeGreaterThan(0);
-    expect(dialog().queryByText("$120.00")).not.toBeInTheDocument();
+    expect(selectedValue()).toBe("$20.00");
     await plan();
     expect(planned()).toEqual(["LINK 20000000"]);
+  });
+
+  test("an invalid amount is marked on its card, said in words, and keeps Review disabled", async () => {
+    hold("DAI", { amount: 100 });
+    const { user } = await renderLoaded();
+    await user.click(select("DAI"));
+    await user.clear(field("DAI"));
+    await user.type(field("DAI"), "100.5");
+    expect(field("DAI")).toBeInvalid();
+    expect(field("DAI")).toHaveAccessibleDescription("More than your balance of 100 DAI");
+    expect(field("DAI").closest("[data-slot=token-card]")).toHaveAttribute("data-invalid");
+    expect(button("Review")).toBeDisabled();
+    expect(button("Review")).toHaveAccessibleDescription("Fix the amounts marked in red.");
   });
 
   test("a selected token that a rescan brings back shows its whole balance", async () => {
@@ -215,27 +292,119 @@ describe("what is shown is what is planned", () => {
     await user.click(select("LINK"));
     held = held.filter((t) => t !== link);
     await rescan();
-    await user.click(button("Consolidate tokens"));
-    expect(fields()).toEqual(["100"]);
+    await waitFor(() => expect(fields()).toEqual(["100"]));
 
     held.push(link);
     await rescan();
     await waitFor(() => expect(fields()).toEqual(["100", "20"]));
-    expect(dialog().getByText("$120.00")).toBeInTheDocument();
+    expect(selectedValue()).toBe("$120.00");
     await plan();
     expect(planned()).toEqual(["DAI 100000000", "LINK 20000000"]);
   });
 
-  test("an amount above a balance that dropped shows what is left", async () => {
+  test("an untouched amount follows a balance that dropped, an entered one is then too high", async () => {
     const dai = hold("DAI", { amount: 100 });
+    const link = hold("LINK", { amount: 20 });
     const { user, rescan } = await renderLoaded();
     await user.click(select("DAI"));
-    await user.click(button("Consolidate tokens"));
-    held = [{ ...dai, amount: 30_000_000n }];
+    await user.click(select("LINK"));
+    await user.clear(field("LINK"));
+    await user.type(field("LINK"), "20");
+    held = [
+      { ...dai, amount: 30_000_000n },
+      { ...link, amount: 5_000_000n },
+    ];
     await rescan();
-    await waitFor(() => expect(fields()).toEqual(["30"]));
+    await waitFor(() => expect(fields()).toEqual(["30", "20"]));
+    expect(field("LINK")).toHaveAccessibleDescription("More than your balance of 5 LINK");
+    expect(button("Review")).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "Max, 5 LINK" }));
     await plan();
-    expect(planned()).toEqual(["DAI 30000000"]);
+    expect(planned()).toEqual(["DAI 30000000", "LINK 5000000"]);
+  });
+});
+
+describe("back from a plan that wasn't started", () => {
+  const destination = () => screen.getByRole("status", { name: "Destination" }).textContent;
+  const back = (user: ReturnType<typeof userEvent.setup>) => user.click(screen.getByRole("link", { name: "Back" }));
+
+  /** DAI with 40 of its 100, and all LINK, to DAI on mainnet; then on to the plan. */
+  async function toPlan(props: Parameters<typeof renderTable>[0] = {}) {
+    hold("DAI", { amount: 100 });
+    hold("LINK", { amount: 20 });
+    hold("WETH");
+    const { user } = await renderLoaded(props);
+    await user.click(select("DAI"));
+    await user.click(select("LINK"));
+    await user.clear(field("DAI"));
+    await user.type(field("DAI"), "40");
+    await user.click(button("Set destination"));
+    await user.click(button("Receive DAI"));
+    await user.click(button("Review"));
+    await waitFor(() => expect(planConsolidation).toHaveBeenCalled());
+    expect(planned()).toEqual(["DAI 40000000", "LINK 20000000"]);
+    return user;
+  }
+
+  test("the selection, amounts and destination are still there", async () => {
+    const user = await toPlan();
+    await back(user);
+    expect(select("DAI")).toBeChecked();
+    expect(select("LINK")).toBeChecked();
+    expect(select("WETH")).not.toBeChecked();
+    expect(fields()).toEqual(["40", "20"]);
+    expect(destination()).toBe(`${W1} 1 DAI`);
+  });
+
+  test.each<[string, (user: ReturnType<typeof userEvent.setup>) => Promise<void>]>([
+    ["deselecting it", (user) => user.click(select("DAI"))],
+    ["Clear", (user) => user.click(button("Clear"))],
+    ["Refresh", (user) => user.click(refresh())],
+  ])("an amount is forgotten after %s", async (_, deselect) => {
+    const user = await toPlan();
+    await back(user);
+    await deselect(user);
+    await waitFor(() => expect(select("DAI")).not.toBeChecked());
+    await user.click(select("DAI"));
+    expect(field("DAI").value).toBe("100");
+  });
+
+  test("deselecting one token leaves the amount of another", async () => {
+    const user = await toPlan();
+    await back(user);
+    await user.click(select("LINK"));
+    expect(field("DAI").value).toBe("40");
+  });
+
+  test("amounts are forgotten after a tab switch", async () => {
+    const controlled = { chainId: 1, owners: [W1], threshold: 1, nonce: 0, version: "1.4.1", controlled: true };
+    const accounts: AccountsMap = new Map([
+      [W2, { kind: "safe", address: W2, ownerAddress: W1, deployments: { 1: controlled }, fetchedAt: 0 }],
+    ]);
+    const user = await toPlan({ accounts, showSafesTab: true });
+    await back(user);
+    await user.click(screen.getByRole("tab", { name: "Safes" }));
+    await user.click(screen.getByRole("tab", { name: "Addresses" }));
+    await user.click(select("DAI"));
+    expect(field("DAI").value).toBe("100");
+  });
+
+  test("they are gone after the connected wallets change", async () => {
+    const user = await toPlan();
+    connect(W1);
+    await back(user);
+    expect(select("DAI")).not.toBeChecked();
+    expect(screen.getByText("No tokens selected")).toBeInTheDocument();
+  });
+
+  test("a selection that was changed there doesn't come back later", async () => {
+    const user = await toPlan();
+    await back(user);
+    await user.click(button("Clear"));
+    await user.click(screen.getByRole("link", { name: "Elsewhere" }));
+    await back(user);
+    expect(screen.getByText("No tokens selected")).toBeInTheDocument();
   });
 });
 

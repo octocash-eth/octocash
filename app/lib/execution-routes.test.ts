@@ -572,6 +572,9 @@ describe("route step reconcile", () => {
     vi.mocked(getPublicClient).mockReturnValue({
       readContract: vi.fn().mockResolvedValue(2n ** 128n),
       getTransactionReceipt: vi.fn().mockResolvedValue({ status: "success", logs }),
+      // Nothing was sent after the transaction that was saved.
+      getTransaction: vi.fn().mockResolvedValue({ from: WALLET, nonce: 4 }),
+      getTransactionCount: vi.fn().mockResolvedValue(5),
     } as never);
 
   test("a prior burn-route hash whose receipt has the DepositForBurn reconciles without re-sending", async () => {
@@ -607,6 +610,9 @@ describe("route step reconcile: payouts", () => {
     vi.mocked(getPublicClient).mockReturnValue({
       readContract: vi.fn().mockResolvedValue(2n ** 128n),
       getTransactionReceipt: vi.fn().mockResolvedValue({ status: "success", logs }),
+      // Nothing was sent after the transaction that was saved.
+      getTransaction: vi.fn().mockResolvedValue({ from: WALLET, nonce: 4 }),
+      getTransactionCount: vi.fn().mockResolvedValue(5),
     } as never);
   const wethAbi = parseAbi(["event Withdrawal(address indexed src, uint256 wad)"]);
   const withdrawalLog = (src: Address, wad: bigint) => ({

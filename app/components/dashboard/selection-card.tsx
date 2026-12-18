@@ -21,10 +21,12 @@ interface SelectionCardProps {
   onClear: () => void;
   /** The Consolidate button. */
   action: ReactNode;
+  /** Only how many and Clear: what follows shows the rest. */
+  isCompact?: boolean;
 }
 
 /** What is selected, and the button to continue with it. */
-export function SelectionCard({ selected, sum, totalUsd, onClear, action }: SelectionCardProps) {
+export function SelectionCard({ selected, sum, totalUsd, onClear, action, isCompact = false }: SelectionCardProps) {
   if (selected.length === 0) {
     return (
       <div>
@@ -35,12 +37,17 @@ export function SelectionCard({ selected, sum, totalUsd, onClear, action }: Sele
     );
   }
 
+  const header = (
+    <div className="flex items-center justify-between gap-3">
+      <SelectionCount count={selected.length} unpricedCount={sum.unpricedCount} />
+      <ClearSelectionButton onClick={onClear} className="-mr-1 h-7 px-1" />
+    </div>
+  );
+  if (isCompact) return header;
+
   return (
     <div>
-      <div className="flex items-center justify-between gap-3">
-        <SelectionCount count={selected.length} unpricedCount={sum.unpricedCount} />
-        <ClearSelectionButton onClick={onClear} className="-mr-1 h-7 px-1" />
-      </div>
+      {header}
       <div className="flex flex-wrap items-baseline gap-x-2.5">
         <SelectionValue sum={sum} className="text-[22px] leading-[30px]" />
         {totalUsd !== undefined && sum.pendingCount === 0 && sum.usd > 0 && (

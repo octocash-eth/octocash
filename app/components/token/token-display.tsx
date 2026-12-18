@@ -5,6 +5,7 @@ import { IconCopyButton, IconLinkButton } from "~/components/icon";
 import { useFormatFiat } from "~/context/currency-provider";
 import { supportedChains } from "~/data/supported-chains";
 import { useToken } from "~/hooks/use-token";
+import { formatAdaptiveAmount } from "~/lib/tokens";
 import { cn } from "~/lib/utils";
 import type { Button } from "../ui/button";
 import { TokenIcon } from "./token-icon";
@@ -153,33 +154,6 @@ TokenDisplayName.displayName = "TokenDisplayName";
 interface TokenDisplayAmountProps extends React.ComponentProps<"span"> {
   amount: bigint;
   price?: number;
-}
-
-/**
- * Formats a number with adaptive decimal places based on the value:
- * - >= 1000: 2 decimals
- * - >= 1: 4 decimals
- * - < 1: 6 decimals
- */
-function formatAdaptiveAmount(value: number): string {
-  if (value !== 0 && value < 0.000001) return "<0.000001";
-
-  if (value >= 1000) {
-    return value.toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    });
-  } else if (value >= 1) {
-    return value.toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 4,
-    });
-  } else {
-    return value.toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 6,
-    });
-  }
 }
 
 const TokenDisplayAmount = React.forwardRef<HTMLSpanElement, TokenDisplayAmountProps>(

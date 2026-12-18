@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { dashboardForm, resetDashboardForm } from "test/dashboard-form-mock";
 import type { Address } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { WalletTable } from "~/components/wallet-table";
@@ -9,6 +10,8 @@ import { type DeloraCatalog, discoverZerionTokens, fetchDeloraTokensForChain, fe
 import type { TokenAmount } from "~/lib/types";
 import { BalanceSidebar } from "./balance-sidebar";
 
+vi.mock("react-router", () => ({ useNavigate: () => () => {}, Link: () => null }));
+vi.mock("~/context/run-provider", async () => (await import("test/dashboard-form-mock")).dashboardForm);
 vi.mock("~/lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/lib/api")>()),
   fetchDeloraTokensForChain: vi.fn(),
@@ -23,22 +26,19 @@ vi.mock("~/context/token-price-provider", () => ({
   useRegisterPrices: () => {},
 }));
 vi.mock("~/hooks/use-consolidation-records", () => ({ useConsolidationRecords: () => ({ consolidations: [] }) }));
-vi.mock("~/hooks/use-connected-addresses", () => ({ useConnectedAddresses: () => [] }));
+vi.mock("~/hooks/use-connected-addresses", () => ({ useConnectedAddresses: () => [W1] }));
 vi.mock("~/hooks/use-token", () => ({ useToken: () => ({ data: undefined }) }));
 vi.mock("wagmi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wagmi")>()),
+  useAccount: () => ({ addresses: [W1] }),
+  usePublicClient: () => undefined,
   useEnsName: () => ({ data: undefined }),
   useEnsAddress: () => ({ data: undefined }),
   useEnsAvatar: () => ({ data: undefined, isLoading: false }),
 }));
-// The modal itself is real; only its first stage is replaced.
-vi.mock("~/components/consolidation-stages/select-amount-stage", () => ({
-  SelectAmountStage: ({ tokens }: { tokens: TokenAmount[] }) => (
-    <p data-testid="amounts">{tokens.map((t) => t.symbol).join(" ")}</p>
-  ),
-}));
+vi.mock("~/components/railgun/railgun-pool-warning", () => ({ RailgunPoolWarning: () => null }));
 
-const W1 = "0x1111111111111111111111111111111111111111" as Address;
+const W1 = vi.hoisted(() => "0x1111111111111111111111111111111111111111" as Address);
 const W2 = "0x2222222222222222222222222222222222222222" as Address;
 
 let nextToken = 1;
@@ -65,6 +65,7 @@ const pieRows = (title: string) =>
 const total = () => screen.getByText("Total balance").nextElementSibling?.textContent;
 
 beforeEach(() => {
+  resetDashboardForm();
   nextToken = 1;
   prices.clear();
 });
@@ -257,6 +258,8 @@ describe("on the dashboard", () => {
   const select = (symbol: string) => screen.getByRole("checkbox", { name: new RegExp(`^Select ${symbol} on`) });
   const summary = () => within(screen.getByRole("complementary", { name: "Summary" }));
   const consolidate = () => screen.getByRole("button", { name: "Consolidate tokens" });
+  const selectedValue = () => summary().getByText("Selected").nextElementSibling?.textContent;
+  const amountFields = () => screen.queryAllByRole("textbox", { name: /^Amount of/ });
 
   beforeEach(() => {
     held = [];
@@ -274,17 +277,20 @@ describe("on the dashboard", () => {
     );
   });
 
-  test("the button is there but disabled with nothing selected", async () => {
+  test("nothing selected: a disabled button and the pies; selected: the destination and Review instead", async () => {
     hold("USDC", 300);
     const { user } = await renderDashboard();
 
     expect(summary().getByText("Select the tokens you want to consolidate.")).toBeInTheDocument();
     expect(summary().getByRole("button", { name: "Consolidate tokens" })).toBeDisabled();
+    expect(summary().getByText("Breakdown")).toBeInTheDocument();
 
     await user.click(select("USDC"));
-    expect(consolidate()).toBeEnabled();
-    await user.click(consolidate());
-    expect(within(screen.getByRole("dialog")).getByTestId("amounts")).toHaveTextContent("USDC");
+    expect(summary().queryByRole("button", { name: "Consolidate tokens" })).not.toBeInTheDocument();
+    expect(summary().queryByText("Breakdown")).not.toBeInTheDocument();
+    expect(summary().getByText("Send to")).toBeInTheDocument();
+    expect(selectedValue()).toBe("$300.00");
+    expect(summary().getByRole("button", { name: "Review" })).toBeEnabled();
   });
 
   test("Clear empties the selection", async () => {
@@ -305,7 +311,7 @@ describe("on the dashboard", () => {
     await user.type(screen.getByRole("textbox", { name: "Search tokens" }), "usdc");
     expect(screen.queryByRole("checkbox", { name: /^Select WETH/ })).not.toBeInTheDocument();
     expect(summary().getByText("1 token selected")).toBeInTheDocument();
-    expect(summary().getByText("25% of your balance")).toBeInTheDocument();
+    expect(selectedValue()).toBe("$100.00");
   });
 
   test("a selected token that is gone after refresh no longer counts", async () => {
@@ -321,9 +327,8 @@ describe("on the dashboard", () => {
     await act(() => client.invalidateQueries({ queryKey: ["catalog-balances"] }));
 
     await waitFor(() => expect(summary().getByText("1 token selected")).toBeInTheDocument());
-    expect(summary().getByText("100% of your balance")).toBeInTheDocument();
-    await user.click(consolidate());
-    expect(screen.getByText("Adjust amounts for 1 selected token.")).toBeInTheDocument();
+    expect(selectedValue()).toBe("$300.00");
+    expect(amountFields()).toHaveLength(1);
   });
 
   test("a selected token that is gone frees its place under the limit of 50", async () => {
@@ -385,6 +390,21 @@ describe("on the dashboard", () => {
     expect(select("USDC")).not.toBeChecked();
   });
 
+  test("coming back to Safe tokens shows the Safes tab, also when the Safes turn up after the page", async () => {
+    hold("USDC", 300);
+    dashboardForm.useRunActions().updateForm((form) => ({ ...form, isFromSafes: true }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const ui = (showSafesTab: boolean) => (
+      <QueryClientProvider client={client}>
+        <WalletTable connectedAddresses={[W1, W2]} showSafesTab={showSafesTab} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(ui(false));
+    await waitFor(() => expect(screen.queryByText("Loading total balance")).not.toBeInTheDocument());
+    rerender(ui(true));
+    expect(screen.getByRole("tab", { name: "Safes" })).toHaveAttribute("aria-selected", "true");
+  });
+
   describe("mobile", () => {
     beforeEach(() => setViewport("mobile"));
 
@@ -406,37 +426,65 @@ describe("on the dashboard", () => {
       hold("USDC", 300);
       hold("WETH", 100);
       const { user } = await renderDashboard();
-      expect(screen.queryByRole("button", { name: "Consolidate tokens" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Next" })).not.toBeInTheDocument();
 
       await user.click(select("USDC"));
       const bar = within(screen.getByRole("region", { name: "Selection" }));
       expect(bar.getByText("$300.00")).toBeInTheDocument();
       expect(bar.getByText("1 token selected")).toBeInTheDocument();
-      expect(bar.getByRole("button", { name: "Consolidate tokens" })).toBeEnabled();
+      expect(bar.getByRole("button", { name: "Next" })).toBeEnabled();
 
       await user.click(bar.getByRole("button", { name: "Clear" }));
       expect(screen.queryByRole("region", { name: "Selection" })).not.toBeInTheDocument();
     });
 
-    test("rotating the phone or losing the selected token keeps the open modal and the search", async () => {
+    test("the destination step: rotating the phone keeps it, losing the selected token ends it, the search stays", async () => {
       const usdc = hold("USDC", 300);
       hold("WETH", 100);
       const { user, client } = await renderDashboard();
       await user.type(screen.getByRole("textbox", { name: "Search tokens" }), "usdc");
       await user.click(select("USDC"));
-      await user.click(consolidate());
-      const dialog = screen.getByRole("dialog");
+      await user.click(screen.getByRole("button", { name: "Next" }));
+      expect(screen.getByRole("heading", { name: "Where should it go?" })).toHaveFocus();
+      expect(screen.getByRole("region", { name: "Tokens", hidden: true })).not.toBeVisible();
 
       setDesktop(true);
-      expect(screen.getByRole("dialog")).toBe(dialog);
+      expect(summary().getByRole("button", { name: "Review" })).toBeInTheDocument();
       setDesktop(false);
+      expect(screen.getByRole("heading", { name: "Where should it go?" })).toBeInTheDocument();
 
       held = held.filter((t) => t !== usdc);
       await act(() => client.invalidateQueries({ queryKey: ["catalog-balances"] }));
-      await waitFor(() => expect(screen.queryByText("1 token selected")).not.toBeInTheDocument());
-      expect(screen.getByRole("dialog")).toBe(dialog);
-      await user.keyboard("{Escape}");
+      await waitFor(() =>
+        expect(screen.queryByRole("heading", { name: "Where should it go?" })).not.toBeInTheDocument(),
+      );
       expect(screen.getByRole("textbox", { name: "Search tokens" })).toHaveValue("usdc");
+    });
+
+    test("the back link returns to the tokens with the amounts as they were", async () => {
+      hold("USDC", 300);
+      const { user } = await renderDashboard();
+      await user.click(select("USDC"));
+      await user.clear(amountFields()[0]);
+      await user.type(amountFields()[0], "0.4");
+      await user.click(screen.getByRole("button", { name: "Next" }));
+      expect(within(screen.getByRole("region", { name: "Review" })).getByText("$120.00")).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Tokens" }));
+      expect(amountFields()[0]).toHaveValue("0.4");
+      expect(select("USDC")).toBeChecked();
+    });
+
+    test("Next waits for amounts that can be sent", async () => {
+      hold("USDC", 300);
+      const { user } = await renderDashboard();
+      await user.click(select("USDC"));
+      await user.type(amountFields()[0], "1"); // "11" of a balance of 1
+      expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Next" })).toHaveAccessibleDescription(
+        "Fix the amounts marked in red.",
+      );
+      await user.clear(amountFields()[0]);
+      expect(screen.getByRole("button", { name: "Next" })).toHaveAccessibleDescription("Enter an amount to send.");
     });
   });
 });

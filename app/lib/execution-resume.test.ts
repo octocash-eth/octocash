@@ -244,6 +244,7 @@ beforeEach(() => {
   for (const mock of [sendTransaction, walletSendCalls, getCallsStatus, waitForCallsStatus]) mock.mockReset();
   chain = { receipts: new Map(), latestNonce: 5, tokenBalance: 2n ** 128n, safeNonces: [0], safeLogs: [] };
   vi.mocked(getPublicClient).mockReturnValue(publicClient as never);
+  publicClient.getTransaction.mockImplementation(async () => ({}));
   vi.mocked(getNativeBalance).mockReset().mockResolvedValue(777n);
   vi.mocked(estimateGas).mockResolvedValue(100_000n);
   vi.mocked(getTransactionCount).mockImplementation(async () => chain.latestNonce);
@@ -1914,6 +1915,18 @@ describe("Safe steps", () => {
     expect(signSafeTx).not.toHaveBeenCalled();
   });
 
+  test("saved by this version, which saves a proposal before posting it, an N-of-M step without one wasn't posted", async () => {
+    safeAt(7, 2);
+    chain.tokenBalance = 2n ** 128n;
+    vi.mocked(proposeSafeTx).mockRejectedValue(new Error("stop here"));
+    const record = safeRun({}, undefined, 2);
+    const { final } = await run({ ...record, kind: "consolidation", prices: {} });
+
+    expect(signSafeTx).toHaveBeenCalledTimes(1);
+    expect(proposeSafeTx).toHaveBeenCalledTimes(1);
+    expect(final.results["swap-1"]?.error?.code).not.toBe("SEND_UNCERTAIN");
+  });
+
   test("a batch shares one attempt and is settled as a whole", async () => {
     const second = swap({ id: "swap-2", inputTokens: [makeToken(USDC, 5n, 1, { walletAddress: SAFE })] });
     sendTransaction.mockResolvedValue(h(1));
@@ -2215,8 +2228,13 @@ describe("an unknown payment is never taken for one that wasn't made", () => {
       });
       const step = (token: Address = DAI) => swap({ transactionHash: h(1), inputTokens: [makeToken(token, 1000n, 1)] });
 
+      /** Nothing was sent after it. */
+      const approvalAt4 = () =>
+        publicClient.getTransaction.mockImplementation(async () => ({ from: WALLET, nonce: 4, to: DAI }));
+
       test("it was the approval: Retry swaps", async () => {
         mine(h(1), "success", DAI, [log("Approval", DAI)]);
+        approvalAt4();
         sendTransaction.mockResolvedValueOnce(h(2));
 
         const { final } = await run(retry(failedBefore({ ...step(), retryHints: { nonce: 5, maxFeePerGas: GWEI } })));
@@ -2225,8 +2243,53 @@ describe("an unknown payment is never taken for one that wasn't made", () => {
         expect(sendTransaction).toHaveBeenCalledTimes(1);
       });
 
+      describe("the approval's nonce against the wallet's", () => {
+        const approval = (nonce: number | undefined) => {
+          mine(h(1), "success", DAI, [log("Approval", DAI)]);
+          publicClient.getTransaction.mockImplementation(async () =>
+            nonce === undefined ? {} : { from: WALLET, nonce, to: DAI, input: "0x095ea7b3" },
+          );
+        };
+        const failedApproval = () => retry(failedBefore({ ...step(), retryHints: { nonce: 5, maxFeePerGas: GWEI } }));
+
+        test("only the approval used a nonce since: Retry swaps, as before", async () => {
+          approval(4);
+          chain.latestNonce = 5;
+          sendTransaction.mockResolvedValueOnce(h(2));
+
+          const { final } = await run(failedApproval());
+
+          expect(final.results["swap-1"]).toMatchObject({ status: "success", transactionHash: h(2) });
+          expect(sendTransaction).toHaveBeenCalledTimes(1);
+        });
+
+        test("the wallet sent more after it, which may be the swap: pauses on every Retry", async () => {
+          approval(4);
+          chain.latestNonce = 6;
+
+          await staysPaused(failedBefore({ ...step(), retryHints: { nonce: 5, maxFeePerGas: GWEI } }), "swap-1");
+        });
+
+        test.each<[string, () => void]>([
+          ["the approval can't be read", () => approval(undefined)],
+          [
+            "the wallet's nonce can't be read",
+            () => {
+              approval(4);
+              chain.nonceError = new Error("rpc down");
+            },
+          ],
+        ])("%s: pauses", async (_name, arrange) => {
+          arrange();
+          const { final } = await run(failedApproval());
+          expectUncertain(final, "swap-1");
+          expect(sendTransaction).not.toHaveBeenCalled();
+        });
+      });
+
       test("it was the approval, closed during a Retry: pauses, then Retry swaps", async () => {
         mine(h(1), "success", DAI, [log("Approval", DAI)]);
+        approvalAt4();
         sendTransaction.mockResolvedValueOnce(h(2));
         const first = await run(makeRun([{ ...step(), status: "executing" }]));
         // That Retry may have asked the wallet for the swap already.
@@ -2386,6 +2449,210 @@ describe("an unknown payment is never taken for one that wasn't made", () => {
       final.plan[0].inputTokens = inputs(USDC, zeroAddress);
 
       await staysPaused(final, "swap-1");
+    });
+  });
+});
+
+describe("a run that can't be saved doesn't send", () => {
+  /** Runs the plan with storage that refuses the interim saves `refuse` says yes to. Yields are always kept. */
+  async function runFull(state: ConsolidationState, refuse: (s: ConsolidationState) => boolean) {
+    const interim: ConsolidationState[] = [];
+    let final = state;
+    const onInterimState = (s: ConsolidationState) => {
+      interim.push(s);
+      return !refuse(s);
+    };
+    for await (const s of executeConsolidationPlan(stored(state), wallet, { onInterimState })) final = s;
+    return { final: stored(final), interim };
+  }
+  const full = () => true;
+  const expectNotSaved = (state: ConsolidationState, stepId: string) => {
+    expect(state.status).toBe("paused");
+    expect(state.results[stepId].error).toMatchObject({ code: "RUN_NOT_SAVED", recoverable: true });
+  };
+
+  test("a normal wallet isn't asked, the attempt is taken back, and Retry sends", async () => {
+    const first = await runFull(makeRun([swap()], { status: "ready" }), full);
+
+    expectNotSaved(first.final, "swap-1");
+    expect(sendTransaction).not.toHaveBeenCalled();
+    expect(first.interim.map((s) => s.plan[0].attempt)).toEqual([expect.objectContaining({ nonce: 5 }), undefined]);
+    expect(first.final.plan[0].attempt).toBeUndefined();
+
+    sendTransaction.mockResolvedValue(h(1));
+    const second = await run(retry(first.final));
+    expect(second.final.status).toBe("completed");
+    expect(sendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  test("a save that fails after the hash came back doesn't stop the step", async () => {
+    sendTransaction.mockResolvedValue(h(1));
+
+    const { final } = await runFull(makeRun([swap()], { status: "ready" }), (s) => !!s.plan[0].attempt?.sent.length);
+
+    expect(final.status).toBe("completed");
+    expect(sendTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  test("full after the approval: its hash is kept, the burn isn't asked for, and Retry sends it", async () => {
+    sendTransaction.mockResolvedValueOnce(h(1));
+    const first = await runFull(makeRun([bridge()], { status: "ready" }), (s) => s.plan[0].attempt?.nonce === 6);
+
+    expectNotSaved(first.final, "bridge-1");
+    expect(sendTransaction).toHaveBeenCalledTimes(1);
+    expect(first.final.plan[0].attempt).toMatchObject({ nonce: 5, sent: [{ hash: h(1), isFinalCall: false }] });
+
+    sendTransaction.mockResolvedValueOnce(h(2)).mockResolvedValueOnce(h(3));
+    const second = await run(retry(first.final));
+    expect(second.final.results["bridge-1"]).toMatchObject({ status: "success", transactionHash: h(3) });
+  });
+
+  test("full after the first of two deposits: Retry only sends the second, without SEND_UNCERTAIN", async () => {
+    sendTransaction.mockResolvedValueOnce(h(1));
+    const first = await runFull(
+      makeRun([topUp([10, 137]), topUpWait()], { status: "ready" }),
+      (s) => s.plan[0].attempt?.item === 1,
+    );
+    expectNotSaved(first.final, "topup-1");
+    expect(first.final.plan[0].attempt).toMatchObject({ sent: [{ hash: h(1), item: 0 }] });
+
+    sendTransaction.mockResolvedValueOnce(h(2));
+    const second = await run(retry(first.final));
+
+    expect(second.final.status).toBe("completed");
+    expect(sendTransaction).toHaveBeenCalledTimes(2);
+    expect(second.final.metadata?.gasRefuels).toMatchObject([
+      { toChainId: 10, txHash: h(1) },
+      { toChainId: 137, txHash: h(2) },
+    ]);
+  });
+
+  test("full during a same-nonce replacement: the pending hash stays, and Retry replaces it", async () => {
+    const pending = makeRun([swap({ status: "executing", attempt: attempt(5, [h(1), true]) })]);
+    const first = await runFull(pending, full);
+    expectNotSaved(first.final, "swap-1");
+    expect(sendTransaction).not.toHaveBeenCalled();
+    expect(first.final.plan[0].attempt).toMatchObject({ nonce: 5, sent: [{ hash: h(1) }] });
+
+    sendTransaction.mockResolvedValue(h(2));
+    const second = await run(retry(first.final));
+    expect(second.final.status).toBe("completed");
+    expect(sentNonces()).toEqual([5]);
+  });
+
+  test("a pending hash whose nonce another transaction used still pauses after RUN_NOT_SAVED", async () => {
+    const pending = makeRun([swap({ status: "executing", attempt: attempt(5, [h(1), true]) })]);
+    const first = await runFull(pending, full);
+    chain.latestNonce = 6; // sped up in the wallet, so h(1) never gets a receipt
+
+    const second = await run(retry(first.final));
+
+    expectUncertain(second.final, "swap-1");
+    expect(sendTransaction).not.toHaveBeenCalled();
+  });
+
+  test("full when the nonce was too low and the wallet is asked again: nothing unknown stays behind", async () => {
+    const tooLow = Object.assign(new Error("nonce too low"), { name: "NonceTooLowError" });
+    sendTransaction.mockImplementationOnce(async () => {
+      chain.latestNonce = 6;
+      throw tooLow;
+    });
+    const first = await runFull(makeRun([swap()], { status: "ready" }), (s) => s.plan[0].attempt?.nonce === 6);
+
+    expectNotSaved(first.final, "swap-1");
+    expect(first.final.plan[0].attempt).toBeUndefined();
+
+    sendTransaction.mockResolvedValue(h(1));
+    const second = await run(retry(first.final));
+    expect(second.final.status).toBe("completed");
+  });
+
+  test("a smart wallet isn't asked, and Retry sends", async () => {
+    const first = await runFull(makeSmartRun({ status: "pending" }), full);
+    expectNotSaved(first.final, "swap-1");
+    expect(walletSendCalls).not.toHaveBeenCalled();
+    expect(first.final.plan[0].attempt).toBeUndefined();
+
+    walletSendCalls.mockResolvedValue({ id: "id-1" });
+    waitForCallsStatus.mockResolvedValue({
+      status: "success",
+      receipts: [{ status: "success", transactionHash: h(1), logs: [] }],
+    });
+    mine(h(1));
+    const second = await run(retry(first.final));
+    expect(second.final.status).toBe("completed");
+    expect(walletSendCalls).toHaveBeenCalledTimes(1);
+  });
+
+  describe("Safe proposals", () => {
+    const safeStep = (threshold: number) =>
+      swap({
+        inputTokens: [makeToken(DAI, 1000n, 1, { walletAddress: SAFE })],
+        execution: {
+          via: "safe",
+          safeAddress: SAFE,
+          ownerAddress: WALLET,
+          threshold,
+          safeVersion: "1.4.1",
+          batchId: "b1",
+        },
+      });
+    const proposalOf = (s: ConsolidationState) => s.metadata?.safe?.proposals?.b1;
+    const safeInfo = (threshold: number) =>
+      vi
+        .mocked(readSafeInfo)
+        .mockResolvedValue({ address: SAFE, owners: [WALLET, CO_SIGNER], threshold, nonce: 7, version: "1.4.1" });
+
+    test("1-of-1: not executed, the proposal is taken back, and Retry executes", async () => {
+      safeInfo(1);
+      const first = await runFull(makeRun([safeStep(1)], { status: "ready" }), full);
+      expectNotSaved(first.final, "swap-1");
+      expect(sendTransaction).not.toHaveBeenCalled();
+      expect(proposalOf(first.final)).toBeUndefined();
+
+      sendTransaction.mockResolvedValue(h(1));
+      const second = await run(retry(first.final));
+      expect(second.final.status).toBe("completed");
+      expect(sendTransaction).toHaveBeenCalledTimes(1);
+    });
+
+    test("1-of-1: full when the execution itself is saved", async () => {
+      safeInfo(1);
+      const first = await runFull(makeRun([safeStep(1)], { status: "ready" }), (s) => !!s.plan[0].attempt);
+      expectNotSaved(first.final, "swap-1");
+      expect(sendTransaction).not.toHaveBeenCalled();
+
+      sendTransaction.mockResolvedValue(h(1));
+      const second = await run(retry(first.final));
+      expect(second.final.status).toBe("completed");
+      expect(sendTransaction).toHaveBeenCalledTimes(1);
+    });
+
+    test("2-of-2: not posted, and Retry posts it", async () => {
+      safeInfo(2);
+      const first = await runFull(makeRun([safeStep(2)], { status: "ready" }), full);
+      expectNotSaved(first.final, "swap-1");
+      expect(proposeSafeTx).not.toHaveBeenCalled();
+      expect(proposalOf(first.final)).toBeUndefined();
+
+      vi.mocked(proposeSafeTx).mockRejectedValue(new Error("stop here"));
+      await run(retry(first.final));
+      expect(proposeSafeTx).toHaveBeenCalledTimes(1);
+    });
+
+    test("an earlier proposal is put back when its execution can't be saved", async () => {
+      safeInfo(2);
+      vi.mocked(getSafeTx).mockResolvedValue(null);
+      vi.mocked(proposeSafeTx).mockRejectedValueOnce(new Error("down"));
+      const posted = await run(makeRun([safeStep(2)], { status: "ready" }));
+      const earlier = proposalOf(posted.final);
+      expect(earlier?.status).toBe("proposed");
+
+      const { final } = await runFull(retry(posted.final), full);
+
+      expectNotSaved(final, "swap-1");
+      expect(proposeSafeTx).toHaveBeenCalledTimes(1);
+      expect(proposalOf(final)).toEqual(earlier);
     });
   });
 });

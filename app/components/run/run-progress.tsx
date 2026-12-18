@@ -1,0 +1,247 @@
+import { Loader2 } from "lucide-react";
+import { type ReactNode, useState } from "react";
+import { ExecutionStatusAlert } from "~/components/transaction-plan/execution-status-alert";
+import { Button } from "~/components/ui/button";
+import type { LiveProgress } from "~/hooks/use-consolidation-execution";
+import { canReadRecords } from "~/lib/consolidation-store";
+import { getErrorMessage, RUNS_UNREADABLE } from "~/lib/errors";
+import { moneyPlace, runOutcome, unsureAbout } from "~/lib/run-outcome";
+import { stepPhase, tokenText } from "~/lib/run-totals";
+import { getChainName } from "~/lib/tokens";
+import { type ConsolidationState, ERROR_CODES, type TransactionError } from "~/lib/types";
+import { formatAddress } from "~/lib/utils";
+import { RunAmounts } from "./run-amounts";
+import { InfoCard, Obstacles, RunLayout, withHistoryLink } from "./run-layout";
+import { RunSteps } from "./run-steps";
+import { RunSummary } from "./run-summary";
+
+/** What is going on now, in a few words. */
+export function currentPhase(state: ConsolidationState): string {
+  const step = state.plan.find(({ status }) => status === "executing");
+  return step ? stepPhase(step) : "Preparing the next step";
+}
+
+interface RunProgressProps {
+  state: ConsolidationState;
+  liveProgress?: LiveProgress;
+  /** Another tab is busy with it; this one shows what that tab stored. */
+  isElsewhere?: boolean;
+}
+
+export function RunProgress({ state, liveProgress, isElsewhere = false }: RunProgressProps) {
+  const phase = (
+    <>
+      <Loader2 aria-hidden className="size-5 shrink-0 animate-spin text-pink-700 dark:text-pink-400" />
+      {currentPhase(state)}
+    </>
+  );
+  return (
+    <RunLayout
+      aside={
+        <>
+          <RunSummary
+            state={state}
+            tense="will"
+            heading={<h2 className="mb-3 hidden items-center gap-2.5 font-semibold lg:flex">{phase}</h2>}
+          />
+          <InfoCard>
+            {isElsewhere
+              ? "This is running in another tab. Keep that tab open until it's done."
+              : "You can leave this page. Keep Octocash open until it's done."}
+          </InfoCard>
+        </>
+      }
+    >
+      {/* Below the desktop layout the summary is at the bottom. Screen readers get the phase from the announcement. */}
+      <p
+        aria-hidden="true"
+        data-testid="run-phase"
+        className="flex items-center gap-2.5 rounded-xl border border-border bg-card px-4 py-3.5 font-semibold lg:hidden"
+      >
+        {phase}
+      </p>
+      <RunAmounts state={state} tense="will" />
+      <RunSteps state={state} liveProgress={liveProgress} />
+    </RunLayout>
+  );
+}
+
+const INTERRUPTED = {
+  title: "This run was interrupted",
+  message:
+    "It stopped before it was done, for example because the tab was closed. Resume first checks what was already sent.",
+};
+
+/** These say to go to History to resume, and that is here. */
+const MESSAGES_HERE: Partial<Record<string, string>> = {
+  [ERROR_CODES.ATTESTATION_TIMEOUT]: "Circle hasn't confirmed the transfer yet. Retry to keep waiting.",
+  [ERROR_CODES.OMNIBRIDGE_TIMEOUT]: "The bridge may still be processing. Retry to keep waiting.",
+};
+
+/** These say that nothing was sent, which is only about the last try. */
+const MESSAGES_AFTER_A_TRY: Partial<Record<string, string>> = {
+  [ERROR_CODES.SWAP_ROUTE_FAILED]:
+    "A liquidity source on the quoted route is failing right now. Retry for a new quote.",
+  [ERROR_CODES.PLAN_OUTDATED]: "The swap route or contract this plan was made for has changed.",
+};
+
+/**
+ * Why it couldn't be saved, as it is now: older records have another text. Only the last try sent nothing, so that is
+ * left out when an earlier one may have sent something.
+ */
+function notSavedHere(mayBeSent: boolean): string {
+  const message = canReadRecords() ? getErrorMessage(ERROR_CODES.RUN_NOT_SAVED)[1] : RUNS_UNREADABLE;
+  return mayBeSent ? message.replace(", so nothing was sent", "") : message;
+}
+
+function errorHere(error: TransactionError, mayBeSent: boolean): { title: string; message: ReactNode } {
+  if (error.code === ERROR_CODES.RUN_NOT_SAVED) {
+    return { title: error.title, message: withHistoryLink(notSavedHere(mayBeSent)) };
+  }
+  const message = (mayBeSent ? MESSAGES_AFTER_A_TRY[error.code] : undefined) ?? MESSAGES_HERE[error.code];
+  return { title: error.title, message: message ?? error.message };
+}
+
+/** The text of these already says that it may have been sent. */
+const SAYS_MAYBE_SENT = new Set<string>([
+  ERROR_CODES.SEND_UNCERTAIN,
+  ERROR_CODES.TIMEOUT,
+  ERROR_CODES.BUNDLE_NOT_CONFIRMED,
+  ERROR_CODES.SAFE_CONFIRMATION_TIMEOUT,
+]);
+
+const UNSURE_ABOUT = { this: "this", earlier: "an earlier try", part: "part of this" };
+
+/** Where the money of the step that stopped is, when we know. */
+function placeText(state: ConsolidationState): string | null {
+  const place = moneyPlace(state);
+  if (!place) return null;
+  const names = (chainIds: number[]) => new Intl.ListFormat("en").format(chainIds.map(getChainName));
+  if (place.kind === "on-its-way") {
+    const from = place.fromChainIds.length > 0 ? ` from ${names(place.fromChainIds)}` : "";
+    return `${tokenText(place.token)} is on its way${from} to ${names(place.toChainIds)}.`;
+  }
+  const [first] = place.tokens;
+  if (!first) return null;
+  const isSafe = state.plan.some((step) => step.status === "failed" && step.execution?.via === "safe");
+  const amounts = new Intl.ListFormat("en").format(place.tokens.map(tokenText));
+  return `The money is in your ${isSafe ? "Safe" : "wallet"}: ${amounts} on ${getChainName(first.chainId)} in ${formatAddress(first.walletAddress)}.`;
+}
+
+interface RunPausedProps {
+  state: ConsolidationState;
+  missingSigners: string[];
+  /** Whether the rest can go on without the missing wallets. */
+  canSkip: boolean;
+  startError: string | null;
+  isStarting: boolean;
+  /** The wallets are still connecting, so we can't say which are missing. */
+  isConnecting: boolean;
+  /** A tab of an older version may still be running it: going on asks for a second click. */
+  mayRunInOlderTab?: boolean;
+  otherRun: { id: string } | null;
+  onResume: () => void;
+  onRetry: () => void;
+  onSkip: () => void;
+}
+
+export function RunPaused({
+  state,
+  missingSigners,
+  canSkip,
+  startError,
+  isStarting,
+  isConnecting,
+  mayRunInOlderTab = false,
+  otherRun,
+  onResume,
+  onRetry,
+  onSkip,
+}: RunPausedProps) {
+  const [isConfirmed, setIsConfirmed] = useState(false);
+  const mustConfirm = mayRunInOlderTab && !isConfirmed;
+  const anyway = mustConfirm ? "" : mayRunInOlderTab ? " anyway" : "";
+  const confirmFirst = (action: () => void) => () => {
+    if (mustConfirm) setIsConfirmed(true);
+    else action();
+  };
+  const failed = state.plan.find(({ status }) => status === "failed");
+  const isUncertain = failed?.error?.code === ERROR_CODES.SEND_UNCERTAIN;
+  const mayBeSent = failed !== undefined && runOutcome(state).steps.get(failed.id)?.mayBeSent === true;
+  const place = placeText(state);
+  const missing = isConnecting ? [] : missingSigners;
+  const isSkipShown = failed !== undefined && (canSkip || isConnecting);
+  const isDisabled = isConnecting || otherRun !== null;
+
+  return (
+    <div className="space-y-6">
+      <ExecutionStatusAlert
+        status="paused"
+        error={failed ? failed.error && errorHere(failed.error, mayBeSent) : INTERRUPTED}
+        className="rounded-xl border-yellow-600 bg-yellow-50 px-5 py-4 text-violet-500 dark:border-yellow-700 dark:bg-yellow-500/10 dark:text-foreground max-md:px-4 [&_[data-slot=alert-description]]:text-inherit [&_[data-slot=alert-title]]:line-clamp-none [&_[data-slot=alert-title]]:text-base [&_[data-slot=alert-title]]:font-semibold [&>svg]:translate-y-1 [&>svg]:text-yellow-900 dark:[&>svg]:text-yellow-500"
+      >
+        {mayRunInOlderTab && (
+          <p className="font-medium">
+            This may still be running in another tab with an older version of Octocash. Close other Octocash tabs, then
+            resume.
+          </p>
+        )}
+        {place && <p>{place}</p>}
+        {mayBeSent && !SAYS_MAYBE_SENT.has(failed.error?.code ?? "") && (
+          <p>We can't tell if {UNSURE_ABOUT[unsureAbout(failed)]} was sent, so check your wallet's activity first.</p>
+        )}
+        {isUncertain && missing.length === 0 ? (
+          <p>
+            Retry sends this step again. If it keeps pausing here, choose Skip and continue, which leaves out this step
+            and every step that needs it.
+          </p>
+        ) : (
+          isSkipShown && <p>Skip and continue leaves this step out, and every step that needs it.</p>
+        )}
+        <div className="mt-2 w-full space-y-3">
+          <Obstacles
+            otherRun={otherRun}
+            missingSigners={missing}
+            neededTo={isSkipShown ? "retry this step" : "continue"}
+            startError={startError}
+          />
+          {(missing.length === 0 || isSkipShown) && (
+            <div className="flex flex-wrap gap-3 max-sm:flex-col max-sm:pr-[3px]">
+              {missing.length === 0 && (
+                <Button
+                  onClick={confirmFirst(failed ? onRetry : onResume)}
+                  isLoading={isStarting}
+                  disabled={isDisabled}
+                  className="h-11 px-6 max-sm:h-12"
+                >
+                  {isStarting ? "Starting…" : `${failed ? "Retry" : "Resume"}${anyway}`}
+                </Button>
+              )}
+              {isSkipShown && (
+                <Button
+                  variant="outline"
+                  onClick={confirmFirst(onSkip)}
+                  disabled={isDisabled || isStarting}
+                  className="h-11 px-6 max-sm:h-12"
+                >
+                  {`Skip and continue${anyway}`}
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+      </ExecutionStatusAlert>
+      <RunLayout
+        aside={
+          <>
+            <RunSummary state={state} tense="will" />
+            <InfoCard>You can also finish this later from History.</InfoCard>
+          </>
+        }
+      >
+        <RunAmounts state={state} tense="will" />
+        <RunSteps state={state} isStopped />
+      </RunLayout>
+    </div>
+  );
+}

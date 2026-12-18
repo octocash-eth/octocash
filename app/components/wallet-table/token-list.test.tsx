@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { resetDashboardForm } from "test/dashboard-form-mock";
 import { type Address, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { type DeloraCatalog, discoverZerionTokens, fetchDeloraTokensForChain, fetchTokenBalances } from "~/lib/api";
@@ -28,16 +29,17 @@ vi.mock("~/context/token-price-provider", () => ({
 }));
 vi.mock("~/hooks/use-consolidation-records", () => ({ useConsolidationRecords: () => ({ consolidations: [] }) }));
 vi.mock("~/hooks/use-token", () => ({ useToken: () => ({ data: undefined }) }));
+vi.mock("~/hooks/use-connected-addresses", () => ({ useConnectedAddresses: () => [] }));
 vi.mock("wagmi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wagmi")>()),
   useEnsName: () => ({ data: undefined }),
   useEnsAddress: () => ({ data: undefined }),
   useEnsAvatar: () => ({ data: undefined, isLoading: false }),
 }));
-vi.mock("~/components/consolidate-tokens-modal", () => ({
-  ConsolidateTokensModal: ({ selectedRows }: { selectedRows: number }) => (
-    <span data-testid="selected-count">{selectedRows}</span>
-  ),
+vi.mock("~/context/run-provider", async () => (await import("test/dashboard-form-mock")).dashboardForm);
+vi.mock("~/components/dashboard/consolidate-panel", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/components/dashboard/consolidate-panel")>()),
+  ConsolidatePanel: () => null,
 }));
 
 const W1 = "0x1111111111111111111111111111111111111111" as Address;
@@ -112,7 +114,12 @@ const checked = () => checkboxes().map((c) => c.getAttribute("aria-checked") ===
 const isSelected = (text: string) => checked()[cards().indexOf(card(text))];
 const search = () => screen.getByRole("textbox", { name: "Search tokens" });
 const selectPage = () => screen.getByRole("checkbox", { name: "Select page" });
-const selectedCount = () => Number(screen.getByTestId("selected-count").textContent);
+/** As the selection is announced. */
+const selectedCount = () => {
+  const announced = Array.from(document.querySelectorAll("[aria-live='polite']"), (region) => region.textContent ?? "");
+  const text = announced.find((line) => line.endsWith("selected") || line.endsWith("(maximum)")) ?? "";
+  return text.startsWith("No") ? 0 : Number.parseInt(text, 10);
+};
 
 async function orderBy(user: ReturnType<typeof userEvent.setup>, label: string) {
   await user.click(screen.getByRole("button", { name: /^Order by/ }));
@@ -121,6 +128,7 @@ async function orderBy(user: ReturnType<typeof userEvent.setup>, label: string) 
 
 describe("token list", () => {
   beforeEach(() => {
+    resetDashboardForm();
     held = [];
     nextToken = 1;
     prices.clear();
@@ -165,7 +173,8 @@ describe("token list", () => {
 
       await user.click(screen.getByText("USDC"));
       expect(isSelected("USDC")).toBe(true);
-      await user.click(screen.getByText("USDC"));
+      // The symbol, not the one in the amount field that the selected card shows now.
+      await user.click(screen.getAllByText("USDC")[0]);
       expect(isSelected("USDC")).toBe(false);
     });
 

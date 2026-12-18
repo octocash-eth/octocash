@@ -1,15 +1,18 @@
 import { AlertCircle, CheckCircle2 } from "lucide-react";
+import type { ReactNode } from "react";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { ScrollArea } from "~/components/ui/scroll-area";
-import type { TransactionError } from "~/lib/types";
 import type { ConsolidationStatusType } from "./types";
 
 interface ExecutionStatusAlertProps {
   status: ConsolidationStatusType;
-  error?: TransactionError;
+  error?: { title: string; message: ReactNode };
+  className?: string;
+  /** Under the message of a paused run: what to know and what to do. */
+  children?: ReactNode;
 }
 
-export function ExecutionStatusAlert({ status, error }: ExecutionStatusAlertProps) {
+export function ExecutionStatusAlert({ status, error, className, children }: ExecutionStatusAlertProps) {
   if (status === "completed") {
     return (
       <Alert>
@@ -32,7 +35,7 @@ export function ExecutionStatusAlert({ status, error }: ExecutionStatusAlertProp
 
   if (status === "paused") {
     return (
-      <Alert>
+      <Alert className={className}>
         <AlertCircle className="h-4 w-4" />
         <AlertTitle>{error?.title || "A transaction failed."}</AlertTitle>
         <AlertDescription>
@@ -41,6 +44,7 @@ export function ExecutionStatusAlert({ status, error }: ExecutionStatusAlertProp
               {error?.message || "You can retry it or skip and continue with remaining steps."}
             </p>
           </ScrollArea>
+          {children}
         </AlertDescription>
       </Alert>
     );

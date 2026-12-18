@@ -14,6 +14,7 @@ import {
 } from "~/components/ui/dialog";
 import { Pagination } from "~/components/ui/pagination";
 import { Skeleton } from "~/components/ui/skeleton";
+import { useActiveRun } from "~/context/run-provider";
 import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
 import type { ConsolidationState } from "~/lib/types";
 import { generateMeta } from "~/utils/meta";
@@ -195,6 +196,8 @@ function ConsolidationCard({ consolidation, expanded, onToggle, onDelete, getSta
 
   const completedSteps = consolidation.plan.filter((s) => s.status === "success").length;
   const totalSteps = consolidation.plan.length;
+  const isRunning = useActiveRun()?.id === consolidation.id;
+  const isUnfinished = ["executing", "paused", "ready"].includes(consolidation.status);
 
   const handleDeleteClick = () => {
     setShowDeleteConfirm(false);
@@ -228,10 +231,24 @@ function ConsolidationCard({ consolidation, expanded, onToggle, onDelete, getSta
           </div>
           <div className="text-xs text-muted-foreground/70 mt-1">ID: {consolidation.id}</div>
 
-          <CardAction>
+          {/* On a phone, Resume goes below the text: next to it there is no room. */}
+          <CardAction className="flex items-center gap-2 max-sm:contents">
+            {isUnfinished && (
+              <Button
+                asChild
+                size="sm"
+                variant="outline"
+                className="max-sm:col-start-1 max-sm:row-start-4 max-sm:mt-1 max-sm:h-10 max-sm:justify-self-start max-sm:px-5"
+              >
+                <Link to={`/run?id=${encodeURIComponent(consolidation.id)}`} onClick={(e) => e.stopPropagation()}>
+                  {isRunning ? "View" : "Resume"}
+                </Link>
+              </Button>
+            )}
             <Button
               variant="link"
               size="icon"
+              className="max-sm:col-start-2 max-sm:row-span-2 max-sm:row-start-1"
               onClick={(e) => {
                 e.stopPropagation();
                 onToggle();
@@ -253,7 +270,7 @@ function ConsolidationCard({ consolidation, expanded, onToggle, onDelete, getSta
               <div>
                 <h4 className="text-sm font-medium mb-3 text-muted-foreground">Transaction Steps</h4>
                 <div className="bg-background rounded-lg border border-border p-3">
-                  <TransactionPlanViewer state={consolidation} showActions={false} />
+                  <TransactionPlanViewer state={consolidation} />
                 </div>
               </div>
             </Suspense>

@@ -3,7 +3,7 @@ import { isAddressEqual } from "viem";
 import { accountFor, atomicOn, toAccountsMap } from "./accounts";
 import { getSafeTx, proposeSafeTx, type SafeServiceTx } from "./api/safe-transaction-service";
 import { abortableSleep } from "./cctp";
-import { SendUncertainError } from "./errors";
+import { RunNotSavedError, SendUncertainError } from "./errors";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 import {
   approvedHashSignature,
@@ -52,8 +52,13 @@ export interface SafeStepProgress {
 export interface SafeStepHooks {
   /** Reads the persisted proposal for this step's batch group, if any. */
   getProposal: () => SafeProposalRecord | undefined;
-  /** Persists the proposal record immediately (mid-step, survives tab close). */
-  persistProposal: (record: SafeProposalRecord) => void;
+  /**
+   * Persists the proposal record immediately (mid-step, survives tab close). Returns false when it couldn't be
+   * stored. Before posting or executing one, go through {@link saveBeforeSending}.
+   */
+  persistProposal: (record: SafeProposalRecord) => unknown;
+  /** Takes back a proposal that was never posted or executed. */
+  removeProposal?: () => void;
   onProgress?: (event: SafeStepProgress) => void;
   /**
    * Rebuilds the step's calls from fresh quotes. Wired for quote-bearing
@@ -375,6 +380,18 @@ function replacing(
 }
 
 /**
+ * Saves a proposal that is about to be posted or executed. When it can't be
+ * stored, the earlier one is put back and this throws, so nothing goes out.
+ */
+function saveBeforeSending(hooks: SafeStepHooks, record: SafeProposalRecord): void {
+  const earlier = hooks.getProposal();
+  if (hooks.persistProposal(record) !== false) return;
+  if (earlier) hooks.persistProposal(earlier);
+  else hooks.removeProposal?.();
+  throw new RunNotSavedError();
+}
+
+/**
  * Saves the proposal, then posts it: a co-signer may execute it from the moment
  * the service has it. One the service refuses is superseded, so a retry signs a
  * new one; after any other error a resume posts the same one again.
@@ -384,7 +401,7 @@ async function saveAndPropose(context: SafeSendContext, record: SafeProposalReco
   const sender = execution.ownerAddress;
   const own = record.confirmations.find((confirmation) => isAddressEqual(confirmation.owner, sender));
   if (!own) throw new SafeNotOwnerError(sender, record.safeAddress, record.chainId);
-  hooks.persistProposal({ ...record });
+  saveBeforeSending(hooks, { ...record });
   try {
     await proposeSafeTx(record.chainId, record.safeAddress, {
       ...record.tx,
@@ -605,7 +622,7 @@ async function executeSafeTx(
     data: encodeExecTransaction(txFromRecord(record), record.confirmations),
   };
 
-  hooks.persistProposal({ ...record, status: "executing", executor });
+  saveBeforeSending(hooks, { ...record, status: "executing", executor });
   hooks.onProgress?.({
     phase: "executing",
     confirmed: record.confirmations.length,
@@ -619,6 +636,7 @@ async function executeSafeTx(
     hooks.persistProposal({ ...record, status: "executed", executor, executedTxHash: hash as Hex });
     return [hash, logs];
   } catch (error) {
+    if (error instanceof RunNotSavedError) throw error; // nothing was sent
     // A revert here means the exact proposal can no longer execute. Probe the
     // nonce first: an advanced nonce means a competing/rejection tx won the
     // slot, or this one landed after all. Otherwise, for quote-bearing steps,

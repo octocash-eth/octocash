@@ -17,7 +17,7 @@ export function meta() {
 
 export default function Dashboard() {
   const connectedAddresses = useConnectedAddresses();
-  const { addresses, accounts, enabledSafeCount } = useSpendableAccounts();
+  const { addresses, accounts, enabledSafeCount, safesStatus } = useSpendableAccounts();
 
   return (
     <div className="flex flex-col min-h-svh bg-linear-to-br from-background to-accent/10">
@@ -29,6 +29,7 @@ export default function Dashboard() {
             <WalletTable
               connectedAddresses={addresses}
               accounts={accounts}
+              safesStatus={safesStatus}
               // Gated on the localStorage opt-in count, not on network
               // discovery — the tabs can't vanish when the Safe API throttles.
               showSafesTab={enabledSafeCount > 0}

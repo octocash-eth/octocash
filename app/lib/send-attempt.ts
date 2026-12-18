@@ -12,7 +12,7 @@ import {
 import { gnosis } from "viem/chains";
 import { accountFor, isSmartAccount, toAccountsMap } from "./accounts";
 import { getSafeTx, type SafeServiceTx } from "./api/safe-transaction-service";
-import { SendUncertainError } from "./errors";
+import { RunNotSavedError, SendUncertainError } from "./errors";
 import { callKey } from "./paid-calls";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 import { findSafeExecution, readSafeInfo, type SafeExecution, SafeTxSupersededError, safeExecutionsIn } from "./safe";
@@ -89,17 +89,43 @@ const APPROVE_FIRST = new Set<TransactionStep["type"]>(["swap", "bridge", "shiel
 const ONE_CALL = new Set<TransactionStep["type"]>(["transfer", "claim", "gnosis-claim", "gas-topup"]);
 
 /**
+ * Whether nothing that was sent for a step can have moved its money, or still
+ * will: these are approvals that come before the only payment, or payments that
+ * all failed. `isFailed` is the proof of that, from the chain or a saved receipt.
+ */
+export function surelyNothingPaid<T extends SentEntry>(
+  step: TransactionStep,
+  { sent, open, earlier }: Pick<SendAttempt, "open" | "earlier"> & { sent: T[] },
+  isFailed: (entry: T) => boolean,
+): boolean {
+  // `open`: one more request may have gone out. `earlier`: what came before it may have paid.
+  if (sent.length === 0 || open || earlier?.length) return false;
+  if (movesMoneyBeforeLastCall(step) && !paysOnceAfterApproval(step)) return false;
+  const onlyApprovals = APPROVE_FIRST.has(step.type) && sent.every((entry) => !entry.isFinalCall);
+  return onlyApprovals || sent.every((entry) => entry.isFinalCall && isFailed(entry));
+}
+
+/** Remembers in the attempt itself that `hash` failed, so every step and copy that shares it knows. */
+export function noteReverted(attempt: SendAttempt, hash: Hex): void {
+  if (!attempt.reverted?.includes(hash)) attempt.reverted = [...(attempt.reverted ?? []), hash];
+}
+
+/**
  * Saves each wallet request of a step on the step itself, through `save`. All
  * executing members of a batch get the same attempt, since they share one
  * transaction. The steps in `state.plan` are changed in place: the executor
  * holds on to the same objects, so nothing it builds later has an older copy.
  * `item` is the gas deposit these hooks are for, and `callKeys` gives the whole
  * list of calls the step has now (see paid-calls.ts).
+ *
+ * `save` returns false when it couldn't store the state. Before a request that
+ * takes the attempt back and throws, so the wallet isn't asked; what already
+ * happened is kept either way.
  */
 export function buildAttemptHooks(
   step: TransactionStep,
   state: ConsolidationState,
-  save: () => void,
+  save: () => unknown,
   item?: number,
   callKeys?: () => string[] | undefined,
 ): AttemptHooks {
@@ -110,7 +136,7 @@ export function buildAttemptHooks(
       const inBatch = batchId !== undefined && planStep.execution?.batchId === batchId;
       if (planStep.id === step.id || (inBatch && planStep.status === "executing")) planStep.attempt = attempt;
     }
-    save();
+    return save() !== false;
   };
 
   let before: SendAttempt | undefined;
@@ -131,6 +157,9 @@ export function buildAttemptHooks(
         ];
       }
       const keys = callKeys?.();
+      // At the same nonce the new request replaces it.
+      const hadNoAnswer = current?.reported && (current.open || current.sent.length === 0);
+      const isPastUnanswered = current?.unanswered || (hadNoAnswer && !kept);
       asked = {
         ...(nonce === undefined ? {} : { nonce }),
         startedAt: kept?.startedAt ?? Date.now(),
@@ -139,14 +168,21 @@ export function buildAttemptHooks(
         ...(kept && kept.sent.length > 0 ? { open: true } : {}),
         ...(earlier && earlier.length > 0 ? { earlier } : {}),
         ...(keys && movesMoneyBeforeLastCall(step) ? { callKeys: keys } : {}),
+        ...(current?.reverted ? { reverted: current.reverted } : {}),
+        ...(isPastUnanswered ? { unanswered: true } : {}),
       };
-      write(asked);
+      if (write(asked)) return;
+      // `before` also leaves out a request at a nonce that was too low: the network refused that one.
+      write(before);
+      throw new RunNotSavedError();
     },
     onSent: (sent) => {
       const { open: _, ...attempt } = find() ?? { startedAt: Date.now(), sent: [] };
       write({ ...attempt, sent: [...attempt.sent, { ...sent, ...(item === undefined ? {} : { item }) }] });
     },
-    onNotSent: () => write(before),
+    onNotSent: () => {
+      write(before);
+    },
     onReplaced: ({ hash, mined }) => {
       const attempt = find();
       if (!attempt) return;
@@ -155,6 +191,18 @@ export function buildAttemptHooks(
         return mined ? { ...entry, hash: mined } : { ...entry, cancelled: true };
       });
       write({ ...attempt, sent });
+    },
+    onReverted: ({ hash }) => {
+      const attempt = find();
+      if (!attempt) return;
+      const noted = { ...attempt };
+      noteReverted(noted, hash);
+      try {
+        write(noted);
+      } catch (error) {
+        // The step fails right after this and is saved again then.
+        console.warn(`[execution] couldn't save that ${hash} failed`, error);
+      }
     },
   };
 }
@@ -318,9 +366,8 @@ export async function resolveAttempt(
   if (attempt.open || attempt.earlier?.length) return { kind: "uncertain" };
 
   if (sent.some((entry) => entry.isFinalCall && entry.status === "failed")) return { kind: "rerun" };
-  const onlyApprovals =
-    APPROVE_FIRST.has(step.type) && !movesMoneyBeforeLastCall(step) && sent.every((entry) => !entry.isFinalCall);
-  if (onlyApprovals && sent.at(-1)?.status !== "missing") return { kind: "rerun" };
+  const isUnpaid = surelyNothingPaid(step, { ...attempt, sent }, (entry) => entry.status === "failed");
+  if (isUnpaid && sent.at(-1)?.status !== "missing") return { kind: "rerun" };
   if (sent.some((entry) => entry.status !== "missing")) return { kind: "uncertain" };
 
   const retryHints = await hints;
@@ -363,7 +410,8 @@ async function settleProposal(
     step.status === "executing" && threshold > 1 ? { kind: "uncertain" } : { kind: "none" };
 
   const record = state.metadata?.safe?.proposals?.[batchId];
-  if (!record) return mayBePosted;
+  // Records with prices come from a version that saves a proposal before posting it: without one, none was posted.
+  if (!record) return state.prices ? { kind: "none" } : mayBePosted;
   const { chainId, safeTxHash } = record;
   const superseded = record.status === "superseded";
   const settled = (hash: Hex): SubmittedOutcome => {

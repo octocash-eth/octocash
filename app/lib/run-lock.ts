@@ -1,5 +1,6 @@
 const LOCK_NAME = "octocash:run";
-const ACTIVE_RUN_KEY = "octocash:active-run";
+/** localStorage key with the id of the active run; other tabs get a "storage" event for it. */
+export const ACTIVE_RUN_KEY = "octocash:active-run";
 
 // Whether this tab holds the lock. Without navigator.locks (older browsers) this is the whole lock, so
 // two tabs can still run at once; with it, it is what we know when query() fails.

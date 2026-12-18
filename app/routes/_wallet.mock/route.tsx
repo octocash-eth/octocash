@@ -1,7 +1,10 @@
 import { useId, useState } from "react";
 import type { Address } from "viem";
+import { RunPaused, RunProgress } from "~/components/run/run-progress";
+import { RunResult } from "~/components/run/run-result";
+import { RunReview } from "~/components/run/run-review";
 import { SiteHeader } from "~/components/site";
-import { TransactionPlanViewer } from "~/components/transaction-plan";
+import { SolidArrow } from "~/components/ui/solid-arrow";
 import type { ConsolidationState, TransactionStep } from "~/lib/types";
 import { generateMeta } from "~/utils/meta";
 
@@ -625,7 +628,7 @@ const pausedState: ConsolidationState = {
       error: {
         code: "ATTESTATION_TIMEOUT",
         title: "Bridge attestation not received within 1 minute",
-        message: "The money may be stuck in CCTPv2, use the history page to resume the transaction.",
+        message: "The money may be stuck in CCTPv2, use Resume from History to continue the transaction.",
         recoverable: true,
         timestamp: Date.now(),
       },
@@ -829,7 +832,11 @@ const mockScenarios = [
   {
     id: "happy-path",
     title: "Happy Path - Multi-Chain Consolidation",
-    description: "All steps succeed. 0.2 ETH (Polygon) + 1 USDC (Optimism) → WBTC (Ethereum)",
+    description: (
+      <>
+        All steps succeed. 0.2 ETH (Polygon) + 1 USDC (Optimism) <SolidArrow label="to" /> WBTC (Ethereum)
+      </>
+    ),
     state: happyPathState,
   },
   {
@@ -847,7 +854,11 @@ const mockScenarios = [
   {
     id: "simple-swap",
     title: "Simple Same-Chain Swap",
-    description: "Single swap on Ethereum: USDC → WBTC",
+    description: (
+      <>
+        Single swap on Ethereum: USDC <SolidArrow label="to" /> WBTC
+      </>
+    ),
     state: simpleSwapState,
   },
   {
@@ -857,6 +868,59 @@ const mockScenarios = [
     state: executingState,
   },
 ];
+
+const nothing = () => {};
+
+/** The part of the run page that shows this state. Its buttons do nothing. */
+function MockRun({ state: mock }: { state: ConsolidationState }) {
+  const state: ConsolidationState = {
+    ...mock,
+    // The scenarios only have a plan; what enters it from outside is what was selected.
+    sourceTokens: mock.plan.flatMap((step) => step.inputTokens).filter((input) => input.provenance === undefined),
+    destinationIsOwn: true,
+  };
+  switch (state.status) {
+    case "completed":
+    case "partial":
+      return <RunResult state={state} />;
+    case "executing":
+      return <RunProgress state={state} />;
+    case "paused":
+      return (
+        <RunPaused
+          state={state}
+          missingSigners={[]}
+          canSkip
+          startError={null}
+          isStarting={false}
+          isConnecting={false}
+          otherRun={null}
+          onResume={nothing}
+          onRetry={nothing}
+          onSkip={nothing}
+        />
+      );
+    default:
+      return (
+        <RunReview
+          view={{
+            phase: "review",
+            planningPhase: null,
+            planError: "",
+            planWarnings: [],
+            attemptCount: 0,
+            missingSigners: [],
+            startError: null,
+            isStarting: false,
+          }}
+          state={state}
+          otherRun={null}
+          onStart={nothing}
+          onReplan={nothing}
+        />
+      );
+  }
+}
 
 export default function MockPage() {
   const [selectedScenario, setSelectedScenario] = useState(mockScenarios[0].id);
@@ -894,10 +958,7 @@ export default function MockPage() {
         </div>
 
         {/* Transaction Plan View */}
-        <TransactionPlanViewer
-          state={currentScenario.state}
-          onComplete={(state) => console.log("Consolidation complete:", state)}
-        />
+        <MockRun state={currentScenario.state} />
 
         {/* Scenario Details */}
         <div className="mt-8 p-6 bg-white rounded-lg border border-gray-200">

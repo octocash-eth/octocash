@@ -113,6 +113,9 @@ export interface TransactionStep {
   // Input/Output
   inputTokens: [TokenAmount, ...TokenAmount[]]; // Tokens consumed by this step (minimum one)
   outputToken: TokenAmount; // Token produced (estimated pre-exec, actual post-exec)
+  // Set when the executor took out the inputs of a skipped step: what the output was planned to be with them.
+  // Only for showing that `outputToken` is too high now. Nothing that is sent depends on it.
+  uncutOutput?: bigint;
 
   // Gas estimation (populated during planning, omitted for attestation steps)
   estimatedGas?: StepGasEstimate;
@@ -180,7 +183,13 @@ export interface SendAttempt {
   // What was sent for this step before this call, when that can have moved money too (e.g. the first of two gas deposits).
   earlier?: SendAttempt["sent"];
   // The run paused because this attempt's outcome is unknown: a Retry is the user's answer and may send.
+  // Also set when the next request couldn't be saved, since then nothing about this attempt is left to ask.
   reported?: boolean;
+  // Only for what the page says; a resume always asks the chain.
+  // Hashes of this step whose receipt says that they failed, also from earlier tries.
+  reverted?: Hex[];
+  // The user chose to go past an earlier request that never gave a hash. It may have gone out too.
+  unanswered?: boolean;
 }
 
 export type StepExecution = SafeStepExecution | SmartStepExecution;
@@ -398,6 +407,7 @@ export const ERROR_CODES = {
   TIMEOUT: "TIMEOUT",
   TX_NOT_BROADCAST: "TX_NOT_BROADCAST",
   SEND_UNCERTAIN: "SEND_UNCERTAIN",
+  RUN_NOT_SAVED: "RUN_NOT_SAVED",
   ATTESTATION_TIMEOUT: "ATTESTATION_TIMEOUT",
   OMNIBRIDGE_TIMEOUT: "OMNIBRIDGE_TIMEOUT",
   GAS_TOPUP_TIMEOUT: "GAS_TOPUP_TIMEOUT",

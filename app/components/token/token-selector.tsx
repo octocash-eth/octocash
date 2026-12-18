@@ -208,6 +208,9 @@ interface TokenSelectorProps {
   searchPlaceholder?: string;
   disabled?: boolean;
   options?: ComboboxOption[];
+  /** For the button that opens it, so that a label can name it. */
+  id?: string;
+  "aria-labelledby"?: string;
 }
 
 export function TokenSelector({
@@ -218,6 +221,8 @@ export function TokenSelector({
   searchPlaceholder = "Search or paste token address",
   disabled,
   options,
+  id,
+  "aria-labelledby": labelledBy,
 }: TokenSelectorProps) {
   const publicClient = usePublicClient({ chainId });
 
@@ -451,6 +456,8 @@ export function TokenSelector({
 
   return (
     <Combobox
+      id={id}
+      aria-labelledby={labelledBy}
       disabled={disabled || !publicClient}
       options={enrichedOptions}
       value={internalValue}

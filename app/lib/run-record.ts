@@ -4,6 +4,47 @@ import { type AccountsMap, stepGasPayer, toAccountsMap } from "./accounts";
 import { deloraPriceKey } from "./api/delora";
 import type { ConsolidationState, DestinationToken, SourceToken, TokenAmount, TransactionType } from "./types";
 
+/**
+ * What is chosen on the dashboard: the one copy of it, which the fields show and the draft is made from. It stays while
+ * the person reviews the plan, so that "Back" finds it again.
+ */
+export interface DashboardForm {
+  /** Ids of the selected rows, see `getTokenId`. */
+  selection: string[];
+  /** The entered amount per row id. A selected row without one uses its whole balance. */
+  amounts: Record<string, string>;
+  /** What the person chose; the rest comes from the defaults. */
+  destination: {
+    walletAddress?: string;
+    chainId?: number;
+    tokenInfo?: { address: Address; decimals: number; symbol: string };
+  };
+  railgunBetaAccepted: boolean;
+  /** The selected tokens are in Safes. */
+  isFromSafes: boolean;
+  /** The destination is one of the enabled Safes. */
+  isToSafe: boolean;
+  /** The panel has shown `destination`; from then on only the person changes it, or it empties when not allowed. */
+  isDestinationShown?: boolean;
+  /** Why a part of the destination became empty by itself. */
+  destinationNote?: string;
+  /** The person changed the destination; before that it is the defaults. */
+  isDestinationChosen?: boolean;
+  /** The defaults in `destination` are those of Safe tokens, or of an address's tokens. */
+  destinationDefaultsFor?: "safes" | "addresses";
+  /** The connected wallets and enabled Safes when the person last changed something here. */
+  madeFor?: string;
+}
+
+export const EMPTY_FORM: DashboardForm = {
+  selection: [],
+  amounts: {},
+  destination: {},
+  railgunBetaAccepted: false,
+  isFromSafes: false,
+  isToSafe: false,
+};
+
 /** Everything needed to start a run from its own page. */
 export interface RunRequest {
   id: string;
@@ -11,6 +52,7 @@ export interface RunRequest {
   sourceTokens: SourceToken[];
   destinationToken: DestinationToken;
   accounts?: AccountsMap;
+  form?: DashboardForm;
 }
 
 /** Key for `ConsolidationState.prices`: `${chainId}:${token.toLowerCase()}`. */
@@ -31,21 +73,30 @@ function nativeCoin(chainId: number): TokenAmount {
 }
 
 /**
- * USD prices at the start of a run for the tokens involved: sources, the
- * destination, and the native coin of every chain the plan touches. Tokens
- * without a price are left out.
+ * The tokens whose prices belong to a run: sources, the destination, what the steps produce on the way (a skipped step
+ * can leave money there), and the native coin of every chain in the plan.
  */
+export function involvedTokens({
+  sourceTokens,
+  destinationToken,
+  plan,
+}: Pick<ConsolidationState, "sourceTokens" | "destinationToken" | "plan">): TokenAmount[] {
+  const tokens: TokenAmount[] = [...sourceTokens, { ...destinationToken, amount: 0n }];
+  const chainIds = new Set(tokens.map((t) => t.chainId));
+  for (const step of plan) {
+    chainIds.add(step.chainId);
+    tokens.push({ ...step.outputToken, amount: 0n });
+  }
+  return [...tokens, ...[...chainIds].map(nativeCoin)];
+}
+
+/** USD prices of the involved tokens at the start of a run. Tokens without a price are left out. */
 export function snapshotPrices(
   state: ConsolidationState,
   priceFor: (t: TokenAmount) => number | undefined,
 ): Record<string, number> {
-  const tokens: TokenAmount[] = [...state.sourceTokens, { ...state.destinationToken, amount: 0n }];
-  const chainIds = new Set<number>(tokens.map((t) => t.chainId));
-  for (const step of state.plan) chainIds.add(step.chainId);
-  for (const chainId of chainIds) tokens.push(nativeCoin(chainId));
-
   const prices: Record<string, number> = {};
-  for (const token of tokens) {
+  for (const token of involvedTokens(state)) {
     const price = priceFor(token);
     if (price !== undefined) prices[priceKey(token)] = price;
   }
@@ -71,4 +122,10 @@ export function unfinishedSigners(state: ConsolidationState): Address[] {
     if (step.execution?.via === "safe") add(step.execution.ownerAddress);
   }
   return [...signers.values()];
+}
+
+/** The wallets that still have to sign but aren't connected. */
+export function missingSigners(state: ConsolidationState, connected: readonly Address[]): Address[] {
+  const present = new Set(connected.map((address) => address.toLowerCase()));
+  return unfinishedSigners(state).filter((address) => !present.has(address.toLowerCase()));
 }

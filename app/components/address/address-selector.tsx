@@ -100,6 +100,11 @@ interface AddressSelectorProps {
   chainId?: number;
   /** Also accept pasted Railgun private addresses (0zk...). */
   allowRailgun?: boolean;
+  /** For the button that opens it, so that a label can name it. */
+  id?: string;
+  "aria-labelledby"?: string;
+  "aria-describedby"?: string;
+  "aria-invalid"?: boolean;
 }
 
 export function AddressSelector({
@@ -111,6 +116,10 @@ export function AddressSelector({
   disabled,
   chainId,
   allowRailgun = false,
+  id,
+  "aria-labelledby": labelledBy,
+  "aria-describedby": describedBy,
+  "aria-invalid": isInvalid,
 }: AddressSelectorProps) {
   // For ENS resolution
   const mainnetPublicClient = usePublicClient({
@@ -220,9 +229,17 @@ export function AddressSelector({
     [chainId],
   );
 
+  // Every change and every new value makes an answer that is still on its way worthless: the field holds something else
+  // by the time it comes.
+  const changes = React.useRef(0);
+  React.useEffect(() => {
+    changes.current++;
+  }, [value]);
+
   // Single-path change handler that orchestrates resolution and updates
   const handleAddressChange = React.useCallback(
     async (newValue: string) => {
+      const change = ++changes.current;
       // Check if this is selecting an existing option (exact match before resolution)
       const isExistingOption = enrichedOptions.some((o) => o.value === newValue);
 
@@ -235,7 +252,7 @@ export function AddressSelector({
 
       // Adding a new option - resolve and check for duplicates
       const formatted = await resolveToFormattedValue(newValue);
-      if (!formatted) return;
+      if (!formatted || change !== changes.current) return;
 
       // Check if the resolved address already exists in the options
       const parsed = parseAddressValue(formatted);
@@ -271,6 +288,10 @@ export function AddressSelector({
 
   return (
     <Combobox
+      id={id}
+      aria-labelledby={labelledBy}
+      aria-describedby={describedBy}
+      aria-invalid={isInvalid}
       disabled={disabled || !mainnetPublicClient}
       options={enrichedOptions}
       value={internalValue}

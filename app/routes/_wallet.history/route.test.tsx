@@ -11,12 +11,14 @@ vi.mock("react-router", () => ({
   useLocation: () => ({ pathname: "/wallet/history" }),
 }));
 
+const active = vi.hoisted(() => ({ run: null as { id: string } | null }));
+vi.mock("~/context/run-provider", () => ({ useActiveRun: () => active.run }));
+
 // Mock hooks
 const mockRemoveConsolidation = vi.fn();
 const mockClearAll = vi.fn();
 const mockSaveConsolidation = vi.fn();
 const mockGetConsolidation = vi.fn();
-const mockGetIncompleteConsolidations = vi.fn();
 
 vi.mock("~/hooks/use-consolidation-records", () => ({
   useConsolidationRecords: vi.fn(() => ({
@@ -25,7 +27,6 @@ vi.mock("~/hooks/use-consolidation-records", () => ({
     clearAll: mockClearAll,
     saveConsolidation: mockSaveConsolidation,
     getConsolidation: mockGetConsolidation,
-    getIncompleteConsolidations: mockGetIncompleteConsolidations,
   })),
 }));
 
@@ -41,10 +42,8 @@ vi.mock("~/components/consolidation-tokens-summary", () => ({
 }));
 
 vi.mock("~/components/transaction-plan/transaction-plan-viewer", () => ({
-  TransactionPlanViewer: ({ state, showActions }: { state: ConsolidationState; showActions: boolean }) => (
-    <div data-testid="transaction-plan-viewer" data-show-actions={showActions}>
-      {state.id}
-    </div>
+  TransactionPlanViewer: ({ state }: { state: ConsolidationState }) => (
+    <div data-testid="transaction-plan-viewer">{state.id}</div>
   ),
 }));
 
@@ -55,16 +54,21 @@ vi.mock("~/components/ui/button", () => ({
     onClick,
     variant,
     size,
+    asChild,
   }: {
     children: React.ReactNode;
     onClick?: () => void;
     variant?: string;
     size?: string;
-  }) => (
-    <button onClick={onClick} data-variant={variant} data-size={size} type="button">
-      {children}
-    </button>
-  ),
+    asChild?: boolean;
+  }) =>
+    asChild ? (
+      children
+    ) : (
+      <button onClick={onClick} data-variant={variant} data-size={size} type="button">
+        {children}
+      </button>
+    ),
 }));
 
 vi.mock("~/components/ui/card", () => ({
@@ -134,7 +138,6 @@ function createMockHookReturn(consolidations: ConsolidationState[]) {
     clearAll: mockClearAll,
     saveConsolidation: mockSaveConsolidation,
     getConsolidation: mockGetConsolidation,
-    getIncompleteConsolidations: mockGetIncompleteConsolidations,
   };
 }
 
@@ -462,7 +465,6 @@ describe("ConsolidationCard - Expand/Collapse", () => {
 
     const viewer = await screen.findByTestId("transaction-plan-viewer");
     expect(viewer).toHaveTextContent("test-456");
-    expect(viewer).toHaveAttribute("data-show-actions", "false");
   });
 });
 
@@ -659,5 +661,33 @@ describe("Multiple consolidations", () => {
     expect(screen.getByText(/ID: first-consolidation/)).toBeInTheDocument();
     expect(screen.getByText(/ID: second-consolidation/)).toBeInTheDocument();
     expect(screen.getByText(/ID: third-consolidation/)).toBeInTheDocument();
+  });
+});
+
+describe("going on with a run", () => {
+  const show = async (status: ConsolidationState["status"]) => {
+    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
+    vi.mocked(useConsolidationRecords).mockReturnValue(
+      createMockHookReturn([createMockConsolidation({ id: "run 1", status })]),
+    );
+    return render(<History />);
+  };
+
+  test.each(["executing", "paused", "ready"] as const)("a record that is %s links to its page", async (status) => {
+    await show(status);
+    expect(screen.getByRole("link", { name: "Resume" })).toHaveAttribute("href", "/run?id=run%201");
+  });
+
+  test.each(["completed", "partial"] as const)("a record that is %s has nothing to resume", async (status) => {
+    await show(status);
+    expect(screen.queryByRole("link", { name: "Resume" })).not.toBeInTheDocument();
+  });
+
+  test("a run that is going on now can be viewed, not resumed", async () => {
+    active.run = { id: "run 1" };
+    await show("executing");
+    expect(screen.getByRole("link", { name: "View" })).toHaveAttribute("href", "/run?id=run%201");
+    expect(screen.queryByRole("link", { name: "Resume" })).not.toBeInTheDocument();
+    active.run = null;
   });
 });

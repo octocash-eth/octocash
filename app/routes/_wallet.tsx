@@ -1,6 +1,8 @@
 import { Outlet } from "react-router";
+import { RunBar } from "~/components/run/run-bar";
 import { SupportWidget } from "~/components/site/support-widget";
 import { CurrencyProvider } from "~/context/currency-provider";
+import { RunProvider } from "~/context/run-provider";
 import { TokenPriceProvider } from "~/context/token-price-provider";
 import { WalletProvider } from "~/context/wallet-provider";
 
@@ -13,7 +15,10 @@ export default function WalletLayout() {
     <WalletProvider>
       <TokenPriceProvider>
         <CurrencyProvider>
-          <Outlet />
+          <RunProvider>
+            <Outlet />
+            <RunBar />
+          </RunProvider>
           <SupportWidget />
         </CurrencyProvider>
       </TokenPriceProvider>

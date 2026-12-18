@@ -84,6 +84,12 @@ export function useWalletTokens({ addresses, accounts }: { addresses: readonly A
   // spent, so a swap's output shows up on the next refresh without Zerion.
   const { consolidations } = useConsolidationRecords();
 
+  // What was read before a run changed something is old at once. This matters on mounting: a run can go on and end while
+  // no dashboard is there to refresh.
+  const lastRunAt = Math.max(0, ...consolidations.map((run) => run.updatedAt ?? 0));
+  const balanceStaleTime = ({ state }: { state: { dataUpdatedAt: number } }) =>
+    state.dataUpdatedAt <= lastRunAt ? 0 : 30_000;
+
   const extraSources: TokenRef[] = [
     ...STAKED_TOKEN_REFS,
     ...discoveryQueries.flatMap((q) => q.data ?? []),
@@ -101,7 +107,7 @@ export function useWalletTokens({ addresses, accounts }: { addresses: readonly A
         queryFn: () =>
           fetchTokenBalances(chainId, addresses, catalog.data ? catalogTokenRefs(chainId, catalog.data) : []),
         enabled: addresses.length > 0 && catalog.isSuccess,
-        staleTime: 30_000,
+        staleTime: balanceStaleTime,
       };
     }),
   });
@@ -123,7 +129,7 @@ export function useWalletTokens({ addresses, accounts }: { addresses: readonly A
         queryFn: () => fetchTokenBalances(chainId, addresses, refs),
         // Wait for the catalog to settle so catalog tokens aren't scanned twice.
         enabled: addresses.length > 0 && !catalog.isPending && refs.length > 0,
-        staleTime: 30_000,
+        staleTime: balanceStaleTime,
       };
     }),
   });

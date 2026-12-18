@@ -1,5 +1,11 @@
 import { describe, expect, test } from "vitest";
-import { attestationStageMessage, refuelStageMessage } from "./step-progress";
+import {
+  attestationStageMessage,
+  omnibridgeStageMessage,
+  refuelStageMessage,
+  safeStageMessage,
+  smartStageMessage,
+} from "./step-progress";
 
 const refuel = (fromChainId: number, toChainId: number, delivered: boolean) => ({
   fromChainId,
@@ -32,14 +38,23 @@ describe("refuelStageMessage", () => {
   });
 });
 
-describe("attestationStageMessage", () => {
-  test("single source → no count", () => {
-    expect(attestationStageMessage(0, 1)).toBe("Waiting for Circle attestation…");
-    expect(attestationStageMessage(1, 1)).toBe("Waiting for Circle attestation…");
+describe("the other stages", () => {
+  test("labels have no counters", () => expect(attestationStageMessage()).toBe("Waiting for Circle attestation…"));
+
+  test("the Omnibridge, in both directions", () => {
+    expect(omnibridgeStageMessage("exit")).toBe("Waiting for Omnibridge signatures…");
+    expect(omnibridgeStageMessage("enter")).toBe("Waiting for delivery on Gnosis…");
   });
 
-  test("multi source → X/N count", () => {
-    expect(attestationStageMessage(0, 3)).toBe("Attestations received 0/3");
-    expect(attestationStageMessage(2, 3)).toBe("Attestations received 2/3");
+  test("a smart wallet that is asked several times", () => {
+    expect(smartStageMessage("sending")).toBe("Approve the batch in your smart wallet…");
+    expect(smartStageMessage("confirming")).toBe("Waiting for the wallet to confirm…");
+  });
+
+  test("a Safe says how many owners have signed, because that tells who you are waiting for", () => {
+    expect(safeStageMessage("signing", 0, 2)).toBe("Sign the Safe transaction in your wallet…");
+    expect(safeStageMessage("proposed", 1, 2)).toBe("1 of 2 owners have signed");
+    expect(safeStageMessage("confirmations", 2, 3)).toBe("2 of 3 owners have signed");
+    expect(safeStageMessage("executing", 2, 2)).toBe("Executing the Safe transaction…");
   });
 });

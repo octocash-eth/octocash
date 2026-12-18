@@ -2,7 +2,7 @@
  * Structured progress reporting for the planning pipeline — the planning-side
  * sibling of step-progress.ts (which phrases execution-side stage lines).
  * `planConsolidation` emits a coarse phase as it enters each network-bound
- * stage; the confirm-plan loader renders it as a single live status line.
+ * stage; the planning loader renders it as a single live status line.
  */
 
 export type PlanningPhase =
@@ -26,7 +26,7 @@ const PHASE_LABELS: Record<PlanningPhase, string> = {
   "gas-topups": "Planning gas top-ups",
 };
 
-/** Single status line for the confirm-plan loader. */
+/** Single status line while a plan is made, on the review page. */
 export function planningStageMessage(phase?: PlanningPhase | null): string {
   if (!phase) return "Preparing your plan…";
   return `${PHASE_LABELS[phase]}…`;

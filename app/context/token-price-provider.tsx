@@ -209,7 +209,7 @@ export function usePrice(
 /**
  * Subscribe to a batch of tokens. Registers all of them on mount and
  * releases them on unmount. Intended for places that already iterate over an
- * array (the wallet table, the consolidation modal).
+ * array (the wallet table, a run being planned).
  *
  * Does NOT subscribe to price updates — pair with {@link usePriceMap} or
  * {@link usePrice} on individual cells to actually render values.

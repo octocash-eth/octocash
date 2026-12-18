@@ -16,7 +16,7 @@ interface BalanceSidebarProps extends TokenPricing {
   onClear: () => void;
   /** The button under the selection. */
   action: ReactNode;
-  /** Replaces the pies. */
+  /** Replaces the pies, in the same card as the selection, which then only shows how many and Clear. */
   children?: ReactNode;
 }
 
@@ -45,16 +45,17 @@ export function BalanceSidebar({
             totalUsd={isLoading ? undefined : total.usd}
             onClear={onClear}
             action={action}
+            isCompact={children !== undefined}
           />
+          {children}
         </div>
       </div>
-      {children ??
-        ((isLoading || total.usd > 0) && (
-          <div className="rounded-xl border bg-card px-5 pt-3.5 pb-1.5 text-card-foreground">
-            <h2 className="mb-3 font-semibold">Breakdown</h2>
-            <Breakdown tokens={tokens} usdOf={usdOf} isLoading={isLoading} />
-          </div>
-        ))}
+      {children === undefined && (isLoading || total.usd > 0) && (
+        <div className="rounded-xl border bg-card px-5 pt-3.5 pb-1.5 text-card-foreground">
+          <h2 className="mb-3 font-semibold">Breakdown</h2>
+          <Breakdown tokens={tokens} usdOf={usdOf} isLoading={isLoading} />
+        </div>
+      )}
     </aside>
   );
 }

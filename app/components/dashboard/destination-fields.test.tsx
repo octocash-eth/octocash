@@ -4,8 +4,8 @@ import userEvent from "@testing-library/user-event";
 import type { Address } from "viem";
 import { getAddress } from "viem";
 import { beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
-import type { DestinationSelection } from "./select-destination-stage";
-import { SelectDestinationStage } from "./select-destination-stage";
+import type { DestinationSelection } from "./destination-fields";
+import { DestinationFields } from "./destination-fields";
 
 // Mock ResizeObserver for Radix UI components
 beforeAll(() => {
@@ -207,7 +207,7 @@ function renderWithQueryClient(ui: React.ReactElement) {
   };
 }
 
-describe("SelectDestinationStage", () => {
+describe("DestinationFields", () => {
   const mockOnChange = vi.fn();
 
   beforeEach(() => {
@@ -217,16 +217,16 @@ describe("SelectDestinationStage", () => {
   describe("initial rendering", () => {
     test("renders all form fields", () => {
       const value: DestinationSelection = {};
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
-      expect(screen.getByText("Destination Wallet")).toBeInTheDocument();
-      expect(screen.getByText("Destination Chain")).toBeInTheDocument();
-      expect(screen.getByText("Destination Token")).toBeInTheDocument();
+      expect(screen.getByText("Send to")).toBeInTheDocument();
+      expect(screen.getByText("Chain")).toBeInTheDocument();
+      expect(screen.getByText("Token")).toBeInTheDocument();
     });
 
     test("renders AddressSelector with account addresses", () => {
       const value: DestinationSelection = {};
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const addressSelector = screen.getByTestId("address-selector");
       expect(addressSelector).toBeInTheDocument();
@@ -238,7 +238,7 @@ describe("SelectDestinationStage", () => {
 
     test("renders chain selector with supported chains", () => {
       const value: DestinationSelection = {};
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       // Should render all supported chains
       expect(screen.getByTestId("select-item-1")).toBeInTheDocument();
@@ -250,7 +250,7 @@ describe("SelectDestinationStage", () => {
 
     test("token selector is disabled when no chain is selected", () => {
       const value: DestinationSelection = {};
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const tokenSelector = screen.getByTestId("token-selector");
       expect(tokenSelector).toHaveAttribute("data-disabled", "true");
@@ -259,7 +259,7 @@ describe("SelectDestinationStage", () => {
 
   describe("wallet address selection", () => {
     test("calls onChange with valid wallet address", async () => {
-      const { user } = renderWithQueryClient(<SelectDestinationStage value={{}} onChange={mockOnChange} />);
+      const { user } = renderWithQueryClient(<DestinationFields value={{}} onChange={mockOnChange} />);
 
       const addressSelect = screen.getByTestId("address-selector-select");
       const testAddress = "0x1234567890123456789012345678901234567890";
@@ -273,7 +273,7 @@ describe("SelectDestinationStage", () => {
 
     test("calls onChange with undefined for empty address", async () => {
       const { user } = renderWithQueryClient(
-        <SelectDestinationStage
+        <DestinationFields
           value={{
             walletAddress: "0x1234567890123456789012345678901234567890" as Address,
           }}
@@ -294,7 +294,7 @@ describe("SelectDestinationStage", () => {
       const value: DestinationSelection = {
         walletAddress: testAddress,
       };
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const addressSelect = screen.getByTestId("address-selector-select");
       expect(addressSelect).toHaveValue(testAddress);
@@ -304,7 +304,7 @@ describe("SelectDestinationStage", () => {
       const value: DestinationSelection = {
         chainId: 1,
       };
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const addressSelector = screen.getByTestId("address-selector");
       expect(addressSelector).toHaveAttribute("data-chain-id", "1");
@@ -314,7 +314,7 @@ describe("SelectDestinationStage", () => {
   describe("chain selection", () => {
     test("calls onChange with selected chain and clears token info", async () => {
       const { user } = renderWithQueryClient(
-        <SelectDestinationStage
+        <DestinationFields
           value={{
             tokenInfo: {
               address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address,
@@ -339,7 +339,7 @@ describe("SelectDestinationStage", () => {
       const value: DestinationSelection = {
         chainId: 1,
       };
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const chainSelect = screen.getByTestId("chain-selector-select");
       expect(chainSelect).toHaveValue("1");
@@ -349,7 +349,7 @@ describe("SelectDestinationStage", () => {
       const value: DestinationSelection = {
         chainId: 1,
       };
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const tokenSelector = screen.getByTestId("token-selector");
       expect(tokenSelector).toHaveAttribute("data-disabled", "false");
@@ -357,7 +357,7 @@ describe("SelectDestinationStage", () => {
 
     test("renders chain icons for each chain option", () => {
       const value: DestinationSelection = {};
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       // Chain icons should be rendered within select items
       const chainIcons = screen.getAllByTestId("chain-icon");
@@ -368,7 +368,7 @@ describe("SelectDestinationStage", () => {
   describe("token selection", () => {
     test("calls onChange with token info", async () => {
       const { user } = renderWithQueryClient(
-        <SelectDestinationStage
+        <DestinationFields
           value={{
             chainId: 1,
           }}
@@ -400,7 +400,7 @@ describe("SelectDestinationStage", () => {
           symbol: "USDC",
         },
       };
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const tokenSelect = screen.getByTestId("token-selector-select");
       expect(tokenSelect).toHaveValue(tokenAddress);
@@ -410,7 +410,7 @@ describe("SelectDestinationStage", () => {
       const value: DestinationSelection = {
         chainId: 8453,
       };
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const tokenSelector = screen.getByTestId("token-selector");
       expect(tokenSelector).toHaveAttribute("data-chain-id", "8453");
@@ -420,7 +420,7 @@ describe("SelectDestinationStage", () => {
       const value: DestinationSelection = {
         chainId: 1,
       };
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const tokenSelect = screen.getByTestId("token-selector-select");
       expect(tokenSelect).toHaveValue("");
@@ -436,7 +436,7 @@ describe("SelectDestinationStage", () => {
         chainId: 1,
       };
 
-      const { rerender } = renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      const { rerender } = renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       // Initial render should call getDefaultTokenOptions
       expect(getDefaultTokenOptions).toHaveBeenCalledWith(1);
@@ -455,7 +455,7 @@ describe("SelectDestinationStage", () => {
             })
           }
         >
-          <SelectDestinationStage value={value} onChange={mockOnChange} />
+          <DestinationFields value={value} onChange={mockOnChange} />
         </QueryClientProvider>,
       );
 
@@ -481,7 +481,7 @@ describe("SelectDestinationStage", () => {
 
       const { rerender } = render(
         <QueryClientProvider client={queryClient}>
-          <SelectDestinationStage value={value1} onChange={mockOnChange} />
+          <DestinationFields value={value1} onChange={mockOnChange} />
         </QueryClientProvider>,
       );
 
@@ -495,7 +495,7 @@ describe("SelectDestinationStage", () => {
 
       rerender(
         <QueryClientProvider client={queryClient}>
-          <SelectDestinationStage value={value2} onChange={mockOnChange} />
+          <DestinationFields value={value2} onChange={mockOnChange} />
         </QueryClientProvider>,
       );
 
@@ -506,7 +506,7 @@ describe("SelectDestinationStage", () => {
 
     test("returns empty array when no chainId is selected", () => {
       const value: DestinationSelection = {};
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const tokenSelector = screen.getByTestId("token-selector");
       expect(tokenSelector).toBeInTheDocument();
@@ -522,9 +522,7 @@ describe("SelectDestinationStage", () => {
         mockOnChange(newValue);
       };
 
-      const { rerender } = renderWithQueryClient(
-        <SelectDestinationStage value={currentValue} onChange={handleChange} />,
-      );
+      const { rerender } = renderWithQueryClient(<DestinationFields value={currentValue} onChange={handleChange} />);
 
       const user = userEvent.setup();
 
@@ -550,7 +548,7 @@ describe("SelectDestinationStage", () => {
             })
           }
         >
-          <SelectDestinationStage value={currentValue} onChange={handleChange} />
+          <DestinationFields value={currentValue} onChange={handleChange} />
         </QueryClientProvider>,
       );
 
@@ -577,7 +575,7 @@ describe("SelectDestinationStage", () => {
             })
           }
         >
-          <SelectDestinationStage value={currentValue} onChange={handleChange} />
+          <DestinationFields value={currentValue} onChange={handleChange} />
         </QueryClientProvider>,
       );
 
@@ -599,7 +597,7 @@ describe("SelectDestinationStage", () => {
 
     test("changing chain resets token selection", async () => {
       const { user } = renderWithQueryClient(
-        <SelectDestinationStage
+        <DestinationFields
           value={{
             chainId: 1,
             tokenInfo: {
@@ -632,7 +630,7 @@ describe("SelectDestinationStage", () => {
       } as unknown as ReturnType<typeof useAccount>);
 
       const value: DestinationSelection = {};
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       expect(screen.getByTestId("address-selector")).toBeInTheDocument();
     });
@@ -645,14 +643,14 @@ describe("SelectDestinationStage", () => {
       } as unknown as ReturnType<typeof useAccount>);
 
       const value: DestinationSelection = {};
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       expect(screen.getByTestId("address-selector")).toBeInTheDocument();
     });
 
     test("handles no initial chainId selection", () => {
       const value: DestinationSelection = {};
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const chainSelect = screen.getByTestId("chain-selector-select");
       // When no chainId is set, the select should show the empty value or first option
@@ -665,7 +663,7 @@ describe("SelectDestinationStage", () => {
 
     test("uses default chainId of 1 for token selector when chainId is undefined", () => {
       const value: DestinationSelection = {};
-      renderWithQueryClient(<SelectDestinationStage value={value} onChange={mockOnChange} />);
+      renderWithQueryClient(<DestinationFields value={value} onChange={mockOnChange} />);
 
       const tokenSelector = screen.getByTestId("token-selector");
       expect(tokenSelector).toHaveAttribute("data-chain-id", "1");

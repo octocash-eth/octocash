@@ -29,13 +29,17 @@ export const ERROR_MESSAGES: Record<ErrorCode, [string, string]> = {
     "We can't tell if this was sent",
     "Check your wallet's activity. If the request is still open in your wallet, reject it first.",
   ],
+  [ERROR_CODES.RUN_NOT_SAVED]: [
+    "We couldn't save this run",
+    "Your browser's storage is full, so nothing was sent. Delete old runs in History, then try again.",
+  ],
   [ERROR_CODES.ATTESTATION_TIMEOUT]: [
     "Bridge attestation not received within 20 minutes",
-    "The money may be stuck in CCTPv2, use the history page to resume the transaction.",
+    "The money may be stuck in CCTPv2, use Resume from History to continue the transaction.",
   ],
   [ERROR_CODES.OMNIBRIDGE_TIMEOUT]: [
     "Omnibridge transfer not confirmed in time",
-    "The bridge may still be processing. Retry to keep waiting, or use the history page to resume.",
+    "The bridge may still be processing. Retry to keep waiting, or use Resume from History.",
   ],
   [ERROR_CODES.GAS_TOPUP_TIMEOUT]: [
     "Gas delivery timed out",
@@ -89,6 +93,17 @@ export class SendUncertainError extends Error {
 }
 
 /**
+ * What was about to be sent couldn't be saved, so it wasn't sent: a reload would
+ * have forgotten about it. Mapped by name, like {@link SendUncertainError}.
+ */
+export class RunNotSavedError extends Error {
+  override name = "RunNotSavedError";
+  constructor() {
+    super("The run couldn't be stored, so nothing was sent");
+  }
+}
+
+/**
  * Whether the user said no in the wallet, which proves nothing was sent. Looks
  * through the causes, since viem wraps what the wallet answered.
  */
@@ -101,6 +116,10 @@ export function isUserRejection(error: unknown): boolean {
   }
   return false;
 }
+
+/** The text of RUN_NOT_SAVED when the saved runs are there but can't be read: then storage isn't full. */
+export const RUNS_UNREADABLE =
+  "Your saved runs couldn't be read, so nothing was sent. Check that your browser lets this site store data, then try again.";
 
 /**
  * Get user-friendly error message from error code
@@ -145,6 +164,8 @@ export function createTransactionError(
     code = ERROR_CODES.INSUFFICIENT_INPUT_BALANCE;
   } else if (errName === "SendUncertainError" || error instanceof SendUncertainError) {
     code = ERROR_CODES.SEND_UNCERTAIN;
+  } else if (errName === "RunNotSavedError") {
+    code = ERROR_CODES.RUN_NOT_SAVED;
   } else if (errName === "TransactionNotBroadcastError") {
     code = ERROR_CODES.TX_NOT_BROADCAST;
   } else if (messageIncludes("USER_REJECTED") || messageIncludes("user rejected")) {

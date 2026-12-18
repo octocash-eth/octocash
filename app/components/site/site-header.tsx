@@ -102,7 +102,7 @@ function Links({
 
 export function SiteHeader() {
   const location = useLocation();
-  const isAppPage = location.pathname.startsWith("/dashboard") || location.pathname.startsWith("/history");
+  const isAppPage = ["/dashboard", "/history", "/run"].some((path) => location.pathname.startsWith(path));
   const NAV = isAppPage ? APP_NAV : HOME_NAV;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const mobileMenuId = useId();

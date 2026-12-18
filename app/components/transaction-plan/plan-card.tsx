@@ -1,9 +1,10 @@
 import { Check, Circle, ExternalLink, Forward, Fuel, Loader2, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import type { Address } from "viem";
 import { formatUnits, zeroAddress } from "viem";
 import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
 import { TokenDisplayAmount, TokenDisplayIcon, TokenDisplayRoot, TokenDisplaySymbol } from "~/components/token";
+import { SolidArrow } from "~/components/ui/solid-arrow";
 import { Tooltip, TooltipContent, TooltipTrigger } from "~/components/ui/tooltip";
 import { useFormatFiat } from "~/context/currency-provider";
 import { usePrice } from "~/context/token-price-provider";
@@ -161,19 +162,37 @@ const VENUE_NAMES: Record<Venue, string> = {
 };
 
 /** Distinct venues across a route step's legs, in first-seen order. */
-function routeVenueLabel(step: TransactionStep): string {
+function routeVenues(step: TransactionStep): Venue[] {
   const venues = new Set<Venue>();
   for (const leg of step.route?.legs ?? []) for (const hop of leg.route.hops) venues.add(hop.venue);
-  return [...venues].map((v) => VENUE_NAMES[v]).join(" → ");
+  return [...venues];
 }
 
-function providerLabel(step: TransactionStep): string | null {
-  if (step.type === "swap") return "via Delora";
-  if (step.type === "route") {
-    const venues = routeVenueLabel(step);
-    return venues ? `via Octocash route (${venues})` : "via Octocash route";
-  }
-  return null;
+function ProviderLabel({ step }: { step: TransactionStep }) {
+  const venues = step.type === "route" ? routeVenues(step) : [];
+  return (
+    <span className="text-xs text-muted-foreground">
+      {step.type === "swap" ? "via Delora" : "via Octocash route"}
+      {venues.length > 0 && " ("}
+      {venues.map((venue, index) => (
+        <Fragment key={venue}>
+          {index > 0 && <Arrow />}
+          {VENUE_NAMES[venue]}
+        </Fragment>
+      ))}
+      {venues.length > 0 && ")"}
+    </span>
+  );
+}
+
+/** From → to, with the spaces around it. */
+function Arrow() {
+  return (
+    <>
+      {" "}
+      <SolidArrow className="size-2.5 text-muted-foreground" label="to" />{" "}
+    </>
+  );
 }
 
 function ActionContent({ step, result }: { step: TransactionStep; result?: StepResult }) {
@@ -184,7 +203,6 @@ function ActionContent({ step, result }: { step: TransactionStep; result?: StepR
   switch (step.type) {
     case "route":
     case "swap": {
-      const provider = providerLabel(step);
       const outputToken = result?.actualOutput ?? step.outputToken;
       const inputWallets = [...new Set(step.inputTokens.map((t) => t.walletAddress))];
 
@@ -199,7 +217,7 @@ function ActionContent({ step, result }: { step: TransactionStep; result?: StepR
           ))}
           {!inputWallets.includes(output.walletAddress) && (
             <>
-              {" → "}
+              <Arrow />
               <AddressInline address={output.walletAddress} />
             </>
           )}
@@ -235,18 +253,18 @@ function ActionContent({ step, result }: { step: TransactionStep; result?: StepR
             <TokenAmountInlineFor token={step.outputToken} amount={result?.actualOutput?.amount} />{" "}
             <span className="text-muted-foreground">from</span> <ChainBadge chainId={step.chainId} name={chainName} />{" "}
             <span className="text-muted-foreground">to</span> <ChainBadge chainId={burnDestChainId} name={destChain} />{" "}
-            {provider && <span className="text-xs text-muted-foreground">{provider}</span>}{" "}
-            {walletsLabel(step.outputToken)}
+            <ProviderLabel step={step} /> {walletsLabel(step.outputToken)}
           </>
         );
       }
 
       return (
         <>
-          <span className="text-foreground">{isPast ? "Swapped" : isExecuting ? "Swapping" : "Swap"}</span> {inputs}{" "}
-          <span className="text-muted-foreground">→</span> <TokenAmountInlineFor token={outputToken} />{" "}
-          <span className="text-muted-foreground">on</span> <ChainBadge chainId={step.chainId} name={chainName} />{" "}
-          {provider && <span className="text-xs text-muted-foreground">{provider}</span>} {walletsLabel(outputToken)}
+          <span className="text-foreground">{isPast ? "Swapped" : isExecuting ? "Swapping" : "Swap"}</span> {inputs}
+          <Arrow />
+          <TokenAmountInlineFor token={outputToken} /> <span className="text-muted-foreground">on</span>{" "}
+          <ChainBadge chainId={step.chainId} name={chainName} /> <ProviderLabel step={step} />{" "}
+          {walletsLabel(outputToken)}
         </>
       );
     }
@@ -271,7 +289,7 @@ function ActionContent({ step, result }: { step: TransactionStep; result?: StepR
             (<AddressInline address={inputToken.walletAddress} />
             {inputToken.walletAddress !== step.outputToken.walletAddress && (
               <>
-                {" → "}
+                <Arrow />
                 <AddressInline address={step.outputToken.walletAddress} />
               </>
             )}
@@ -322,7 +340,8 @@ function ActionContent({ step, result }: { step: TransactionStep; result?: StepR
           <TokenAmountInlineFor token={inputToken} amount={totalAmount} />{" "}
           <span className="text-muted-foreground">on</span> <ChainBadge chainId={step.chainId} name={chainName} />{" "}
           <span className="text-xs text-muted-foreground/80 inline-flex items-center gap-1">
-            (<AddressInline address={inputToken.walletAddress} /> →{" "}
+            (<AddressInline address={inputToken.walletAddress} />
+            <Arrow />
             <AddressInline address={outputToken.walletAddress} />)
           </span>
         </>
@@ -335,15 +354,16 @@ function ActionContent({ step, result }: { step: TransactionStep; result?: StepR
       return (
         <>
           <span className="text-foreground">{isPast ? "Shielded" : isExecuting ? "Shielding" : "Shield"}</span>{" "}
-          <TokenAmountInlineFor token={inputToken} amount={totalAmount} />{" "}
-          <span className="text-muted-foreground">→</span> <TokenAmountInlineFor token={outputToken} />{" "}
-          <span className="text-muted-foreground">into</span>{" "}
+          <TokenAmountInlineFor token={inputToken} amount={totalAmount} />
+          <Arrow />
+          <TokenAmountInlineFor token={outputToken} /> <span className="text-muted-foreground">into</span>{" "}
           <span className="inline-flex items-center gap-1">
             <img src="/other-icons/railgun.svg" alt="Railgun" className="size-3 inline-block" /> Railgun
           </span>{" "}
           <span className="text-muted-foreground">on</span> <ChainBadge chainId={step.chainId} name={chainName} />{" "}
           <span className="text-xs text-muted-foreground/80 inline-flex items-center gap-1">
-            (<AddressInline address={inputToken.walletAddress} /> →{" "}
+            (<AddressInline address={inputToken.walletAddress} />
+            <Arrow />
             {step.railgunAddress ? <AddressInline address={step.railgunAddress} /> : "Railgun"})
           </span>
         </>
@@ -360,7 +380,8 @@ function ActionContent({ step, result }: { step: TransactionStep; result?: StepR
             {isPast ? "Topped up gas with" : isExecuting ? "Topping up gas with" : "Top up gas with"}
           </span>{" "}
           <TokenAmountInlineFor token={inputToken} /> <span className="text-muted-foreground">from</span>{" "}
-          <ChainBadge chainId={step.chainId} name={chainName} /> <span className="text-muted-foreground">→</span>{" "}
+          <ChainBadge chainId={step.chainId} name={chainName} />
+          <Arrow />
           {destChainIds.map((cId, i) => {
             const cName = chains[cId as keyof typeof chains]?.name || `Chain ${cId}`;
             return (
@@ -376,7 +397,8 @@ function ActionContent({ step, result }: { step: TransactionStep; result?: StepR
               <AddressInline address={inputToken.walletAddress} />
             ) : (
               <>
-                <AddressInline address={inputToken.walletAddress} /> →{" "}
+                <AddressInline address={inputToken.walletAddress} />
+                <Arrow />
                 {destAddresses.map((addr, i) => (
                   <span key={addr}>
                     {i > 0 && " + "}

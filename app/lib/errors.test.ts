@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createTransactionError, ERROR_MESSAGES, getErrorMessage, SendUncertainError } from "./errors";
+import {
+  createTransactionError,
+  ERROR_MESSAGES,
+  getErrorMessage,
+  RunNotSavedError,
+  SendUncertainError,
+} from "./errors";
 import { RouteLegConflictError } from "./routing/route-calls";
 import { ERROR_CODES, type ErrorCode } from "./types";
 
@@ -60,7 +66,7 @@ describe("errors", () => {
     it("should return correct message for ATTESTATION_TIMEOUT", () => {
       const [title, message] = getErrorMessage(ERROR_CODES.ATTESTATION_TIMEOUT);
       expect(title).toBe("Bridge attestation not received within 20 minutes");
-      expect(message).toBe("The money may be stuck in CCTPv2, use the history page to resume the transaction.");
+      expect(message).toBe("The money may be stuck in CCTPv2, use Resume from History to continue the transaction.");
     });
 
     it("should return correct message for PLANNING_ERROR", () => {
@@ -494,5 +500,16 @@ describe("SendUncertainError", () => {
   it("maps by name even when the message looks like another error", () => {
     const error = createTransactionError(new SendUncertainError("user rejected the network timeout"));
     expect(error.code).toBe(ERROR_CODES.SEND_UNCERTAIN);
+  });
+});
+
+describe("RunNotSavedError", () => {
+  it("maps to RUN_NOT_SAVED and is recoverable", () => {
+    expect(createTransactionError(new RunNotSavedError())).toMatchObject({
+      code: ERROR_CODES.RUN_NOT_SAVED,
+      recoverable: true,
+      title: "We couldn't save this run",
+      message: "Your browser's storage is full, so nothing was sent. Delete old runs in History, then try again.",
+    });
   });
 });

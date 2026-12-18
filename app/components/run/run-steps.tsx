@@ -1,0 +1,263 @@
+import { Check, Circle, CirclePause, ExternalLink, Forward, Loader2, TriangleAlert, X } from "lucide-react";
+import { type ComponentType, Fragment, type ReactNode, useEffect, useState } from "react";
+import { ChainIcon } from "~/components/chain/chain-icon";
+import { TokenIcon } from "~/components/token";
+import { useFormatFiat } from "~/context/currency-provider";
+import { safeAppQueueUrl } from "~/data/safe-contracts";
+import { supportedChains } from "~/data/supported-chains";
+import type { LiveProgress, StepLiveProgress } from "~/hooks/use-consolidation-execution";
+import { runOutcome, type StepOutcome } from "~/lib/run-outcome";
+import { type StepTense, type StepWord, stepFeeUsd, stepWords } from "~/lib/run-totals";
+import { formatAdaptiveAmount, formatTokenAmount, getChainName, getTokenIconUrl } from "~/lib/tokens";
+import type { ConsolidationState, StepStatus, TokenAmount, TransactionStep } from "~/lib/types";
+import { cn, formatAddress } from "~/lib/utils";
+import { feeText } from "./run-summary";
+
+const STATUS: Record<
+  Exclude<StepStatus, "pending">,
+  { label: string; Icon: ComponentType<{ className?: string }>; className: string }
+> = {
+  executing: { label: "Busy", Icon: Loader2, className: "animate-spin text-pink-700 dark:text-pink-400" },
+  success: { label: "Done", Icon: Check, className: "text-green-700 dark:text-green-500" },
+  failed: { label: "Stopped here", Icon: X, className: "text-red-700 dark:text-red-400" },
+  skipped: { label: "Skipped", Icon: Forward, className: "text-muted-foreground" },
+};
+
+/** A step that was going on when the run stopped: nobody is busy with it now. */
+const INTERRUPTED = { label: "Interrupted", Icon: CirclePause, className: "text-yellow-900 dark:text-yellow-500" };
+
+/** Not a cross: that would say that it failed. */
+const UNSURE = {
+  label: "Not sure if it was sent",
+  Icon: TriangleAlert,
+  className: "text-yellow-900 dark:text-yellow-500",
+};
+
+const linkClass =
+  "inline-flex items-center gap-1 whitespace-nowrap text-pink-700 hover:underline focus-visible:underline dark:text-pink-400";
+
+interface RunStepsProps {
+  state: ConsolidationState;
+  liveProgress?: LiveProgress;
+  /** Nothing is running now, also when a step is stored as executing. */
+  isStopped?: boolean;
+}
+
+/** The steps of a plan: numbered before the start, and with their status after it. */
+export function RunSteps({ state, liveProgress, isStopped = false }: RunStepsProps) {
+  const { steps } = runOutcome(state);
+  const hasStarted = state.status !== "ready" || state.plan.some((step) => step.status !== "pending");
+  return (
+    <section aria-label="Steps" className="min-w-0">
+      <h2 className="mb-2 text-sm font-semibold">Steps</h2>
+      {state.plan.length === 0 ? (
+        <p className="rounded-lg border border-border bg-card px-3.5 py-3 text-sm text-muted-foreground">
+          Nothing to do: your tokens are already there.
+        </p>
+      ) : (
+        <ol aria-label="Steps" className="overflow-hidden rounded-lg border border-border bg-card py-1 text-sm">
+          {[...steps.values()].map((outcome, index) => (
+            <StepRow
+              key={outcome.step.id}
+              state={state}
+              outcome={outcome}
+              number={hasStarted ? undefined : index + 1}
+              progress={liveProgress?.[outcome.step.id]}
+              isStopped={isStopped}
+            />
+          ))}
+        </ol>
+      )}
+    </section>
+  );
+}
+
+interface StepRowProps {
+  state: ConsolidationState;
+  outcome: StepOutcome;
+  number?: number;
+  progress?: StepLiveProgress;
+  isStopped: boolean;
+}
+
+function StepRow({ state, outcome, number, progress, isStopped }: StepRowProps) {
+  const { step, mayBeSent, hash } = outcome;
+  const isInterrupted = isStopped && step.status === "executing";
+  const isBusy = step.status === "executing" && !isStopped;
+  const isDone = step.status === "success";
+  const tense: StepTense = isDone ? "did" : isBusy ? "doing" : "will";
+  const { what, where } = stepWords(outcome, tense);
+  const status = mayBeSent
+    ? UNSURE
+    : isInterrupted
+      ? INTERRUPTED
+      : step.status === "pending"
+        ? undefined
+        : STATUS[step.status];
+  const explorer = supportedChains.find(({ id }) => id === step.chainId)?.explorerUrl;
+
+  return (
+    <li
+      aria-current={isBusy ? "step" : undefined}
+      className={cn("flex gap-3 px-3.5 py-2.5", isBusy && "bg-pink-50 dark:bg-pink-500/15")}
+    >
+      <span className="flex size-5 shrink-0 items-center justify-center">
+        {number !== undefined ? (
+          <span
+            aria-hidden
+            className="flex size-5 items-center justify-center rounded-full bg-violet-50 text-xs font-semibold text-violet-500 dark:bg-violet-400 dark:text-white"
+          >
+            {number}
+          </span>
+        ) : status ? (
+          <>
+            <status.Icon className={cn("size-4", status.className)} />
+            <span className="sr-only">{status.label}: </span>
+          </>
+        ) : (
+          <>
+            <Circle className="size-3.5 text-muted-foreground" />
+            <span className="sr-only">Not started: </span>
+          </>
+        )}
+      </span>
+
+      <div className="min-w-0 flex-1 leading-5">
+        <span>
+          <Words words={what} />
+        </span>{" "}
+        {/* Goes to the next line as a whole, if it doesn't fit. */}
+        <span className="ml-1.5 inline-flex max-w-full flex-wrap items-center gap-x-1 align-bottom text-muted-foreground max-sm:ml-0">
+          <Words words={where} isPlace />
+        </span>
+        {mayBeSent && step.status === "skipped" && (
+          <p className="text-[13px] text-muted-foreground">Skipped. We can't tell if this was sent.</p>
+        )}
+        {isBusy && progress && <StageLine progress={progress} />}
+        {(isBusy || isInterrupted || step.status === "failed") && <SafeQueueLink step={step} />}
+      </div>
+
+      <div className="shrink-0 text-right tabular-nums">
+        <StepAside
+          fee={step.status === "pending" ? stepFeeUsd(state, step) : undefined}
+          status={step.status}
+          txUrl={hash && explorer ? `${explorer}/tx/${hash}` : undefined}
+        />
+      </div>
+    </li>
+  );
+}
+
+function StepAside({ fee, status, txUrl }: { fee?: number; status: StepStatus; txUrl?: string }) {
+  const formatFiat = useFormatFiat();
+  // Of a step that isn't done it tells where to look.
+  if (txUrl) {
+    return (
+      <a href={txUrl} target="_blank" rel="noopener noreferrer" className={linkClass}>
+        View tx
+        <ExternalLink aria-hidden className="size-3" />
+        <span className="sr-only">(opens in a new tab)</span>
+      </a>
+    );
+  }
+  // For the eye. Screen readers get it before the sentence.
+  if (status === "skipped") {
+    return (
+      <span aria-hidden className="text-muted-foreground">
+        Skipped
+      </span>
+    );
+  }
+  return fee ? (
+    <span className="text-muted-foreground">
+      <span className="sr-only">Network fee: </span>
+      {feeText(fee, formatFiat)}
+    </span>
+  ) : null;
+}
+
+function Words({ words, isPlace = false }: { words: StepWord[]; isPlace?: boolean }) {
+  return words.map((word, index) => (
+    <Fragment key={index}>
+      {index > 0 && " "}
+      <Word word={word} isFirstOfPlace={isPlace && index === 0} />
+    </Fragment>
+  ));
+}
+
+function Word({ word, isFirstOfPlace }: { word: StepWord; isFirstOfPlace: boolean }) {
+  // "on" and "from" are clear from the icon that follows.
+  if (typeof word === "string") return isFirstOfPlace ? <span className="sr-only">{word}</span> : word;
+  if ("address" in word) return <span title={word.address}>{formatAddress(word.address)}</span>;
+  if ("chainId" in word) {
+    const name = getChainName(word.chainId);
+    return (
+      <IconText icon={<ChainIcon chain={name} className="size-4" />}>
+        <span>{name}</span>
+      </IconText>
+    );
+  }
+  const token = "token" in word ? word.token : word.symbol;
+  return (
+    <IconText icon={<InlineTokenIcon token={token} />}>
+      {"token" in word && <span>{formatAdaptiveAmount(Number(formatTokenAmount(token)))}</span>} {token.symbol}
+    </IconText>
+  );
+}
+
+function InlineTokenIcon({ token }: { token: TokenAmount }) {
+  return (
+    <TokenIcon
+      token={token.symbol}
+      iconUrl={getTokenIconUrl(token.chainId, token.token)}
+      size="thumb"
+      className="size-4"
+    />
+  );
+}
+
+/** Never breaks between the icon and its text. */
+function IconText({ icon, children }: { icon: ReactNode; children: ReactNode }) {
+  return (
+    <span className="whitespace-nowrap">
+      <span aria-hidden className="mr-1 inline-flex align-[-3px]">
+        {icon}
+      </span>
+      {children}
+    </span>
+  );
+}
+
+/** What the step is waiting for, and how long already. */
+function StageLine({ progress }: { progress: StepLiveProgress }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const seconds = Math.max(0, Math.floor((now - progress.startedAt) / 1000));
+  return (
+    <p className="text-[13px] text-muted-foreground">
+      {progress.stage}{" "}
+      <span className="tabular-nums">
+        {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}
+      </span>
+      {progress.note && <span> · {progress.note}</span>}
+    </p>
+  );
+}
+
+/** Where the other owners of a Safe sign. */
+function SafeQueueLink({ step }: { step: TransactionStep }) {
+  if (step.execution?.via !== "safe" || step.execution.threshold < 2) return null;
+  const url = safeAppQueueUrl(step.chainId, step.execution.safeAddress);
+  return (
+    url && (
+      <a href={url} target="_blank" rel="noopener noreferrer" className={cn(linkClass, "text-[13px]")}>
+        Open the Safe queue
+        <ExternalLink aria-hidden className="size-3" />
+        <span className="sr-only">(opens in a new tab)</span>
+      </a>
+    )
+  );
+}

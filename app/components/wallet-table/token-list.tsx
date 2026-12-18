@@ -15,10 +15,22 @@ interface TokenListProps {
   canSelectMore: boolean;
   /** Reveals more cards while scrolling instead of showing the table's current page. */
   endless: boolean;
+  /** Extra content of a card, such as the amount field of a selected token. */
+  renderField?: (token: TokenAmount) => React.ReactNode;
+  /** Whether that content needs fixing. */
+  isInvalid?: (token: TokenAmount) => boolean;
 }
 
 /** The cards of the table's current page, or of an endless list on mobile. */
-export function TokenList({ table, usdOf, isPricePending, canSelectMore, endless }: TokenListProps) {
+export function TokenList({
+  table,
+  usdOf,
+  isPricePending,
+  canSelectMore,
+  endless,
+  renderField,
+  isInvalid,
+}: TokenListProps) {
   const [visibleCount, setVisibleCount] = React.useState(INITIAL_VISIBLE);
   const sentinelRef = React.useRef<HTMLDivElement | null>(null);
 
@@ -60,7 +72,10 @@ export function TokenList({ table, usdOf, isPricePending, canSelectMore, endless
           usd={usdOf(row.original)}
           pricePending={isPricePending(row.original)}
           canSelectMore={canSelectMore}
-        />
+          isInvalid={isInvalid?.(row.original)}
+        >
+          {renderField?.(row.original)}
+        </TokenRowCard>
       ))}
       {hasMore && <div ref={sentinelRef} aria-hidden="true" className="h-1" />}
     </div>

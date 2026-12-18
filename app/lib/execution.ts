@@ -29,7 +29,7 @@ import {
   simulateSwapDelivery,
   sumTransfersToWallet,
 } from "./delora";
-import { createTransactionError, SendUncertainError } from "./errors";
+import { createTransactionError, RunNotSavedError, SendUncertainError } from "./errors";
 import { getNativeBalance } from "./gas";
 import {
   estimateChainGasCosts,
@@ -67,6 +67,7 @@ import {
   confirmedPayment,
   depositOrder,
   maySendPartly,
+  noteReverted,
   paidDeposits,
   resolveAttempt,
   settleSubmitted,
@@ -241,10 +242,11 @@ export interface ExecuteOptions {
    * that must survive a tab close (e.g. a freshly-POSTed Safe proposal —
    * losing it would orphan a pending co-signer flow — or a transaction the
    * wallet is about to send). The regular per-yield persistence only fires
-   * between steps. It must be stored before this returns; a throw before
-   * sending stops the step.
+   * between steps. It must be stored before this returns, or return false when
+   * that failed: what was about to be sent is then taken back (with another
+   * call) and the plan pauses with RUN_NOT_SAVED. Any other value counts as stored.
    */
-  onInterimState?: (state: ConsolidationState) => void;
+  onInterimState?: (state: ConsolidationState) => unknown;
 }
 
 export async function validateInputBalances(step: TransactionStep, _state: ConsolidationState): Promise<void> {
@@ -529,11 +531,7 @@ export async function* executeConsolidationPlan(
               error: txError,
               transactionHash: recoveredHash ?? workingState.plan[memberIndex].transactionHash,
               retryHints: retryHints ?? workingState.plan[memberIndex].retryHints,
-              ...(error instanceof SendUncertainError
-                ? {
-                    attempt: reportedAttempt(workingState.plan[memberIndex], toAccountsMap(workingState.accounts)),
-                  }
-                : {}),
+              attempt: attemptAfter(error, workingState.plan[memberIndex], toAccountsMap(workingState.accounts)),
             };
           }
           workingState.results = {
@@ -693,9 +691,7 @@ export async function* executeConsolidationPlan(
         error: txError,
         transactionHash: recoveredHash ?? executingStep.transactionHash,
         retryHints: retryHints ?? executingStep.retryHints,
-        ...(error instanceof SendUncertainError
-          ? { attempt: reportedAttempt(executingStep, toAccountsMap(workingState.accounts)) }
-          : {}),
+        attempt: attemptAfter(error, executingStep, toAccountsMap(workingState.accounts)),
       };
       workingState.results = {
         ...workingState.results,
@@ -837,8 +833,12 @@ async function settleEarlierSend(
   switch (outcome.kind) {
     case "done":
       return settled(outcome.hash);
-    case "rerun":
+    case "rerun": {
+      // Nothing it sent is confirmed, so when it sent only its payment, that one failed.
+      const [only, ...others] = attempt.sent;
+      if (only.isFinalCall && !only.cancelled && others.length === 0) noteReverted(attempt, only.hash);
       return { kind: "run" };
+    }
     case "replace":
       return { kind: "run", retryHints: outcome.retryHints };
     case "uncertain": {
@@ -927,6 +927,15 @@ function reportedAttempt(step: TransactionStep, accounts: AccountsMap): SendAtte
   const smart = isSmartAccount(accounts, step.inputTokens[0].walletAddress);
   const attempt = step.attempt ?? (smart ? { startedAt: Date.now(), sent: [] } : undefined);
   return attempt && { ...attempt, reported: true };
+}
+
+/** The attempt a step keeps when it fails with `error`. */
+function attemptAfter(error: unknown, step: TransactionStep, accounts: AccountsMap): SendAttempt | undefined {
+  if (error instanceof SendUncertainError) return reportedAttempt(step, accounts);
+  // The wallet wasn't asked, so what is left is from earlier requests. Those all had an answer, or the user was told,
+  // or this step couldn't have come this far: a Retry looks up their hashes and needn't ask again.
+  if (error instanceof RunNotSavedError && step.attempt) return { ...step.attempt, reported: true };
+  return step.attempt;
 }
 
 /** Pauses before anything is sent; every member fails, so Retry and Skip treat the batch as a whole. */
@@ -1035,6 +1044,23 @@ function withoutPayment(step: TransactionStep, receipt: { to?: Address | null; l
 }
 
 /**
+ * Whether the wallet that sent `hash` used more than the next nonce since. An earlier version saved the hash of an
+ * approval, and its payment went out at a later nonce, maybe unseen; so that may be paid. Also true when it can't be
+ * read.
+ */
+async function sentMoreAfter(client: ReturnType<typeof getPublicClient>, hash: Hex): Promise<boolean> {
+  try {
+    const { from, nonce } = await retryOnRateLimit(() => client.getTransaction({ hash }));
+    if (!from || typeof nonce !== "number") return true;
+    const latest = await retryOnRateLimit(() => client.getTransactionCount({ address: from, blockTag: "latest" }));
+    return latest > nonce + 1;
+  } catch (error) {
+    console.warn(`[execution] can't read what was sent after ${hash}`, error);
+    return true;
+  }
+}
+
+/**
  * Whether the hash an earlier version saved for a swap is the swap: that
  * version also saved the hash of an approval that took too long.
  */
@@ -1121,11 +1147,18 @@ async function tryReconcileFromChain(
 
   if (receipt.status !== "success") return { kind: "reverted" };
 
+  // It is another transaction than the payment, like the approval before it. A normal wallet's payment may have gone
+  // out after it unseen. (A Safe's nonce and a smart wallet's bundle tell that otherwise.)
+  const another = async (outcome: ReconcileOutcome): Promise<ReconcileOutcome> => {
+    if (outcome.kind !== "reverted" || step.execution) return outcome;
+    return (await sentMoreAfter(client, hash as Hex)) ? { kind: "unknown" } : outcome;
+  };
+
   // Receipt success — derive per-step result.
   switch (step.type) {
     case "swap": {
       const swapped = known ? "yes" : isSwap(step, receipt);
-      if (swapped !== "yes") return { kind: swapped === "no" ? "reverted" : "unknown" };
+      if (swapped !== "yes") return swapped === "no" ? another({ kind: "reverted" }) : { kind: "unknown" };
       // `receipt.logs ?? []` defends against flaky RPCs that return a
       // success receipt without the logs array. `deriveSwapOutputAmount`
       // itself already falls back to the quoted amount when logs are empty.
@@ -1149,7 +1182,7 @@ async function tryReconcileFromChain(
       // delivered to the recipient. Anything else (e.g. the approve) is
       // unrelated to this step.
       if (!known && (!data || routeDeliveredAmount(step, data, logs) === null)) {
-        return withoutPayment(step, receipt);
+        return another(withoutPayment(step, receipt));
       }
       return {
         kind: "success",
@@ -1180,7 +1213,7 @@ async function tryReconcileFromChain(
       // the TokenMessenger; smart-account steps match on logs instead (see
       // receiptMatchesTarget).
       if (!known && !receiptMatchesTarget(receipt, tokenMessenger[step.chainId], step.execution)) {
-        return withoutPayment(step, receipt);
+        return another(withoutPayment(step, receipt));
       }
       return {
         kind: "success",
@@ -1240,7 +1273,7 @@ async function tryReconcileFromChain(
       const expectedTo =
         step.chainId === gnosis.id ? (isUsdcEgress ? USDC_ON_XDAI : HOME_OMNIBRIDGE) : FOREIGN_OMNIBRIDGE;
       if (!known && !receiptMatchesTarget(receipt, expectedTo, step.execution)) {
-        return withoutPayment(step, receipt);
+        return another(withoutPayment(step, receipt));
       }
       const amount = step.inputTokens.reduce((sum, t) => sum + t.amount, 0n);
 
@@ -1310,7 +1343,7 @@ async function tryReconcileFromChain(
       // (Shield steps are never Safe/smart-executed — planning gates them —
       // but the guard keeps the discriminator honest if that ever changes.)
       if (!known && !receiptMatchesTarget(receipt, RAILGUN_PROXY[step.chainId], step.execution)) {
-        return withoutPayment(step, receipt);
+        return another(withoutPayment(step, receipt));
       }
       const total = step.inputTokens.reduce((sum, t) => sum + t.amount, 0n);
       const amount = total - (total * RAILGUN_SHIELD_FEE_BPS) / BPS_DENOMINATOR;
@@ -2037,6 +2070,11 @@ function buildStepSendHooks(
         ...state.metadata,
         safe: { proposals: { ...state.metadata?.safe?.proposals, [batchId]: record } },
       };
+      return opts?.onInterimState?.(structuredClone(state));
+    },
+    removeProposal: () => {
+      const { [batchId]: _, ...proposals } = state.metadata?.safe?.proposals ?? {};
+      state.metadata = { ...state.metadata, safe: { proposals } };
       opts?.onInterimState?.(structuredClone(state));
     },
     onProgress: (event) =>
@@ -2517,6 +2555,7 @@ async function executeStep(
                 if (refuel && replaced.mined) keepRefuel({ ...refuel, txHash: replaced.mined });
                 attempt.onReplaced?.(replaced);
               },
+              onReverted: attempt.onReverted,
             },
           );
           hash = mined;
@@ -2879,7 +2918,7 @@ function pruneUnusableInputs(step: TransactionStep, results: Record<string, Step
   });
 
   if (usable.length === step.inputTokens.length || usable.length === 0) return step;
-  return { ...step, inputTokens: usable as [TokenAmount, ...TokenAmount[]] };
+  return { ...step, inputTokens: usable as [TokenAmount, ...TokenAmount[]], uncutOutput: step.outputToken.amount };
 }
 
 /**

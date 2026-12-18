@@ -1,0 +1,477 @@
+import { zeroAddress } from "viem";
+import { gnosis } from "viem/chains";
+import { isSmartAccount, toAccountsMap } from "./accounts";
+import { priceKey, WAIT_STEPS } from "./run-record";
+import { attemptSender, bundleKey, depositOrder, maySendPartly, surelyNothingPaid } from "./send-attempt";
+import { consolidateTokenAmounts, isSameToken } from "./tokens";
+import {
+  type ConsolidationState,
+  ERROR_CODES,
+  type SendAttempt,
+  type TokenAmount,
+  type TransactionStep,
+} from "./types";
+
+/**
+ * What became of the money of a run, per step and per source. The totals, the cards, the list of steps and the text of a
+ * paused run are all read from here. An amount or a place is only given when it is certain.
+ */
+export interface RunOutcome {
+  steps: ReadonlyMap<string, StepOutcome>;
+  /** In the order of `state.sourceTokens`. */
+  sources: SourceOutcome[];
+  received: Received;
+  /** The money that doesn't reach the destination, and how far it came. */
+  leftovers: Leftover[];
+}
+
+/**
+ * - `done`
+ * - `open`: it will run, or stopped and can be tried again
+ * - `not-sent`: left out, and certain to have sent nothing
+ * - `short`: left out because the wallet held less than it needed
+ * - `unsure`: left out, but it may have been sent
+ */
+export type StepFate = "done" | "open" | "not-sent" | "short" | "unsure";
+
+export interface StepOutcome {
+  fate: StepFate;
+  /** It may have been sent, also when it can still be tried again. */
+  mayBeSent: boolean;
+  /** Where to look, also when the step isn't done. */
+  hash?: string;
+  /** Gas was paid for it, or will be. */
+  paysGas: boolean;
+  /** To show: what is left of its inputs and what those give. Amounts that aren't known are 0; see the next two. */
+  step: TransactionStep;
+  areInputsKnown: boolean;
+  isOutputKnown: boolean;
+}
+
+/** One selected token, divided over what happened with it. Together that is its whole amount. */
+export interface SourceOutcome {
+  token: TokenAmount;
+  /** Went into a step that is done or will run. */
+  used: bigint;
+  /** Is at the destination already, and stays there. */
+  there: bigint;
+  kept: bigint;
+  /** Native coin that is kept back to pay for gas here. */
+  forFees: bigint;
+  /** Goes to other chains to pay for gas there. */
+  forFeesElsewhere: bigint;
+  feeChainIds: number[];
+  unsure: bigint;
+  short: bigint;
+}
+
+/**
+ * `at-least`: something that was skipped may still arrive as well. `less-than-planned`: something was skipped, and what
+ * the rest gives isn't known yet. `unknown`: both.
+ */
+export interface Received {
+  amount: bigint;
+  certainty: "exact" | "at-least" | "less-than-planned" | "unknown";
+}
+
+export type Leftover = {
+  token: TokenAmount;
+  /** The amount isn't known. */
+  isAmountUnknown?: true;
+} & (
+  | { /** Never left the wallet. */ kind: "kept" }
+  | { /** Moved or swapped, but the step after that was skipped. */ kind: "halfway" }
+  | { /** Left on one chain and not claimed on the other. */ kind: "in-bridge"; fromChainId: number }
+  | { /** On its way over a bridge that delivers by itself. */ kind: "arriving"; fromChainId: number }
+  | {
+      /** Was to go into a skipped step that may have been sent. For a claim with the chain it left. */ kind: "unsure";
+      fromChainId?: number;
+    }
+  | { /** Was to go into a step that was skipped because the wallet held less. */ kind: "short" }
+);
+
+// ---------------------------------------------------------------------------
+// Whether a step sent anything
+// ---------------------------------------------------------------------------
+
+/** These come before the wallet is asked, or are its refusal. */
+const NOTHING_SENT = new Set<string>([
+  ERROR_CODES.USER_REJECTED,
+  ERROR_CODES.INSUFFICIENT_INPUT_BALANCE,
+  ERROR_CODES.SWAP_ROUTE_FAILED,
+  ERROR_CODES.RUN_NOT_SAVED,
+  ERROR_CODES.PLAN_OUTDATED,
+  ERROR_CODES.UNSUPPORTED_ROUTE,
+  ERROR_CODES.EXTERNAL_API_ERROR,
+  ERROR_CODES.SAFE_NOT_DEPLOYED,
+  ERROR_CODES.SAFE_NOT_OWNER,
+  ERROR_CODES.SMART_ACCOUNT_NOT_DEPLOYED,
+]);
+/** These are about something that was sent or proposed. */
+const MAYBE_SENT = new Set<string>([
+  ERROR_CODES.SEND_UNCERTAIN,
+  ERROR_CODES.TIMEOUT,
+  ERROR_CODES.TX_NOT_BROADCAST,
+  ERROR_CODES.BUNDLE_NOT_CONFIRMED,
+  ERROR_CODES.SAFE_CONFIRMATION_TIMEOUT,
+  ERROR_CODES.SAFE_TX_SUPERSEDED,
+  ERROR_CODES.SAFE_SERVICE_ERROR,
+]);
+
+/** The hash that a step or its result names, without those that only the attempt knows. */
+const sentHash = (state: ConsolidationState, step: TransactionStep): string | undefined =>
+  state.results[step.id]?.transactionHash ?? step.transactionHash;
+
+function hashOf(state: ConsolidationState, step: TransactionStep): string | undefined {
+  const sent = [...(step.attempt?.earlier ?? []), ...(step.attempt?.sent ?? [])].filter((entry) => !entry.cancelled);
+  return sentHash(state, step) ?? (sent.filter((entry) => entry.isFinalCall).at(-1) ?? sent.at(-1))?.hash;
+}
+
+/** Whether it is certain that nothing of a step that isn't done was sent. When in doubt it isn't. */
+function isSurelyUnsent(state: ConsolidationState, step: TransactionStep): boolean {
+  if (WAIT_STEPS.has(step.type) || step.status === "pending") return true;
+  if (step.status === "executing") return false;
+
+  // Any trace of a request. One that the wallet refused is taken off the step again.
+  const { safe, smart } = state.metadata ?? {};
+  const items = step.type === "gas-topup" ? [...depositOrder(step).keys()] : [0];
+  const isSubmitted =
+    safe?.proposals?.[step.execution?.batchId ?? step.id] !== undefined ||
+    items.some((item) => smart?.bundles?.[bundleKey(step, item)] !== undefined);
+  const code = step.error?.code;
+  const isNormalWallet =
+    !step.execution && !isSmartAccount(toAccountsMap(state.accounts), step.inputTokens[0].walletAddress);
+  // Every version that saves prices also saves each request of a normal wallet before making it, for a Safe too.
+  const savesRequests = state.prices !== undefined;
+
+  if (step.attempt) return isNormalWallet && isAttemptUnpaid(state, step, step.attempt);
+  if (step.retryHints || hashOf(state, step)) return false;
+  if (step.execution?.via === "safe" && step.execution.threshold === 1 && code === ERROR_CODES.USER_REJECTED) {
+    // Without co-signers the proposal is never posted, so only the request that was refused could have executed it.
+    const proposal = safe?.proposals?.[step.execution.batchId];
+    // One posted earlier for this nonce, with our signature, anybody can execute now.
+    const isOnlyOne = !proposal?.replacedTxHashes?.length;
+    if (proposal?.threshold === 1 && isOnlyOne && savesRequests) return true;
+  }
+  if (isSubmitted) return false;
+
+  // Skipped without ever being tried, because what it needed was skipped.
+  if (code === undefined) return step.status === "skipped";
+  if (MAYBE_SENT.has(code)) return false;
+  if (savesRequests && isNormalWallet) return true;
+  // An earlier version can have sent the first of several payments without a trace.
+  return NOTHING_SENT.has(code) && (step.tracked === true || !maySendPartly(step));
+}
+
+/** Whether the attempt of a normal wallet shows that its money didn't move. */
+function isAttemptUnpaid(state: ConsolidationState, step: TransactionStep, attempt: SendAttempt): boolean {
+  if (attempt.reported || attempt.unanswered) return false;
+  // A claim can fail because somebody else claimed first. Then the money has arrived.
+  const isApproval = attempt.sent.every((entry) => !entry.isFinalCall);
+  if (CLAIMS.has(step.type) && !isApproval) return false;
+  // Everything else the step knows about has to be part of it.
+  const known = [...(attempt.reverted ?? []), ...attempt.sent.map(({ hash }) => hash)] as string[];
+  const hashes = [state.results[step.id]?.transactionHash, step.transactionHash];
+  if (hashes.some((hash) => hash !== undefined && !known.includes(hash))) return false;
+  if (step.retryHints && step.retryHints.nonce !== attempt.nonce) return false;
+  return surelyNothingPaid(
+    step,
+    attempt,
+    (entry) => entry.cancelled === true || attempt.reverted?.includes(entry.hash) === true,
+  );
+}
+
+/**
+ * What to say we can't tell about a step that may have been sent: the try that just stopped, one before it, or only a
+ * part of what the step sends.
+ */
+export function unsureAbout(step: TransactionStep): "this" | "earlier" | "part" {
+  const { attempt } = step;
+  if (!NOTHING_SENT.has(step.error?.code ?? "")) return attempt && maySendPartly(step) ? "part" : "this";
+  if (maySendPartly(step)) return "part";
+  return attempt || step.transactionHash || step.retryHints ? "earlier" : "this";
+}
+
+const isShort = (step: TransactionStep) => step.error?.code === ERROR_CODES.INSUFFICIENT_INPUT_BALANCE;
+
+// ---------------------------------------------------------------------------
+// Following the money
+// ---------------------------------------------------------------------------
+
+const BRIDGES = new Set<TransactionStep["type"]>(["bridge", "gnosis-bridge"]);
+const CLAIMS = new Set<TransactionStep["type"]>(["claim", "gnosis-claim"]);
+const isGasTopUp = (step: TransactionStep) => step.type === "gas-topup" || step.type === "gas-topup-wait";
+const isBurn = (step: TransactionStep) => step.type === "route" && step.route?.ending?.kind === "burn";
+const total = (tokens: TokenAmount[]) => tokens.reduce((sum, { amount }) => sum + amount, 0n);
+
+/** These give exactly what goes in. */
+function givesItsInputs({ type, inputTokens, outputToken }: TransactionStep): boolean {
+  return (
+    (type === "transfer" || CLAIMS.has(type)) &&
+    inputTokens.every(
+      (input) => input.chainId === outputToken.chainId && input.token.toLowerCase() === outputToken.token.toLowerCase(),
+    )
+  );
+}
+
+/** The steps that move money. A wait in front of a claim doesn't: the claim takes the same inputs. */
+function movingSteps(plan: TransactionStep[]): TransactionStep[] {
+  const claimed = new Set(
+    plan.filter(({ type }) => CLAIMS.has(type)).flatMap((step) => step.inputTokens.map((input) => input.provenance)),
+  );
+  return plan.filter(
+    (step) =>
+      !isGasTopUp(step) &&
+      step.type !== "attestation" &&
+      !(step.type === "gnosis-wait" && step.inputTokens.some((input) => claimed.has(input.provenance))),
+  );
+}
+
+export function runOutcome(state: ConsolidationState): RunOutcome {
+  const { plan, destinationToken } = state;
+  const isOver = state.status === "completed" || state.status === "partial";
+  const moving = movingSteps(plan);
+  const steps = new Map<string, StepOutcome>();
+  const isLive = (id: string | undefined) => {
+    const fate = id === undefined ? undefined : steps.get(id)?.fate;
+    return fate === "done" || fate === "open";
+  };
+  const isAtDestination = (token: TokenAmount) =>
+    destinationToken.railgunAddress === undefined && isSameToken(token, destinationToken);
+
+  // An earlier version took a skipped input out of a step without noting it there. What shows it is that nobody takes
+  // what the skipped step would have made.
+  const hasUnnotedCut =
+    !plan.some((step) => step.uncutOutput !== undefined) &&
+    moving.some(
+      (step) =>
+        step.status === "skipped" &&
+        step.type !== "shield" &&
+        !isAtDestination(step.outputToken) &&
+        !moving.some((other) => other.inputTokens.some((input) => input.provenance === step.id)),
+    );
+
+  /** Steps that get less than was planned for them, directly or through the ones before. */
+  const cut = new Set<string>();
+  const movingIds = new Set(moving.map(({ id }) => id));
+
+  for (const step of plan) {
+    const isDone = step.status === "success";
+    const mayBeSent = !isDone && step.status !== "executing" && !isSurelyUnsent(state, step);
+    const isGone = (input: TokenAmount) =>
+      input.provenance !== undefined && movingIds.has(input.provenance) && !isLive(input.provenance);
+    const inputs = step.inputTokens.filter((input) => !isGone(input));
+    const isLeftOut = step.status === "skipped" || isOver || inputs.length === 0;
+    const fate: StepFate = isDone
+      ? "done"
+      : !isLeftOut
+        ? "open"
+        : mayBeSent || (isOver && step.status === "executing")
+          ? "unsure"
+          : isShort(step)
+            ? "short"
+            : "not-sent";
+    const isUnsure = mayBeSent || fate === "unsure";
+    const common = {
+      fate,
+      mayBeSent: isUnsure,
+      // The approval before a payment that was never made isn't what this step did.
+      hash: isDone || isUnsure || step.status === "executing" ? hashOf(state, step) : sentHash(state, step),
+      paysGas:
+        !WAIT_STEPS.has(step.type) &&
+        (isDone || fate === "open" || isUnsure || step.attempt !== undefined || sentHash(state, step) !== undefined),
+    };
+    if (fate !== "done" && fate !== "open") {
+      // As it was planned.
+      steps.set(step.id, { ...common, step, areInputsKnown: true, isOutputKnown: true });
+      continue;
+    }
+
+    const isCut =
+      step.uncutOutput !== undefined ||
+      inputs.length < step.inputTokens.length ||
+      inputs.some((input) => input.provenance !== undefined && cut.has(input.provenance)) ||
+      (hasUnnotedCut && !isDone);
+    if (isCut) cut.add(step.id);
+
+    let areInputsKnown = true;
+    const shownInputs = inputs.map((input) => {
+      const producer = input.provenance !== undefined && cut.has(input.provenance) && steps.get(input.provenance);
+      if (!producer || isDone) return input;
+      if (!producer.isOutputKnown) areInputsKnown = false;
+      return { ...input, amount: producer.step.outputToken.amount };
+    });
+    const shown = { ...step, inputTokens: shownInputs as TransactionStep["inputTokens"] };
+
+    const actual = state.results[step.id]?.actualOutput?.amount;
+    let output: bigint | undefined;
+    if (!isCut) output = actual ?? step.outputToken.amount;
+    // The executor falls back on the planned amount when it can't read the real one, and that was for all inputs.
+    else if (actual !== undefined && actual !== step.uncutOutput) output = actual;
+    else if (givesItsInputs(shown) && areInputsKnown) output = total(shownInputs);
+    steps.set(step.id, {
+      ...common,
+      step: { ...shown, outputToken: { ...step.outputToken, amount: output ?? 0n } },
+      areInputsKnown,
+      isOutputKnown: output !== undefined,
+    });
+  }
+
+  const leftovers: Leftover[] = [];
+  let received = 0n;
+  let isReceivedKnown = true;
+
+  const sources = divideSources(state, movingIds, steps, isAtDestination);
+  for (const source of sources) {
+    received += source.there;
+    for (const kind of ["kept", "unsure", "short"] as const) {
+      if (source[kind] > 0n) leftovers.push({ kind, token: { ...source.token, amount: source[kind] } });
+    }
+  }
+
+  for (const { id } of moving) {
+    const outcome = steps.get(id);
+    if (!outcome || !isLive(id)) continue;
+    const takers = moving.filter((other) => other.inputTokens.some((input) => input.provenance === id));
+    if (takers.some((taker) => isLive(taker.id))) continue;
+
+    const { step, isOutputKnown } = outcome;
+    const token = step.outputToken;
+    const unknown = isOutputKnown ? {} : ({ isAmountUnknown: true } as const);
+    const fates = takers.map((taker) => steps.get(taker.id)?.fate);
+    const isAcross = (BRIDGES.has(step.type) || isBurn(step)) && step.chainId !== token.chainId;
+    const hasArrived = destinationToken.railgunAddress ? step.type === "shield" : isAtDestination(token);
+    if (fates.includes("unsure"))
+      leftovers.push({ kind: "unsure", token, ...(isAcross ? { fromChainId: step.chainId } : {}), ...unknown });
+    else if (isAcross && step.type === "gnosis-bridge" && token.chainId === gnosis.id)
+      leftovers.push({ kind: "arriving", token, fromChainId: step.chainId, ...unknown });
+    else if (isAcross) leftovers.push({ kind: "in-bridge", token, fromChainId: step.chainId, ...unknown });
+    else if (hasArrived) {
+      received += token.amount;
+      if (!isOutputKnown) isReceivedKnown = false;
+    } else if (fates.includes("short")) leftovers.push({ kind: "short", token, ...unknown });
+    else leftovers.push({ kind: "halfway", token, ...unknown });
+  }
+
+  const mayMoreArrive = leftovers.some(({ kind }) => kind === "unsure");
+  const certainty = isReceivedKnown
+    ? mayMoreArrive
+      ? "at-least"
+      : "exact"
+    : mayMoreArrive
+      ? "unknown"
+      : "less-than-planned";
+  return { steps, sources, received: { amount: received, certainty }, leftovers };
+}
+
+/** Where each part of the selected tokens went. */
+function divideSources(
+  state: ConsolidationState,
+  movingIds: Set<string>,
+  steps: ReadonlyMap<string, StepOutcome>,
+  isAtDestination: (token: TokenAmount) => boolean,
+): SourceOutcome[] {
+  const { sourceTokens, plan } = state;
+  type Part = Exclude<keyof SourceOutcome, "token" | "feeChainIds">;
+  const PART: Record<StepFate, Part> = {
+    done: "used",
+    open: "used",
+    "not-sent": "kept",
+    short: "short",
+    unsure: "unsure",
+  };
+  const keyOf = (token: TokenAmount) => `${priceKey(token)}:${token.walletAddress.toLowerCase()}`;
+  const demands = new Map<string, { part: Part; amount: bigint; chainIds?: number[] }[]>();
+  const gasPayers = new Set<string>();
+  // First what moves, then the gas for other chains: that can come from what wasn't selected. The other steps that
+  // aren't moving ones (waits, attestations) only take what a step before them made, and never send.
+  for (const isMoving of [true, false]) {
+    for (const step of plan) {
+      const outcome = steps.get(step.id);
+      if (!outcome || movingIds.has(step.id) !== isMoving) continue;
+      if (!isMoving && (step.type !== "gas-topup" || outcome.fate === "not-sent" || outcome.fate === "short")) continue;
+      // A top-up that may have been sent may also still be in the wallet.
+      const isGas = !isMoving && outcome.fate !== "unsure";
+      const chainIds = isGas ? (step.gasTopUpDestinations ?? []).map(({ chainId }) => chainId) : undefined;
+      for (const input of step.inputTokens) {
+        if (input.provenance !== undefined) continue;
+        const queue = demands.get(keyOf(input)) ?? [];
+        queue.push({ part: isGas ? "forFeesElsewhere" : PART[outcome.fate], amount: input.amount, chainIds });
+        demands.set(keyOf(input), queue);
+      }
+    }
+  }
+
+  for (const { step, paysGas } of steps.values()) {
+    if (paysGas)
+      gasPayers.add(`${step.chainId}:${attemptSender(step, state, step.outputToken.walletAddress)}`.toLowerCase());
+  }
+
+  return sourceTokens.map((token) => {
+    const outcome: SourceOutcome = {
+      token,
+      used: 0n,
+      there: 0n,
+      kept: 0n,
+      forFees: 0n,
+      forFeesElsewhere: 0n,
+      feeChainIds: [],
+      unsure: 0n,
+      short: 0n,
+    };
+    let rest = token.amount;
+    let isPlanned = false;
+    for (const demand of demands.get(keyOf(token)) ?? []) {
+      const isCovered = rest >= demand.amount;
+      const part = isCovered ? demand.amount : rest;
+      if (part === 0n) continue;
+      outcome[demand.part] += part;
+      demand.amount -= part;
+      rest -= part;
+      if (demand.chainIds) outcome.feeChainIds = [...new Set([...outcome.feeChainIds, ...demand.chainIds])];
+      else isPlanned = true;
+    }
+    // Planning takes the gas out of a native amount that it moves. If nothing was sent there, it was never needed.
+    const isForGas =
+      isPlanned &&
+      token.token === zeroAddress &&
+      gasPayers.has(`${token.chainId}:${token.walletAddress}`.toLowerCase());
+    const part = isAtDestination(token) ? "there" : isForGas ? "forFees" : "kept";
+    outcome[part] += rest;
+    return outcome;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Where the money is when a run stopped
+// ---------------------------------------------------------------------------
+
+export type MoneyPlace =
+  | { kind: "wallet"; tokens: TokenAmount[] }
+  | { kind: "on-its-way"; token: TokenAmount; fromChainIds: number[]; toChainIds: number[] };
+
+/** Where the money of the step that stopped is. Null unless it is certain that nothing of that step was sent. */
+export function moneyPlace(state: ConsolidationState): MoneyPlace | null {
+  // More than one when they were sent as a batch.
+  const stopped = state.plan.filter((step) => step.status === "failed");
+  const [first] = stopped;
+  if (!first || !stopped.every((step) => isSurelyUnsent(state, step) && !isShort(step))) return null;
+
+  if (WAIT_STEPS.has(first.type) || CLAIMS.has(first.type)) {
+    const isGas = first.type === "gas-topup-wait";
+    const from = state.plan.filter((other) =>
+      isGas ? other.type === "gas-topup" : first.inputTokens.some((input) => input.provenance === other.id),
+    );
+    const to = isGas ? (first.gasTopUpDestinations ?? []).map(({ chainId }) => chainId) : [first.outputToken.chainId];
+    return {
+      kind: "on-its-way",
+      token: { ...first.inputTokens[0], amount: total(first.inputTokens) },
+      fromChainIds: [...new Set(from.map(({ chainId }) => chainId))],
+      toChainIds: [...new Set(to)],
+    };
+  }
+  // What one step of a batch makes for the next one doesn't exist yet.
+  const ids = new Set(stopped.map((step) => step.id));
+  const tokens = stopped.flatMap((step) => step.inputTokens).filter((input) => !ids.has(input.provenance ?? ""));
+  return { kind: "wallet", tokens: consolidateTokenAmounts(tokens) };
+}

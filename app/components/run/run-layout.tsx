@@ -1,0 +1,110 @@
+import { Info } from "lucide-react";
+import type { ReactNode } from "react";
+import { Link } from "react-router";
+import { Alert, AlertTitle } from "~/components/ui/alert";
+import { useActiveRun } from "~/context/run-provider";
+import type { ConsolidationState } from "~/lib/types";
+import { cn, formatAddress } from "~/lib/utils";
+
+/**
+ * The amounts and steps, with the summary beside them, or below them when there is no room. On mobile the support
+ * button floats on the right, so the values keep clear of it, unless a bar at the bottom holds that button.
+ */
+export function RunLayout({
+  children,
+  aside,
+  hasBottomBar = false,
+}: {
+  children: ReactNode;
+  aside: ReactNode;
+  hasBottomBar?: boolean;
+}) {
+  return (
+    <div
+      className={cn(
+        "grid grid-cols-[minmax(0,1fr)] items-start gap-6 lg:grid-cols-[minmax(0,1fr)_368px]",
+        !hasBottomBar && "max-md:pr-10",
+      )}
+    >
+      <div className="space-y-6">{children}</div>
+      <aside aria-label="Summary and next step" className="space-y-4">
+        {aside}
+      </aside>
+    </div>
+  );
+}
+
+export function InfoCard({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex gap-2.5 rounded-xl border border-border bg-card px-4 py-3.5 text-sm leading-5 text-muted-foreground">
+      <Info aria-hidden className="mt-0.5 size-4 shrink-0 text-pink-700 dark:text-pink-400" />
+      <p>{children}</p>
+    </div>
+  );
+}
+
+/** Another run than this one that is going on. */
+export function useOtherRun(id: string): { id: string } | null {
+  const active = useActiveRun();
+  return active && active.id !== id ? active : null;
+}
+
+interface ObstaclesProps {
+  otherRun: { id: string } | null;
+  missingSigners: string[];
+  /** What the missing wallets are needed for. */
+  neededTo?: string;
+  startError: string | null;
+}
+
+/** Makes "History" in "… in History" a link to it. */
+export function withHistoryLink(text: string): ReactNode {
+  const at = text.indexOf("in History");
+  if (at < 0) return text;
+  return (
+    <>
+      {text.slice(0, at)}in{" "}
+      <Link to="/history" className="font-medium underline underline-offset-4">
+        History
+      </Link>
+      {text.slice(at + "in History".length)}
+    </>
+  );
+}
+
+/** Why it can't start or go on. */
+export function Obstacles({ otherRun, missingSigners, neededTo = "continue", startError }: ObstaclesProps) {
+  // The link already says it.
+  const error = otherRun && startError?.startsWith("Another consolidation is running") ? null : startError;
+  return (
+    <>
+      {error && (
+        <Alert variant="destructive" className="block px-3 py-2">
+          <AlertTitle className="line-clamp-none font-normal">{withHistoryLink(error)}</AlertTitle>
+        </Alert>
+      )}
+      {otherRun && (
+        <p className="text-sm">
+          Another consolidation is running.{" "}
+          <Link
+            to={`/run?id=${encodeURIComponent(otherRun.id)}`}
+            className="text-pink-700 underline underline-offset-4 dark:text-pink-400"
+          >
+            View it
+          </Link>
+        </p>
+      )}
+      {missingSigners.length > 0 && (
+        <p className="text-sm font-medium">
+          Connect {new Intl.ListFormat("en").format(missingSigners.map(formatAddress))} to {neededTo}.
+        </p>
+      )}
+    </>
+  );
+}
+
+/** "$5,276.42", or how many tokens when a price isn't known. */
+export function usedText(state: ConsolidationState, usedUsd: number | undefined, formatFiat: (usd: number) => string) {
+  if (usedUsd !== undefined) return formatFiat(usedUsd);
+  return state.sourceTokens.length === 1 ? "1 token" : `${state.sourceTokens.length} tokens`;
+}

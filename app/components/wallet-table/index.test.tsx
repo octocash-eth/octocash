@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { resetDashboardForm } from "test/dashboard-form-mock";
 import type { Address } from "viem";
 import { zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
@@ -24,7 +25,6 @@ vi.mock("~/context/token-price-provider", () => ({
   usePriceMap: () => ({ priceFor: () => 1, isPending: () => false, refresh: () => {} }),
   useRegisterPrices: () => {},
 }));
-vi.mock("~/components/consolidate-tokens-modal", () => ({ ConsolidateTokensModal: () => null }));
 vi.mock("./data-table", () => ({
   DataTable: ({ data }: { data: TokenAmount[] }) => (
     <ul>
@@ -34,11 +34,19 @@ vi.mock("./data-table", () => ({
     </ul>
   ),
 }));
+vi.mock("~/hooks/use-connected-addresses", () => ({ useConnectedAddresses: () => [] }));
 vi.mock("wagmi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wagmi")>()),
   useEnsName: () => ({ data: undefined }),
   useEnsAddress: () => ({ data: undefined }),
   useEnsAvatar: () => ({ data: undefined, isLoading: false }),
+}));
+const run = vi.hoisted(() => ({ onEnd: () => {} }));
+vi.mock("~/context/run-provider", async () => ({
+  ...(await import("test/dashboard-form-mock")).dashboardForm,
+  useOnRunEnd: (callback: () => void) => {
+    run.onEnd = callback;
+  },
 }));
 let records: ConsolidationState[] = [];
 vi.mock("~/hooks/use-consolidation-records", () => ({
@@ -73,8 +81,8 @@ function holdEverything(chainId: number, wallets: readonly Address[], refs: read
   );
 }
 
-function renderTable(addresses: Address[]) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+const newClient = () => new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderTable(addresses: Address[], client = newClient()) {
   const ui = (a: Address[]) => (
     <QueryClientProvider client={client}>
       <WalletTable connectedAddresses={a} />
@@ -96,6 +104,7 @@ const refreshButton = () => screen.getByRole("button", { name: "Refresh balances
 
 describe("WalletTable balance sourcing", () => {
   beforeEach(() => {
+    resetDashboardForm();
     vi.clearAllMocks();
     window.matchMedia = vi
       .fn()
@@ -190,5 +199,44 @@ describe("WalletTable balance sourcing", () => {
     renderTable([W1]);
 
     expect(await screen.findByText(`1:USDC:${W1}`)).toBeInTheDocument();
+  });
+
+  describe("after a run", () => {
+    const scans = () => vi.mocked(fetchTokenBalances).mock.calls.length;
+    const settle = () => act(async () => void (await new Promise((resolve) => setTimeout(resolve, 20))));
+
+    test("that ends while the table is there, balances are read again", async () => {
+      renderTable([W1]);
+      await screen.findByText(`1:USDC:${W1}`);
+      await settle();
+      const before = scans();
+      act(() => run.onEnd());
+      await waitFor(() => expect(scans()).toBeGreaterThan(before));
+    });
+
+    test("that ended while no table was there, the next one reads balances again", async () => {
+      const client = newClient();
+      const first = renderTable([W1], client);
+      await screen.findByText(`1:USDC:${W1}`);
+      await settle();
+      first.unmount();
+
+      let before = scans();
+      const second = renderTable([W1], client);
+      await settle();
+      expect(scans()).toBe(before); // read moments ago, and nothing happened since
+      second.unmount();
+
+      records = [
+        {
+          destinationToken: { chainId: 1, token: USDC, walletAddress: W1, symbol: "USDC", decimals: 6 },
+          sourceTokens: [],
+          updatedAt: Date.now(),
+        } as unknown as ConsolidationState,
+      ];
+      before = scans();
+      renderTable([W1], client);
+      await waitFor(() => expect(scans()).toBeGreaterThan(before));
+    });
   });
 });

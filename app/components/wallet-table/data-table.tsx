@@ -40,6 +40,10 @@ interface DataTableProps {
   onRowSelectionChange: OnChangeFn<RowSelectionState>;
   /** Rendered above the search and filters. */
   toolbarStart?: React.ReactNode;
+  /** Extra content of a card, such as the amount field of a selected token. */
+  renderField?: (token: TokenAmount) => React.ReactNode;
+  /** Whether that content needs fixing. */
+  isInvalid?: (token: TokenAmount) => boolean;
 }
 
 function RenderedAddressCell({ address }: { address: string }) {
@@ -78,6 +82,8 @@ export function DataTable({
   rowSelection,
   onRowSelectionChange,
   toolbarStart,
+  renderField,
+  isInvalid,
 }: DataTableProps) {
   const isMobile = useIsMobile();
   const [order, setOrder] = React.useState<TokenOrder>("value-desc");
@@ -252,6 +258,8 @@ export function DataTable({
                 isPricePending={isPricePending}
                 canSelectMore={canSelectMore}
                 endless={isMobile}
+                renderField={renderField}
+                isInvalid={isInvalid}
               />
             ) : (
               <div className="flex flex-col items-center gap-4 px-5 py-14 text-center">

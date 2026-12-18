@@ -1,0 +1,631 @@
+import { makeState, makeStep, makeToken, USDC_ETHEREUM, WALLET } from "test/test-helpers";
+import { type Address, zeroAddress } from "viem";
+import { describe, expect, test } from "vitest";
+import { moneyPlace, runOutcome } from "./run-outcome";
+import { priceKey } from "./run-record";
+import { runTotals, type StepWord, stepWords, tokenText } from "./run-totals";
+import { chainNameOf } from "./step-progress";
+import type { ConsolidationState, StepGasEstimate, TokenAmount, TransactionStep } from "./types";
+import { formatAddress } from "./utils";
+
+const leftovers = (state: ConsolidationState) => runOutcome(state).leftovers;
+/** What arrives, when that is certain. */
+function receivedAmount(state: ConsolidationState): bigint | undefined {
+  const { amount, certainty } = runOutcome(state).received;
+  return certainty === "exact" ? amount : undefined;
+}
+
+const ARB = 42161;
+const OP = 10;
+const BASE = 8453;
+const USDC_ARB = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831" as Address;
+const USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" as Address;
+const USDT_OP = "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58" as Address;
+const WETH_ARB = "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1" as Address;
+const WETH_BASE = "0x4200000000000000000000000000000000000006" as Address;
+const EXTERNAL = "0x9E21000000000000000000000000000000b7D4aa" as Address;
+
+const usdc = (chainId: number, dollars: number, over: Partial<TokenAmount> = {}) => ({
+  ...makeToken(
+    chainId === ARB ? USDC_ARB : chainId === BASE ? USDC_BASE : USDC_ETHEREUM,
+    BigInt(dollars * 1e6),
+    chainId,
+  ),
+  ...over,
+});
+const usdt = (dollars: number) => makeToken(USDT_OP, BigInt(dollars * 1e6), OP, { symbol: "USDT" });
+const weth = (amount: number, chainId = ARB) =>
+  makeToken(chainId === ARB ? WETH_ARB : WETH_BASE, BigInt(amount * 1e18), chainId, { symbol: "WETH", decimals: 18 });
+const gas = (wei: bigint): StepGasEstimate => ({
+  gasUnits: 1n,
+  maxFeePerGas: wei,
+  gasCostWei: wei,
+  nativeSymbol: "ETH",
+});
+const prices = (...entries: [TokenAmount | { chainId: number; token: Address }, number][]) =>
+  Object.fromEntries(entries.map(([token, price]) => [priceKey(token), price]));
+const ALL_PRICES = prices(
+  [{ chainId: ARB, token: USDC_ARB }, 1],
+  [{ chainId: BASE, token: USDC_BASE }, 1],
+  [{ chainId: OP, token: USDT_OP }, 1],
+  [{ chainId: ARB, token: WETH_ARB }, 2000],
+  [{ chainId: BASE, token: WETH_BASE }, 2000],
+  [{ chainId: ARB, token: zeroAddress }, 2000],
+  [{ chainId: OP, token: zeroAddress }, 2000],
+  [{ chainId: BASE, token: zeroAddress }, 2000],
+);
+
+const step = (id: string, over: Partial<TransactionStep> & Pick<TransactionStep, "inputTokens" | "outputToken">) =>
+  makeStep({ id, ...over });
+/** 100 USDC on Base to WETH, which came out as 98.5 dollars. */
+const simple = (over: Partial<ConsolidationState> = {}) =>
+  makeState({
+    sourceTokens: [usdc(BASE, 100)],
+    destinationToken: weth(0, BASE),
+    plan: [step("s1", { inputTokens: [usdc(BASE, 100)], outputToken: weth(0.04925, BASE) })],
+    prices: ALL_PRICES,
+    ...over,
+  });
+
+describe("runTotals", () => {
+  test("totals: used 100, received 98.5 → fees and price 1.5; one price missing → undefined", () => {
+    const totals = runTotals(simple());
+    expect(totals.usedUsd).toBeCloseTo(100);
+    expect(totals.receivedUsd).toBeCloseTo(98.5);
+    expect(totals.notMovedUsd).toBe(0);
+    expect(totals.feesAndPriceUsd).toBeCloseTo(1.5);
+
+    const noSource = runTotals(simple({ prices: prices([{ chainId: BASE, token: WETH_BASE }, 2000]) }));
+    expect(noSource).toMatchObject({ usedUsd: undefined, feesAndPriceUsd: undefined });
+    expect(noSource.receivedUsd).toBeCloseTo(98.5);
+    const noDestination = runTotals(simple({ prices: prices([{ chainId: BASE, token: USDC_BASE }, 1]) }));
+    expect(noDestination).toMatchObject({ receivedUsd: undefined, feesAndPriceUsd: undefined });
+    expect(noDestination.usedUsd).toBeCloseTo(100);
+  });
+
+  test("a record of an older version, without prices, has no totals", () => {
+    expect(runTotals(simple({ prices: undefined }))).toEqual({
+      usedUsd: undefined,
+      receivedUsd: undefined,
+      notMovedUsd: 0,
+      feesAndPriceUsd: undefined,
+      networkFeesUsd: undefined,
+    });
+  });
+
+  test("what arrived counts, not what was planned", () => {
+    const state = simple();
+    state.results.s1 = { ...state.results.s1, actualOutput: weth(0.045, BASE) };
+    expect(runTotals(state).receivedUsd).toBeCloseTo(90);
+    expect(runTotals(state).feesAndPriceUsd).toBeCloseTo(10);
+  });
+
+  test("skipped steps count as not moved, but not one that may have been sent", () => {
+    const state = makeState({
+      status: "partial",
+      sourceTokens: [usdc(BASE, 100), usdt(40)],
+      destinationToken: weth(0, BASE),
+      plan: [
+        step("s1", { inputTokens: [usdc(BASE, 100)], outputToken: weth(0.049, BASE) }),
+        step("s2", { status: "skipped", inputTokens: [usdt(40)], outputToken: weth(0.02, BASE) }),
+      ],
+      prices: ALL_PRICES,
+    });
+    const totals = runTotals(state);
+    expect(totals.usedUsd).toBeCloseTo(140);
+    expect(totals.notMovedUsd).toBeCloseTo(40);
+    expect(totals.receivedUsd).toBeCloseTo(98);
+    expect(totals.feesAndPriceUsd).toBeCloseTo(2);
+    expect(leftovers(state)).toEqual([{ kind: "kept", token: expect.objectContaining({ symbol: "USDT" }) }]);
+
+    const maybeSent = weth(0.01);
+    state.sourceTokens.push(maybeSent);
+    state.plan.push(
+      step("s3", {
+        status: "skipped",
+        chainId: ARB,
+        inputTokens: [maybeSent],
+        outputToken: usdc(ARB, 20),
+        error: { code: "TIMEOUT", title: "", message: "", recoverable: true, timestamp: 1 },
+        transactionHash: "0x1",
+      }),
+    );
+    expect(runTotals(state).notMovedUsd).toBeCloseTo(40);
+    expect(runTotals(state).feesAndPriceUsd).toBeUndefined();
+    expect(receivedAmount(state)).toBeUndefined();
+    expect(leftovers(state).map(({ kind }) => kind)).toEqual(["kept", "unsure"]);
+  });
+
+  test("a native coin that is kept back for gas isn't used, not moved or a fee", () => {
+    const eth = (amount: number) => makeToken(zeroAddress, BigInt(amount * 1e18), ARB, { symbol: "ETH", decimals: 18 });
+    const state = makeState({
+      status: "completed",
+      sourceTokens: [eth(1)],
+      destinationToken: usdc(ARB, 0),
+      plan: [step("s1", { inputTokens: [eth(0.9)], outputToken: usdc(ARB, 1790), estimatedGas: gas(10n ** 13n) })],
+      prices: ALL_PRICES,
+    });
+    const totals = runTotals(state);
+    expect(totals.usedUsd).toBeCloseTo(1800);
+    expect(totals.notMovedUsd).toBe(0);
+    expect(totals.feesAndPriceUsd).toBeCloseTo(10);
+    expect(totals.networkFeesUsd).toBeCloseTo(0.02);
+    expect(leftovers(state)).toEqual([]);
+
+    // Planning left all of it out: nothing pays for anything then.
+    state.plan = [];
+    expect(runTotals(state).usedUsd).toBeCloseTo(2000);
+    expect(runTotals(state).notMovedUsd).toBeCloseTo(2000);
+  });
+
+  test("a wallet that held less than the step needed: not 'not moved', and no fees", () => {
+    const state = simple({ status: "partial" });
+    const error = { code: "INSUFFICIENT_INPUT_BALANCE", title: "", message: "", recoverable: true, timestamp: 1 };
+    state.plan[0] = { ...state.plan[0], status: "skipped", error };
+    state.results = {};
+    expect(runTotals(state)).toMatchObject({ notMovedUsd: 0, feesAndPriceUsd: undefined });
+    expect(leftovers(state).map(({ kind }) => kind)).toEqual(["short"]);
+    expect(receivedAmount(state)).toBe(0n);
+  });
+
+  test("the Omnibridge to Gnosis delivers by itself, also when waiting for it was skipped", () => {
+    const usdcGnosis = makeToken(USDC_ETHEREUM, 50_000_000n, 100, { provenance: "b" });
+    const state = makeState({
+      status: "partial",
+      sourceTokens: [usdc(1, 50)],
+      destinationToken: usdcGnosis,
+      plan: [
+        step("b", { type: "gnosis-bridge", chainId: 1, inputTokens: [usdc(1, 50)], outputToken: usdcGnosis }),
+        step("w", {
+          type: "gnosis-wait",
+          status: "skipped",
+          chainId: 100,
+          inputTokens: [usdcGnosis],
+          outputToken: usdcGnosis,
+        }),
+      ],
+    });
+    expect(leftovers(state)).toEqual([
+      { kind: "arriving", token: expect.objectContaining({ amount: 50_000_000n }), fromChainId: 1 },
+    ]);
+    expect(receivedAmount(state)).toBe(0n);
+  });
+
+  test("a step whose last swap was skipped left its money halfway, and that isn't a fee", () => {
+    const bridged = usdc(BASE, 50, { provenance: "c" });
+    const state = makeState({
+      status: "partial",
+      sourceTokens: [usdc(ARB, 50)],
+      destinationToken: weth(0, BASE),
+      plan: [
+        step("b", { type: "bridge", inputTokens: [usdc(ARB, 50)], outputToken: usdc(BASE, 50, { provenance: "b" }) }),
+        step("a", {
+          type: "attestation",
+          chainId: BASE,
+          inputTokens: [usdc(BASE, 50, { provenance: "b" })],
+          outputToken: usdc(BASE, 50, { provenance: "a" }),
+        }),
+        step("c", {
+          type: "claim",
+          chainId: BASE,
+          inputTokens: [usdc(BASE, 50, { provenance: "b" })],
+          outputToken: bridged,
+        }),
+        step("s", { status: "skipped", inputTokens: [bridged], outputToken: weth(0.025, BASE) }),
+      ],
+      prices: ALL_PRICES,
+    });
+    const totals = runTotals(state);
+    expect(totals.notMovedUsd).toBeCloseTo(50);
+    expect(totals.receivedUsd).toBe(0);
+    expect(totals.feesAndPriceUsd).toBeCloseTo(0);
+    expect(leftovers(state)).toEqual([{ kind: "halfway", token: expect.objectContaining({ chainId: BASE }) }]);
+
+    // The claim skipped too: burned on one side and not minted on the other.
+    state.plan[2] = { ...state.plan[2], status: "skipped" };
+    delete state.results.c;
+    expect(leftovers(state)).toEqual([
+      { kind: "in-bridge", token: expect.objectContaining({ amount: 50_000_000n }), fromChainId: ARB },
+    ]);
+    expect(runTotals(state).notMovedUsd).toBeCloseTo(50);
+  });
+
+  test("what was kept back for gas, and a token that planning left out, isn't a fee either", () => {
+    const state = makeState({
+      status: "ready",
+      sourceTokens: [weth(1), usdt(40)],
+      destinationToken: usdc(ARB, 0),
+      plan: [step("s1", { status: "pending", inputTokens: [weth(0.9)], outputToken: usdc(ARB, 1790) })],
+      prices: ALL_PRICES,
+    });
+    const totals = runTotals(state);
+    expect(totals.notMovedUsd).toBeCloseTo(240);
+    expect(totals.feesAndPriceUsd).toBeCloseTo(10);
+  });
+
+  test("a source that is already at the destination counts as received", () => {
+    const state = makeState({
+      sourceTokens: [usdc(BASE, 30), usdt(40)],
+      destinationToken: usdc(BASE, 0),
+      plan: [step("s1", { inputTokens: [usdt(40)], outputToken: usdc(BASE, 39) })],
+      prices: ALL_PRICES,
+    });
+    expect(receivedAmount(state)).toBe(69_000_000n);
+    expect(runTotals(state)).toMatchObject({ notMovedUsd: 0 });
+    expect(runTotals(state).feesAndPriceUsd).toBeCloseTo(1);
+  });
+
+  test("a transfer to someone else: only what reached them is received", () => {
+    const state = makeState({
+      status: "partial",
+      sourceTokens: [usdc(BASE, 30)],
+      destinationToken: usdc(BASE, 0, { walletAddress: EXTERNAL }),
+      plan: [
+        step("t", {
+          type: "transfer",
+          status: "skipped",
+          inputTokens: [usdc(BASE, 30)],
+          outputToken: usdc(BASE, 30, { walletAddress: EXTERNAL }),
+        }),
+      ],
+      prices: ALL_PRICES,
+    });
+    expect(receivedAmount(state)).toBe(0n);
+    expect(runTotals(state).notMovedUsd).toBeCloseTo(30);
+  });
+
+  test("Railgun: the shielded amount is received", () => {
+    const railgunAddress = `0zk1${"q".repeat(123)}`;
+    const state = makeState({
+      sourceTokens: [usdc(BASE, 100)],
+      destinationToken: { ...usdc(BASE, 0), walletAddress: zeroAddress, railgunAddress },
+      plan: [
+        step("sh", { type: "shield", inputTokens: [usdc(BASE, 100)], outputToken: usdc(BASE, 99.75), railgunAddress }),
+      ],
+      prices: ALL_PRICES,
+    });
+    expect(receivedAmount(state)).toBe(99_750_000n);
+    expect(runTotals(state).feesAndPriceUsd).toBeCloseTo(0.25);
+  });
+
+  test("while it goes on, after a skip, the amount that will arrive isn't known", () => {
+    const state = makeState({
+      status: "paused",
+      sourceTokens: [usdc(BASE, 100), usdc(ARB, 40)],
+      destinationToken: weth(0, BASE),
+      plan: [
+        step("b", {
+          type: "bridge",
+          status: "skipped",
+          inputTokens: [usdc(ARB, 40)],
+          outputToken: usdc(BASE, 40, { provenance: "b" }),
+        }),
+        step("s", {
+          status: "pending",
+          inputTokens: [usdc(BASE, 100), usdc(BASE, 40, { provenance: "b" })],
+          outputToken: weth(0.07, BASE),
+        }),
+      ],
+      prices: ALL_PRICES,
+    });
+    expect(receivedAmount(state)).toBeUndefined();
+    expect(runTotals(state).notMovedUsd).toBeCloseTo(40);
+    // Once the executor gets there it takes the input out. An earlier version didn't note that on the step. With the
+    // executor itself: run-execution.test.tsx.
+    state.plan[1] = { ...state.plan[1], status: "failed", inputTokens: [usdc(BASE, 100)] };
+    expect(runTotals(state)).toMatchObject({ receivedUsd: undefined, feesAndPriceUsd: undefined });
+    expect(runTotals(state).notMovedUsd).toBeCloseTo(40);
+  });
+
+  test("network fees: every step that sends something, in dollars; skipped steps cost nothing", () => {
+    const state = simple({ status: "ready" });
+    state.plan = [
+      { ...state.plan[0], status: "pending", estimatedGas: gas(10n ** 13n) },
+      step("w", { type: "attestation", status: "pending", inputTokens: [usdc(BASE, 1)], outputToken: usdc(BASE, 1) }),
+      { ...state.plan[0], id: "s2", status: "skipped", estimatedGas: gas(10n ** 18n) },
+    ];
+    expect(runTotals(state).networkFeesUsd).toBeCloseTo(0.02);
+    state.plan[0] = { ...state.plan[0], estimatedGas: undefined };
+    expect(runTotals(state).networkFeesUsd).toBeUndefined();
+  });
+});
+
+const burnRoute = (over: Partial<TransactionStep> = {}): TransactionStep =>
+  ({
+    ...step("r", {
+      type: "route",
+      status: "pending",
+      inputTokens: [weth(0.5)],
+      outputToken: usdc(BASE, 1700, { provenance: "r" }),
+    }),
+    route: {
+      mode: "allowance-holder",
+      legs: [],
+      ending: { kind: "burn", destinationChainId: BASE, mintRecipient: WALLET },
+    },
+    ...over,
+  }) as unknown as TransactionStep;
+
+/** The words of a step as the run page shows them, as text: "Swap 420 USDC to WETH on Base". */
+function stepSentence(step: TransactionStep, done: boolean): string {
+  const text = (word: StepWord): string => {
+    if (typeof word === "string") return word;
+    if ("token" in word) return tokenText(word.token);
+    if ("symbol" in word) return word.symbol.symbol;
+    if ("address" in word) return formatAddress(word.address);
+    return chainNameOf(word.chainId);
+  };
+  const { what, where } = stepWords({ step, areInputsKnown: true, isOutputKnown: true }, done ? "did" : "will");
+  return [...what, ...where].map(text).join(" ");
+}
+
+describe("stepWords", () => {
+  test("a burn route's sentence names the swap, the bridge and both chains; totals treat it like swap then bridge", () => {
+    const route = burnRoute();
+    expect(stepSentence(route, false)).toBe("Swap 0.5 WETH and bridge 1,700 USDC from Arbitrum One to Base");
+    expect(stepSentence(route, true)).toBe("Swapped 0.5 WETH and bridged 1,700 USDC from Arbitrum One to Base");
+
+    const minted = usdc(BASE, 1700, { provenance: "r" });
+    const claim = step("c", { type: "claim", chainId: BASE, inputTokens: [minted], outputToken: usdc(BASE, 1700) });
+    const common = { sourceTokens: [weth(1)], destinationToken: usdc(BASE, 0), prices: ALL_PRICES };
+    const viaRoute = makeState({
+      ...common,
+      plan: [burnRoute({ status: "success", inputTokens: [weth(1)] }), claim],
+    });
+    const viaSwap = makeState({
+      ...common,
+      plan: [
+        step("x", { inputTokens: [weth(1)], outputToken: usdc(ARB, 1700, { provenance: "x" }) }),
+        step("r", {
+          type: "bridge",
+          inputTokens: [usdc(ARB, 1700, { provenance: "x" })],
+          outputToken: minted,
+        }),
+        claim,
+      ],
+    });
+    expect(runTotals(viaRoute)).toEqual(runTotals(viaSwap));
+    expect(runTotals(viaRoute).feesAndPriceUsd).toBeCloseTo(300);
+  });
+
+  test.each<[string, TransactionStep, string, string]>([
+    [
+      "swap",
+      step("s", { inputTokens: [usdc(BASE, 420)], outputToken: weth(0.2, BASE) }),
+      "Swap 420 USDC to WETH on Base",
+      "Swapped 420 USDC to WETH on Base",
+    ],
+    [
+      "swap of two tokens",
+      step("s", { inputTokens: [usdc(BASE, 420), weth(0.5, BASE)], outputToken: usdt(1) }),
+      "Swap 420 USDC + 0.5 WETH to USDT on Base",
+      "Swapped 420 USDC + 0.5 WETH to USDT on Base",
+    ],
+    [
+      "bridge with two inputs",
+      step("s", {
+        type: "bridge",
+        inputTokens: [usdc(ARB, 1000), usdc(ARB, 250.5, { provenance: "x" })],
+        outputToken: usdc(BASE, 1250),
+      }),
+      "Bridge 1,250.5 USDC from Arbitrum One to Base",
+      "Bridged 1,250.5 USDC from Arbitrum One to Base",
+    ],
+    [
+      "attestation",
+      step("s", { type: "attestation", chainId: BASE, inputTokens: [usdc(BASE, 1)], outputToken: usdc(BASE, 1) }),
+      "Wait for attestation on Base",
+      "Waited for attestation on Base",
+    ],
+    [
+      "claim",
+      step("s", { type: "claim", inputTokens: [usdc(BASE, 5)], outputToken: usdc(BASE, 5) }),
+      "Claim 5 USDC on Base",
+      "Claimed 5 USDC on Base",
+    ],
+    [
+      "transfer",
+      step("s", {
+        type: "transfer",
+        inputTokens: [usdc(BASE, 5)],
+        outputToken: usdc(BASE, 5, { walletAddress: EXTERNAL }),
+      }),
+      "Send 5 USDC to 0x9E21..D4aa on Base",
+      "Sent 5 USDC to 0x9E21..D4aa on Base",
+    ],
+    [
+      "gas top-up",
+      step("s", {
+        type: "gas-topup",
+        inputTokens: [makeToken(zeroAddress, 2n * 10n ** 15n, ARB, { symbol: "ETH", decimals: 18 })],
+        outputToken: usdc(BASE, 0),
+        gasTopUpDestinations: [
+          { chainId: BASE, address: WALLET, amountWei: "1" },
+          { chainId: OP, address: WALLET, amountWei: "1" },
+        ],
+      }),
+      "Top up gas with 0.002 ETH from Arbitrum One to Base + OP Mainnet",
+      "Topped up gas with 0.002 ETH from Arbitrum One to Base + OP Mainnet",
+    ],
+  ])("%s", (_name, transactionStep, will, did) => {
+    expect(stepSentence(transactionStep, false)).toBe(will);
+    expect(stepSentence(transactionStep, true)).toBe(did);
+  });
+});
+
+describe("moneyPlace", () => {
+  const paused = (plan: TransactionStep[]) =>
+    makeState({
+      status: "paused",
+      sourceTokens: [weth(1)],
+      destinationToken: usdc(BASE, 0),
+      plan,
+      prices: ALL_PRICES,
+    });
+  const error = (code: string) => ({ code, title: "", message: "", recoverable: true, timestamp: 1 }) as never;
+
+  test("a step that sent nothing: the money is still in its wallet", () => {
+    const stopped = burnRoute({ status: "failed", error: error("USER_REJECTED") });
+    expect(moneyPlace(paused([stopped]))).toEqual({
+      kind: "wallet",
+      tokens: [expect.objectContaining({ symbol: "WETH", chainId: ARB, walletAddress: WALLET })],
+    });
+  });
+
+  test("a claim: the money is on its way between the two chains", () => {
+    const route = burnRoute({ status: "success" });
+    const claim = step("c", {
+      type: "claim",
+      status: "failed",
+      chainId: BASE,
+      inputTokens: [route.outputToken],
+      outputToken: usdc(BASE, 1700),
+      error: error("RPC_ERROR"),
+    });
+    expect(moneyPlace(paused([route, claim]))).toEqual({
+      kind: "on-its-way",
+      token: expect.objectContaining({ symbol: "USDC", amount: 1_700_000_000n }),
+      fromChainIds: [ARB],
+      toChainIds: [BASE],
+    });
+  });
+
+  test("a batch: what is in the wallet, not what its first step would have made", () => {
+    const swap = step("x", {
+      status: "failed",
+      inputTokens: [weth(1)],
+      outputToken: usdc(ARB, 1700, { provenance: "x" }),
+      error: error("USER_REJECTED"),
+    });
+    const bridge = step("b", {
+      type: "bridge",
+      status: "failed",
+      inputTokens: [usdc(ARB, 1700, { provenance: "x" })],
+      outputToken: usdc(BASE, 1700, { provenance: "b" }),
+      error: error("USER_REJECTED"),
+    });
+    expect(moneyPlace(paused([swap, bridge]))).toEqual({
+      kind: "wallet",
+      tokens: [expect.objectContaining({ symbol: "WETH" })],
+    });
+  });
+
+  test("we don't say where it is when the step may have been sent", () => {
+    const hash = `0x${"1".repeat(64)}` as const;
+    const attempt = { startedAt: 1, sent: [{ hash, isFinalCall: true }] };
+    const rejected = error("USER_REJECTED");
+    for (const over of [
+      { error: rejected, attempt },
+      { error: rejected, attempt: { startedAt: 1, sent: [], open: true } },
+      { error: rejected, attempt: { startedAt: 1, sent: [], reported: true } },
+      { error: rejected, attempt: { startedAt: 1, sent: [], earlier: attempt.sent } },
+      { error: error("INSUFFICIENT_INPUT_BALANCE") },
+      { error: error("SAFE_CONFIRMATION_TIMEOUT") },
+      { error: undefined },
+      { error: error("SEND_UNCERTAIN") },
+      { error: error("TIMEOUT") },
+      { error: error("BUNDLE_NOT_CONFIRMED") },
+      { error: error("RPC_ERROR"), transactionHash: "0x1" },
+      { status: "executing" as const },
+    ]) {
+      const stopped = burnRoute({ status: "failed", ...over } as Partial<TransactionStep>);
+      expect(moneyPlace(paused([stopped]))).toBeNull();
+    }
+  });
+
+  test("a Safe transaction that is proposed can still be executed by the others", () => {
+    const execution = {
+      via: "safe",
+      safeAddress: EXTERNAL,
+      ownerAddress: WALLET,
+      threshold: 2,
+      safeVersion: "1.4.1",
+      batchId: "batch",
+    } as const;
+    const state = paused([burnRoute({ status: "failed", error: error("USER_REJECTED"), execution })]);
+    expect(moneyPlace(state)).toMatchObject({ kind: "wallet" });
+    state.metadata = { safe: { proposals: { batch: { status: "proposed" } as never } } };
+    expect(moneyPlace(state)).toBeNull();
+  });
+
+  test("a 1-of-1 Safe: rejected, but an earlier proposal at that nonce was posted and can be executed by anyone", () => {
+    const execution = {
+      via: "safe",
+      safeAddress: EXTERNAL,
+      ownerAddress: WALLET,
+      threshold: 1,
+      safeVersion: "1.4.1",
+      batchId: "batch",
+    } as const;
+    const state = paused([burnRoute({ status: "failed", error: error("USER_REJECTED"), execution })]);
+    const proposal = { status: "executing", threshold: 1 } as never;
+    state.metadata = { safe: { proposals: { batch: proposal } } };
+    expect(moneyPlace(state)).toMatchObject({ kind: "wallet" });
+    const replaced = { status: "executing", threshold: 1, replacedTxHashes: [`0x${"1".repeat(64)}`] } as never;
+    state.metadata = { safe: { proposals: { batch: replaced } } };
+    expect(moneyPlace(state)).toBeNull();
+  });
+
+  test("an error that doesn't prove it: only the version that saves every request can tell", () => {
+    const state = paused([burnRoute({ status: "failed", error: error("RPC_ERROR") })]);
+    expect(moneyPlace(state)).toMatchObject({ kind: "wallet" });
+    expect(moneyPlace({ ...state, prices: undefined })).toBeNull();
+  });
+});
+
+describe("every step that isn't one that moves money, when it may have been sent", () => {
+  const error = { code: "TIMEOUT", title: "", message: "", recoverable: true, timestamp: 1 } as never;
+  const unsure = { status: "skipped", error, transactionHash: `0x${"1".repeat(64)}` } as const;
+
+  test("a gas top-up: what it was paid with may still be there", () => {
+    const gas = usdc(BASE, 5);
+    const state = makeState({
+      status: "partial",
+      sourceTokens: [usdc(BASE, 100)],
+      destinationToken: usdc(BASE, 0),
+      plan: [
+        step("gas", {
+          type: "gas-topup",
+          ...unsure,
+          inputTokens: [gas],
+          outputToken: gas,
+          gasTopUpDestinations: [{ chainId: ARB, address: WALLET, amountWei: "1" }],
+        }),
+      ],
+      prices: ALL_PRICES,
+    });
+    expect(runOutcome(state).sources[0]).toMatchObject({
+      unsure: 5_000_000n,
+      forFeesElsewhere: 0n,
+      there: 95_000_000n,
+    });
+    expect(runOutcome(state).received).toEqual({ amount: 95_000_000n, certainty: "at-least" });
+    expect(runTotals(state)).toMatchObject({ receivedUsd: undefined, feesAndPriceUsd: undefined });
+  });
+
+  // These book nothing of their own: they take what a step before them made. And they never send.
+  test.each(["attestation", "gas-topup-wait", "gnosis-wait"] as const)("a %s is never unsure", (type) => {
+    const made = usdc(BASE, 50, { provenance: "b" });
+    const state = makeState({
+      status: "partial",
+      sourceTokens: [usdc(ARB, 50)],
+      destinationToken: usdc(BASE, 0),
+      plan: [
+        step("b", { type: "bridge", chainId: ARB, inputTokens: [usdc(ARB, 50)], outputToken: made }),
+        step("w", { type, chainId: BASE, ...unsure, inputTokens: [made], outputToken: made }),
+        step("c", {
+          type: "claim",
+          chainId: BASE,
+          status: "skipped",
+          inputTokens: [made],
+          outputToken: usdc(BASE, 50),
+        }),
+      ],
+      prices: ALL_PRICES,
+    });
+    delete state.results.w;
+    const { steps, sources } = runOutcome(state);
+    expect(steps.get("w")?.mayBeSent).toBe(false);
+    expect(sources[0]).toMatchObject({ used: 50_000_000n, unsure: 0n });
+  });
+});

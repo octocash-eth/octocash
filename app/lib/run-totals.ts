@@ -1,0 +1,179 @@
+import { formatUnits, zeroAddress } from "viem";
+import { runOutcome, type StepOutcome } from "./run-outcome";
+import { priceKey, WAIT_STEPS } from "./run-record";
+import { consolidateTokenAmounts, formatAdaptiveAmount } from "./tokens";
+import type { ConsolidationState, TokenAmount, TransactionStep } from "./types";
+
+/** In USD, with the prices saved in the state. Undefined when a needed price is missing, or when it isn't certain. */
+export interface RunTotals {
+  /** Without the native coin that is kept back for gas: that is in the network fees. */
+  usedUsd?: number;
+  receivedUsd?: number;
+  /** Stayed where it was, or moved but didn't arrive because a later step was skipped. */
+  notMovedUsd?: number;
+  /** used − not moved − received. Negative when prices moved in the person's favor. */
+  feesAndPriceUsd?: number;
+  /** Gas, as estimated when planning. Paid on top of the amounts. */
+  networkFeesUsd?: number;
+}
+
+/** How to call whoever gets the tokens. */
+export function receiverTitle(state: ConsolidationState, tense: "will" | "did"): string {
+  const verb = tense === "will" ? "receive" : "received";
+  if (state.destinationIsOwn) return `You ${verb}`;
+  const third = tense === "will" ? "receives" : verb;
+  if (state.destinationToken.railgunAddress) return `The Railgun address ${third}`;
+  // Older records don't say whose wallet it was.
+  return state.destinationIsOwn === false ? `The external wallet ${third}` : `The destination ${third}`;
+}
+
+/** USD value of an amount, with the prices saved in the state. */
+export function usdValue(state: ConsolidationState, token: TokenAmount): number | undefined {
+  if (token.amount === 0n) return 0;
+  const price = state.prices?.[priceKey(token)];
+  return price === undefined ? undefined : Number(formatUnits(token.amount, token.decimals)) * price;
+}
+
+/** Undefined when one of them is. */
+function sum(values: (number | undefined)[]): number | undefined {
+  return values.reduce((total, value) => (total === undefined || value === undefined ? undefined : total + value), 0);
+}
+
+/** The estimated gas of a step in USD. Undefined without a price or an estimate, 0 for a step that only waits. */
+export function stepFeeUsd(state: ConsolidationState, step: TransactionStep): number | undefined {
+  if (WAIT_STEPS.has(step.type)) return 0;
+  const price = state.prices?.[priceKey({ chainId: step.chainId, token: zeroAddress })];
+  if (price === undefined || !step.estimatedGas) return undefined;
+  return Number(formatUnits(step.estimatedGas.gasCostWei, 18)) * price;
+}
+
+/** All inputs of a step that takes one kind of token. */
+function totalInput(step: TransactionStep): TokenAmount {
+  return { ...step.inputTokens[0], amount: step.inputTokens.reduce((total, { amount }) => total + amount, 0n) };
+}
+
+export function runTotals(state: ConsolidationState): RunTotals {
+  const { steps, sources, received, leftovers } = runOutcome(state);
+  const usedUsd = sum(
+    sources.map(({ token, forFees, forFeesElsewhere }) =>
+      usdValue(state, { ...token, amount: token.amount - forFees - forFeesElsewhere }),
+    ),
+  );
+  const receivedUsd =
+    received.certainty === "exact"
+      ? usdValue(state, { ...state.destinationToken, amount: received.amount })
+      : undefined;
+  const isSure = leftovers.every(({ kind }) => kind !== "unsure" && kind !== "short");
+  const notMovedUsd = sum(
+    leftovers
+      .filter(({ kind }) => kind !== "unsure" && kind !== "short")
+      .map(({ token, isAmountUnknown }) => (isAmountUnknown ? undefined : usdValue(state, token))),
+  );
+  const isKnown = isSure && usedUsd !== undefined && receivedUsd !== undefined && notMovedUsd !== undefined;
+  const paying = [...steps.values()].filter(({ paysGas }) => paysGas);
+  return {
+    usedUsd,
+    receivedUsd,
+    notMovedUsd,
+    feesAndPriceUsd: isKnown ? usedUsd - notMovedUsd - receivedUsd : undefined,
+    // Gas may have been paid for a step that may have been sent.
+    networkFeesUsd: [...steps.values()].some(({ fate }) => fate === "unsure")
+      ? undefined
+      : sum(paying.map(({ step }) => stepFeeUsd(state, step))),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// What a step does, in words
+// ---------------------------------------------------------------------------
+
+export type StepTense = "will" | "doing" | "did";
+export type StepWord =
+  | string
+  | { token: TokenAmount }
+  | { symbol: TokenAmount }
+  | { address: string }
+  | { chainId: number };
+
+/** "0.8421 ETH". Without trailing zeros, for running text. */
+export function tokenText(token: TokenAmount): string {
+  return `${formatAdaptiveAmount(Number(formatUnits(token.amount, token.decimals)), 0)} ${token.symbol}`;
+}
+
+const VERBS: Record<TransactionStep["type"], [will: string, doing: string, did: string]> = {
+  swap: ["Swap", "Swapping", "Swapped"],
+  route: ["Swap", "Swapping", "Swapped"],
+  bridge: ["Bridge", "Bridging", "Bridged"],
+  "gnosis-bridge": ["Bridge", "Bridging", "Bridged"],
+  attestation: ["Wait for attestation", "Waiting for attestation", "Waited for attestation"],
+  "gnosis-wait": ["Wait for the Omnibridge", "Waiting for the Omnibridge", "Waited for the Omnibridge"],
+  claim: ["Claim", "Claiming", "Claimed"],
+  "gnosis-claim": ["Claim", "Claiming", "Claimed"],
+  transfer: ["Send", "Sending", "Sent"],
+  shield: ["Shield", "Shielding", "Shielded"],
+  "gas-topup": ["Top up gas with", "Topping up gas with", "Topped up gas with"],
+  "gas-topup-wait": ["Wait for gas", "Waiting for gas", "Gas delivered"],
+};
+
+/** "a + b + c" */
+const plus = (words: StepWord[]): StepWord[] => words.flatMap((word, index) => (index === 0 ? [word] : ["+", word]));
+
+/** What a step does, and where. In parts, so that the page can put icons in between. Amounts that aren't known are left out. */
+export function stepWords(
+  { step, areInputsKnown, isOutputKnown }: Pick<StepOutcome, "step" | "areInputsKnown" | "isOutputKnown">,
+  tense: StepTense,
+): { what: StepWord[]; where: StepWord[] } {
+  const form = { will: 0, doing: 1, did: 2 }[tense];
+  const verb = VERBS[step.type]?.[form] ?? "Transaction";
+  const here: StepWord[] = ["on", { chainId: step.chainId }];
+  const across = (chainId: number): StepWord[] => ["from", { chainId: step.chainId }, "to", { chainId }];
+  // Entries of one token, such as what a wallet held and what was swapped into it, are one amount.
+  const inputWord = (token: TokenAmount): StepWord => (areInputsKnown ? { token } : { symbol: token });
+  const output: StepWord = isOutputKnown ? { token: step.outputToken } : { symbol: step.outputToken };
+  const inputs = plus(consolidateTokenAmounts(step.inputTokens).map(inputWord));
+  const gasChains = plus(
+    [...new Set((step.gasTopUpDestinations ?? []).map(({ chainId }) => chainId))].map((chainId) => ({ chainId })),
+  );
+
+  switch (step.type) {
+    case "swap":
+    case "route":
+      if (step.route?.ending?.kind === "burn") {
+        const bridge = ["and bridge", "and bridging", "and bridged"][form];
+        return {
+          what: [verb, ...inputs, bridge, output],
+          where: across(step.route.ending.destinationChainId),
+        };
+      }
+      return { what: [verb, ...inputs, "to", { symbol: step.outputToken }], where: here };
+    case "bridge":
+    case "gnosis-bridge":
+      return { what: [verb, inputWord(totalInput(step))], where: across(step.outputToken.chainId) };
+    case "claim":
+    case "gnosis-claim":
+      return { what: [verb, output], where: here };
+    case "transfer":
+      return {
+        what: [verb, inputWord(totalInput(step)), "to", { address: step.outputToken.walletAddress }],
+        where: here,
+      };
+    case "shield":
+      return { what: [verb, inputWord(totalInput(step)), "into Railgun"], where: here };
+    case "gas-topup":
+      return {
+        what: [verb, inputWord(totalInput(step))],
+        where: ["from", { chainId: step.chainId }, "to", ...gasChains],
+      };
+    case "gas-topup-wait":
+      return { what: [verb], where: ["on", ...gasChains] };
+    default:
+      return { what: [verb], where: here };
+  }
+}
+
+/** What is going on while this step runs: "Swapping and bridging". */
+export function stepPhase(step: TransactionStep): string {
+  if (step.type === "route" && step.route?.ending?.kind === "burn") return "Swapping and bridging";
+  if (step.type === "gas-topup") return "Topping up gas";
+  return VERBS[step.type]?.[1] ?? "Consolidating";
+}

@@ -10,6 +10,7 @@ export default {
       "/privacy",
       "/dashboard",
       "/history",
+      "/run",
       // Add any other routes you want to prerender
     ];
   },

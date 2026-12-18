@@ -18,15 +18,24 @@ interface TokenRowCardProps {
   pricePending: boolean;
   /** False once the selection limit is reached; the card can then only be deselected. */
   canSelectMore: boolean;
-  /** Shown under the card's main line. Clicks in it don't select the card. */
+  /** Shown under the card's main line, and in it from md on, before the value. Clicks in it don't select the card. */
   children?: ReactNode;
+  /** Something in `children` needs fixing. */
+  isInvalid?: boolean;
 }
 
 /**
  * One token in one wallet. The checkbox is the control for keyboards and screen readers; for the mouse, a click
  * anywhere on the card outside its other controls does the same.
  */
-export function TokenRowCard({ row, usd, pricePending, canSelectMore, children }: TokenRowCardProps) {
+export function TokenRowCard({
+  row,
+  usd,
+  pricePending,
+  canSelectMore,
+  children,
+  isInvalid = false,
+}: TokenRowCardProps) {
   const formatFiat = useFormatFiat();
   const token = row.original;
   const isSelected = row.getIsSelected();
@@ -44,6 +53,7 @@ export function TokenRowCard({ row, usd, pricePending, canSelectMore, children }
     <div
       data-slot="token-card"
       data-state={isSelected ? "selected" : undefined}
+      data-invalid={isInvalid || undefined}
       onClick={(event) => {
         const target = event.target as HTMLElement;
         // Ignore the checkbox and the menu. The open menu is in a portal: outside the card in the page, but its
@@ -54,10 +64,14 @@ export function TokenRowCard({ row, usd, pricePending, canSelectMore, children }
       className={cn(
         "w-full cursor-pointer rounded-lg border border-border bg-card p-3 text-left text-card-foreground transition-colors hover:border-ring md:py-2.5",
         "data-[state=selected]:border-primary data-[state=selected]:bg-primary/8",
+        "data-[invalid]:border-destructive! data-[invalid]:hover:border-destructive!",
+        // From md on, the content under the main line moves into it: the wrappers step aside and the card lines up
+        // checkbox, icon, name, content, value and menu.
+        children && "md:flex md:items-center md:gap-3",
         !canToggle && "cursor-not-allowed opacity-60",
       )}
     >
-      <div className="flex items-center gap-3">
+      <div className={cn("flex items-center gap-3", children && "md:contents")}>
         <Checkbox
           data-row-action
           checked={isSelected}
@@ -73,7 +87,7 @@ export function TokenRowCard({ row, usd, pricePending, canSelectMore, children }
           symbol={token.symbol}
           decimals={token.decimals}
           name={token.name || token.symbol}
-          className="min-w-0 flex-1 gap-3"
+          className={cn("min-w-0 flex-1 gap-3", children && "md:contents")}
         >
           <div className="relative shrink-0">
             <TokenDisplayIcon className="size-11" />
@@ -95,7 +109,9 @@ export function TokenRowCard({ row, usd, pricePending, canSelectMore, children }
             </AddressDisplayRoot>
           </div>
 
-          <div className="shrink-0 text-right whitespace-nowrap tabular-nums">
+          <div
+            className={cn("shrink-0 text-right whitespace-nowrap tabular-nums md:order-2", children && "md:min-w-24")}
+          >
             {usd !== undefined ? (
               <div className="font-semibold">{formatFiat(usd)}</div>
             ) : pricePending ? (
@@ -112,13 +128,13 @@ export function TokenRowCard({ row, usd, pricePending, canSelectMore, children }
           </div>
         </TokenDisplayRoot>
 
-        <div data-row-action>
+        <div data-row-action className="md:order-2">
           <TokenActionsMenu token={token} tokenLabel={tokenLabel} />
         </div>
       </div>
 
       {children && (
-        <div data-row-action className="cursor-default">
+        <div data-row-action className="mt-3 cursor-default md:order-1 md:mt-0 md:w-[216px] md:shrink-0">
           {children}
         </div>
       )}

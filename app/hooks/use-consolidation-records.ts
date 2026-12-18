@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import {
   clearConsolidationRecords,
+  findRecord,
   getServerSnapshot,
   getSnapshot,
   removeConsolidationRecord,
@@ -9,7 +10,7 @@ import {
 } from "~/lib/consolidation-store";
 import type { ConsolidationState } from "~/lib/types";
 
-export { readStoredConsolidation, storeConsolidation } from "~/lib/consolidation-store";
+export { storeConsolidation } from "~/lib/consolidation-store";
 
 export function useConsolidationRecords() {
   const records = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
@@ -21,14 +22,7 @@ export function useConsolidationRecords() {
 
   // Get a single consolidation by ID
   const getConsolidation = (id: string): ConsolidationState | undefined => {
-    return records[id];
-  };
-
-  // Get incomplete consolidations (for recovery)
-  const getIncompleteConsolidations = (): ConsolidationState[] => {
-    return Object.values(records).filter(
-      (state) => state.status === "executing" || state.status === "paused" || state.status === "ready",
-    );
+    return findRecord(records, id);
   };
 
   return {
@@ -37,6 +31,5 @@ export function useConsolidationRecords() {
     getConsolidation,
     removeConsolidation: removeConsolidationRecord,
     clearAll: () => clearConsolidationRecords(Object.keys(records)),
-    getIncompleteConsolidations,
   };
 }

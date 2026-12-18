@@ -38,7 +38,7 @@ export function PlanError({ error, onRetry, autoRetry = false, attemptNumber }: 
   return (
     <Alert variant="destructive">
       <AlertCircle className="h-4 w-4" />
-      <AlertTitle>Planning Error{attemptNumber && attemptNumber > 0 ? ` (attempt ${attemptNumber})` : ""}</AlertTitle>
+      <AlertTitle>Planning Error</AlertTitle>
       <AlertDescription>
         <ScrollArea className="max-h-[300px] w-full">
           <p className="whitespace-pre-wrap break-words pr-3">{error}</p>

@@ -65,6 +65,22 @@ export function formatTokenAmount(token: TokenAmount): string {
 }
 
 /**
+ * Formats a number with adaptive decimal places based on the value:
+ * - >= 1000: 2 decimals
+ * - >= 1: 4 decimals
+ * - < 1: 6 decimals
+ *
+ * @param minDecimals - 0 for running text ("420 USDC"), 2 where amounts are lined up
+ */
+export function formatAdaptiveAmount(value: number, minDecimals = 2): string {
+  if (value !== 0 && value < 0.000001) return "<0.000001";
+  return value.toLocaleString(undefined, {
+    minimumFractionDigits: minDecimals,
+    maximumFractionDigits: value >= 1000 ? 2 : value >= 1 ? 4 : 6,
+  });
+}
+
+/**
  * The entered amount, or the whole balance if none was ever entered or the balance has dropped below it. An emptied
  * field is an entered amount: it counts as 0. Planning doesn't compare amounts with balances, so it would plan for more
  * than the wallet holds.

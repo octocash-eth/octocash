@@ -16,6 +16,10 @@ interface UseConsolidationPlanningOptions {
   planId: string; // Unique plan ID to use for this consolidation
   /** Account-kind lookup (enabled Safes + deployments); absent => all-EOA. */
   accounts?: AccountsMap;
+  /** Set it apart from an earlier plan with the same planId. */
+  revision?: number;
+  /** Runs first; what it throws is the planning error. Must be stable. */
+  beforePlanning?: () => Promise<void>;
 }
 
 /**
@@ -28,6 +32,8 @@ export function useConsolidationPlanning({
   enabled = true,
   planId,
   accounts,
+  revision,
+  beforePlanning,
 }: UseConsolidationPlanningOptions) {
   const connectedWallets = useConnectedAddresses();
 
@@ -76,10 +82,11 @@ export function useConsolidationPlanning({
   // outside planning so a settled (or cached) plan never shows a stale label.
   const [planningPhase, setPlanningPhase] = useState<PlanningPhase | null>(null);
 
-  const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ["consolidation-plan", planId, walletKey],
+  const { data, isLoading, isFetching, error, refetch } = useQuery({
+    queryKey: ["consolidation-plan", planId, walletKey, ...(revision === undefined ? [] : [revision])],
     queryFn: async () => {
       setPlanningPhase(null);
+      await beforePlanning?.();
       const warnings: string[] = [];
       const steps = await planConsolidation(
         sourceTokens,
@@ -139,6 +146,9 @@ export function useConsolidationPlanning({
   return {
     state,
     isPlanning: isLoading,
+    /** Also true while a plan that is already there is being made again. */
+    isFetching,
+    hasError: error !== null,
     /** Live planning phase while `isPlanning`; null otherwise. */
     planningPhase,
     planError: error instanceof Error ? error.message : "",
