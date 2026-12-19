@@ -1,9 +1,10 @@
-import { ChevronDown, ChevronUp, Inbox, Trash2 } from "lucide-react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { Ellipsis, Inbox, Trash2 } from "lucide-react";
+import { type RefObject, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
+import { UNKNOWN_RUN } from "~/components/history/history-card";
+import { HistoryList } from "~/components/history/history-list";
 import { SiteHeader } from "~/components/site";
 import { Button } from "~/components/ui/button";
-import { Card, CardAction, CardContent, CardFooter, CardHeader, CardTitle } from "~/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -12,24 +13,18 @@ import {
   DialogHeader,
   DialogTitle,
 } from "~/components/ui/dialog";
-import { Pagination } from "~/components/ui/pagination";
-import { Skeleton } from "~/components/ui/skeleton";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "~/components/ui/dropdown-menu";
 import { useActiveRun } from "~/context/run-provider";
+import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
-import { runOutcome } from "~/lib/run-outcome";
-import type { ConsolidationState } from "~/lib/types";
+import { type HistoryEntry, toHistoryEntry } from "~/lib/history-entry";
+import { currentRunLock } from "~/lib/run-lock";
 import { generateMeta } from "~/utils/meta";
-
-// Heavy components (viem/wagmi/CCTP/Gas.zip/Delora execution stack) are only needed when
-// a card is expanded, so keep them out of the initial route chunk for fast navigation.
-const ConsolidationTokensSummary = lazy(() =>
-  import("~/components/consolidation-tokens-summary").then((m) => ({ default: m.ConsolidationTokensSummary })),
-);
-const TransactionPlanViewer = lazy(() =>
-  import("~/components/transaction-plan/transaction-plan-viewer").then((m) => ({ default: m.TransactionPlanViewer })),
-);
-
-const PAGE_SIZE = 10;
 
 export function meta() {
   return generateMeta({
@@ -41,284 +36,146 @@ export function meta() {
 }
 
 export default function History() {
-  const { consolidations, removeConsolidation, clearAll } = useConsolidationRecords();
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
-  const [showDeleteAllConfirm, setShowDeleteAllConfirm] = useState(false);
-  const [pageIndex, setPageIndex] = useState(0);
-
-  const pageCount = Math.max(1, Math.ceil(consolidations.length / PAGE_SIZE));
-  const pagedConsolidations = consolidations.slice(pageIndex * PAGE_SIZE, (pageIndex + 1) * PAGE_SIZE);
-
-  useEffect(() => {
-    if (pageIndex > 0 && pageIndex >= pageCount) {
-      setPageIndex(pageCount - 1);
-    }
-  }, [pageCount, pageIndex]);
-
-  const handleDelete = (id: string) => {
-    removeConsolidation(id);
-  };
-
-  const handleDeleteAll = () => {
-    clearAll();
-    setShowDeleteAllConfirm(false);
-  };
-
-  const toggleExpanded = (id: string) => {
-    const newExpanded = new Set(expandedIds);
-    if (newExpanded.has(id)) {
-      newExpanded.delete(id);
-    } else {
-      newExpanded.add(id);
-    }
-    setExpandedIds(newExpanded);
-  };
-
-  const getStatusColor = (status: ConsolidationState["status"]) => {
-    switch (status) {
-      case "completed":
-        return "text-green-700 bg-green-100";
-      case "partial":
-        return "text-yellow-700 bg-yellow-100";
-      case "paused":
-        return "text-orange-700 bg-orange-100";
-      case "executing":
-        return "text-blue-700 bg-blue-100";
-      default:
-        return "text-gray-700 bg-gray-100";
-    }
-  };
+  const { consolidations, clearAll } = useConsolidationRecords();
+  const connected = useConnectedAddresses();
+  const activeId = useActiveRun()?.id;
+  const title = useRef<HTMLHeadingElement>(null);
+  const entries = useMemo(
+    () =>
+      consolidations
+        .map((state) => toHistoryEntry(state, { connected, isRunning: (id) => id === activeId }))
+        .filter((entry) => entry !== null),
+    [consolidations, connected, activeId],
+  );
 
   return (
-    <div className="flex flex-col min-h-svh bg-linear-to-br from-background to-accent/10">
+    <div className="flex min-h-svh flex-col bg-linear-to-br from-background to-accent/10">
       <SiteHeader />
-      <main className="flex-1 p-4">
-        <div className="w-full max-w-7xl mx-auto">
-          <div className="mb-6 flex items-center justify-between py-4">
-            <h2 className="font-grotesque text-2xl font-semibold tracking-[0.01em]">Consolidation History</h2>
-            <div className="flex items-center gap-2">
-              {consolidations.length > 0 && (
-                <Button variant="destructive" size="sm" onClick={() => setShowDeleteAllConfirm(true)}>
-                  Clear All
-                </Button>
-              )}
-            </div>
+      <main className="flex-1 p-4 pb-20">
+        <div className="mx-auto w-full max-w-7xl">
+          <div className="flex items-center justify-between py-4 max-md:pt-2">
+            <h1
+              ref={title}
+              tabIndex={-1}
+              className="font-grotesque text-2xl font-semibold tracking-[0.01em] outline-none"
+            >
+              History
+            </h1>
+            {entries.length > 0 && (
+              <HistoryMenu entries={entries} activeId={activeId} clearAll={clearAll} title={title} />
+            )}
           </div>
-
-          {consolidations.length === 0 ? (
-            <div className="text-center py-20 bg-card/70 rounded-lg border border-border/50">
-              <Inbox className="w-16 h-16 mx-auto mb-4 text-muted-foreground/50" />
-              <p className="text-lg font-medium mb-2">No consolidations yet</p>
-              <p className="text-muted-foreground text-sm mb-6">Run a consolidation to see it here.</p>
-              <Link to="/dashboard">
-                <Button variant="default">Start Consolidating</Button>
-              </Link>
-            </div>
-          ) : (
-            <>
-              <div className="space-y-3">
-                {pagedConsolidations.map((consolidation) => (
-                  <ConsolidationCard
-                    key={consolidation.id}
-                    consolidation={consolidation}
-                    expanded={expandedIds.has(consolidation.id)}
-                    onToggle={() => toggleExpanded(consolidation.id)}
-                    onDelete={() => handleDelete(consolidation.id)}
-                    getStatusColor={getStatusColor}
-                  />
-                ))}
-              </div>
-
-              {pageCount > 1 && (
-                <div className="mt-8">
-                  <Pagination
-                    pageIndex={pageIndex}
-                    pageSize={PAGE_SIZE}
-                    pageCount={pageCount}
-                    onPageChange={setPageIndex}
-                  />
-                </div>
-              )}
-            </>
-          )}
+          <HistoryList entries={entries} emptyState={<NoHistory />} />
         </div>
       </main>
-
-      {/* Delete All Confirmation Dialog */}
-      <Dialog open={showDeleteAllConfirm} onOpenChange={setShowDeleteAllConfirm}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Clear All History?</DialogTitle>
-            <DialogDescription>
-              This will permanently delete all consolidation records. This action cannot be undone.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setShowDeleteAllConfirm(false)}>
-              Cancel
-            </Button>
-            <Button variant="destructive" onClick={handleDeleteAll}>
-              Delete All
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }
 
-function ExpandedCardSkeleton() {
+function NoHistory() {
   return (
-    <div className="space-y-6">
-      <div className="space-y-3">
-        <Skeleton className="h-4 w-32" />
-        <Skeleton className="h-20 w-full" />
-      </div>
-      <div className="space-y-3">
-        <Skeleton className="h-4 w-32" />
-        <Skeleton className="h-32 w-full" />
-      </div>
+    <div className="rounded-lg border border-border/50 bg-card/70 px-5 py-20 text-center">
+      <Inbox aria-hidden className="mx-auto mb-4 size-16 text-muted-foreground/50" />
+      <p className="mb-2 text-lg font-medium">No consolidations yet</p>
+      <p className="mb-6 text-sm text-muted-foreground">Run a consolidation to see it here.</p>
+      <Button asChild className="max-md:h-11">
+        <Link to="/dashboard">Start consolidating</Link>
+      </Button>
     </div>
   );
 }
 
-interface ConsolidationCardProps {
-  consolidation: ConsolidationState;
-  expanded: boolean;
-  onToggle: () => void;
-  onDelete: () => void;
-  getStatusColor: (status: ConsolidationState["status"]) => string;
+interface HistoryMenuProps {
+  entries: HistoryEntry[];
+  activeId: string | undefined;
+  clearAll: (keepIds: string[]) => void;
+  /** Gets the focus when the menu is gone. */
+  title: RefObject<HTMLHeadingElement | null>;
 }
 
-/** A payment that ended says what became of it; everything else says its status. */
-function statusLabel(run: ConsolidationState): string {
-  if (!run.payment || (run.status !== "completed" && run.status !== "partial")) return run.status;
-  const fate = runOutcome(run).payment?.fate;
-  return fate === "done" ? "Sent" : fate === "unsure" ? "Not certain" : "Not sent";
-}
+function HistoryMenu({ entries, activeId, clearAll, title }: HistoryMenuProps) {
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const [isAsking, setIsAsking] = useState(false);
+  const [isRefused, setIsRefused] = useState(false);
+  const unfinished = entries.filter(({ id, needsAttention }) => needsAttention && id !== activeId).length;
+  const isRunning = entries.some(({ id }) => id === activeId);
 
-function ConsolidationCard({ consolidation, expanded, onToggle, onDelete, getStatusColor }: ConsolidationCardProps) {
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-  const date = new Date(consolidation.updatedAt);
-  const sourceChains = Array.from(new Set(consolidation.sourceTokens.map((t) => t.chainId)));
-
-  const completedSteps = consolidation.plan.filter((s) => s.status === "success").length;
-  const totalSteps = consolidation.plan.length;
-  const isRunning = useActiveRun()?.id === consolidation.id;
-  const isUnfinished = ["executing", "paused", "ready"].includes(consolidation.status);
-
-  const handleDeleteClick = () => {
-    setShowDeleteConfirm(false);
-    onDelete();
+  const clear = async () => {
+    // Another tab may have started a run, and this one only hears of it after a while.
+    const lock = await currentRunLock();
+    if (lock.held && lock.id === null && activeId === undefined) {
+      setIsRefused(true);
+      return;
+    }
+    const runIds = [activeId, lock.held ? lock.id : undefined];
+    clearAll(runIds.filter((id) => typeof id === "string"));
+    setIsAsking(false);
   };
 
   return (
     <>
-      <Card
-        className={`bg-card/70 border-secondary/30 hover:border-secondary/60 transition-colors gap-0 py-0 ${expanded ? "border-secondary/60" : "cursor-pointer"}`}
-        onClick={expanded ? undefined : onToggle}
-      >
-        <CardHeader className="py-4">
-          <div className="flex items-center gap-3 mb-2">
-            <CardTitle className="text-lg">
-              {date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
-            </CardTitle>
-            <span className={`px-2.5 py-1 rounded-md text-xs font-medium ${getStatusColor(consolidation.status)}`}>
-              {statusLabel(consolidation)}
-            </span>
-          </div>
-          <div className="flex items-center gap-3 text-sm text-muted-foreground">
-            <span>
-              {consolidation.sourceTokens.length} token{consolidation.sourceTokens.length !== 1 ? "s" : ""} across{" "}
-              {sourceChains.length} chain{sourceChains.length !== 1 ? "s" : ""}
-            </span>
-            <span className="text-muted-foreground/50">•</span>
-            <span>
-              {completedSteps}/{totalSteps} steps completed
-            </span>
-          </div>
-          <div className="text-xs text-muted-foreground/70 mt-1">ID: {consolidation.id}</div>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            ref={menuButton}
+            variant="outline"
+            size="icon"
+            aria-label="More history options"
+            className="max-md:size-10"
+          >
+            <Ellipsis />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          <DropdownMenuItem
+            variant="destructive"
+            // There is nothing to clear but the run in progress, which stays.
+            disabled={isRunning && entries.length === 1}
+            onSelect={() => {
+              setIsRefused(false);
+              setIsAsking(true);
+            }}
+            className="max-md:min-h-10"
+          >
+            <Trash2 />
+            Clear all history
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
 
-          {/* On a phone, Resume goes below the text: next to it there is no room. */}
-          <CardAction className="flex items-center gap-2 max-sm:contents">
-            {isUnfinished && (
-              <Button
-                asChild
-                size="sm"
-                variant="outline"
-                className="max-sm:col-start-1 max-sm:row-start-4 max-sm:mt-1 max-sm:h-10 max-sm:justify-self-start max-sm:px-5"
-              >
-                <Link to={`/run?id=${encodeURIComponent(consolidation.id)}`} onClick={(e) => e.stopPropagation()}>
-                  {isRunning ? "View" : "Resume"}
-                </Link>
-              </Button>
-            )}
-            <Button
-              variant="link"
-              size="icon"
-              className="max-sm:col-start-2 max-sm:row-span-2 max-sm:row-start-1"
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggle();
-              }}
-              aria-label={expanded ? "Collapse" : "Expand"}
-            >
-              {expanded ? <ChevronUp className="w-5 h-5" /> : <ChevronDown className="w-5 h-5" />}
-            </Button>
-          </CardAction>
-        </CardHeader>
-
-        {expanded && (
-          <CardContent className="border-t border-border bg-muted/30 py-5 space-y-6">
-            <Suspense fallback={<ExpandedCardSkeleton />}>
-              {/* Source & Final Tokens */}
-              <ConsolidationTokensSummary state={consolidation} />
-
-              {/* Transaction Steps */}
-              <div>
-                <h4 className="text-sm font-medium mb-3 text-muted-foreground">Transaction Steps</h4>
-                <div className="bg-background rounded-lg border border-border p-3">
-                  <TransactionPlanViewer state={consolidation} />
-                </div>
-              </div>
-            </Suspense>
-          </CardContent>
-        )}
-
-        {expanded && (
-          <CardFooter className="border-t border-border py-4 justify-end">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={(e) => {
-                e.stopPropagation();
-                setShowDeleteConfirm(true);
-              }}
-              className="text-destructive hover:text-destructive hover:bg-destructive/10"
-              aria-label="Delete consolidation"
-            >
-              <Trash2 className="w-4 h-4" />
-              Delete
-            </Button>
-          </CardFooter>
-        )}
-      </Card>
-
-      {/* Delete Confirmation Dialog */}
-      <Dialog open={showDeleteConfirm} onOpenChange={setShowDeleteConfirm}>
-        <DialogContent>
+      <Dialog open={isAsking} onOpenChange={setIsAsking}>
+        <DialogContent
+          showCloseButton={false}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            (menuButton.current ?? title.current)?.focus();
+          }}
+        >
           <DialogHeader>
-            <DialogTitle>Delete Consolidation?</DialogTitle>
+            <DialogTitle>Clear all history?</DialogTitle>
             <DialogDescription>
-              This will permanently delete this consolidation record. This action cannot be undone.
+              This will permanently delete all runs saved in this browser. This can't be undone.
             </DialogDescription>
           </DialogHeader>
+          {unfinished > 0 && (
+            <p className="text-sm font-medium">
+              {unfinished === 1
+                ? "1 unfinished run will be lost, and you won't be able to finish it."
+                : `${unfinished} unfinished runs will be lost, and you won't be able to finish them.`}
+            </p>
+          )}
+          {isRunning && <p className="text-sm">The run in progress stays.</p>}
+          {isRefused && (
+            <p role="alert" className="text-sm font-medium">
+              {UNKNOWN_RUN}
+            </p>
+          )}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowDeleteConfirm(false)}>
+            <Button variant="outline" className="max-md:h-11" onClick={() => setIsAsking(false)}>
               Cancel
             </Button>
-            <Button variant="destructive" onClick={handleDeleteClick}>
-              Delete
+            <Button variant="destructive" className="max-md:h-11" onClick={() => void clear()}>
+              Clear all
             </Button>
           </DialogFooter>
         </DialogContent>

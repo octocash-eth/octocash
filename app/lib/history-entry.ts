@@ -1,0 +1,314 @@
+import { type Address, zeroAddress } from "viem";
+import { getErrorMessage } from "./errors";
+import { checkedRecord, warnLeftOut } from "./history-record";
+import { gatheredAmount, paymentNeed, paymentStep } from "./payment";
+import { missingText, paymentMayBeOut } from "./payment-topup";
+import { type Received, type RunOutcome, runOutcome } from "./run-outcome";
+import { currentPhase, type RunTotals, runTotals, tokenText } from "./run-totals";
+import { chainNameOf } from "./step-progress";
+import { consolidateTokenAmounts } from "./tokens";
+import {
+  type ConsolidationState,
+  ERROR_CODES,
+  type TokenAmount,
+  type TransactionError,
+  type TransactionStep,
+} from "./types";
+
+export type HistoryStatus = "running" | "paused" | "partial" | "not-sent" | "unsure" | "completed";
+
+export const STATUS_LABELS: Record<HistoryStatus, string> = {
+  running: "In progress",
+  paused: "Paused",
+  partial: "Partial",
+  "not-sent": "Not sent",
+  unsure: "Not certain",
+  completed: "Completed",
+};
+
+/** A saved run, ready to show, search and group. */
+export interface HistoryEntry {
+  id: string;
+  kind: "consolidation" | "payment";
+  status: HistoryStatus;
+  /** Only a paused run: it waits for the person. */
+  needsAttention: boolean;
+  /** One sentence about what stopped or what is going on. Null when completed. */
+  statusLine: string | null;
+  /** What the person put in, each token of each wallet once. */
+  sources: TokenAmount[];
+  /**
+   * What the destination gets. For a payment that isn't finished: the exact amount the recipient will get. The
+   * amount is only exact when `resultCertainty` says so.
+   */
+  result: TokenAmount;
+  /** The run is over or the payment is done, so `result` isn't a plan anymore. */
+  resultIsActual: boolean;
+  resultCertainty: Received["certainty"];
+  /** Without values when no price was saved that gives one. */
+  totals: RunTotals;
+  hasValues: boolean;
+  /** Whose the destination is. Only "external" when the record says so. */
+  owner: "own" | "external" | "unknown";
+  /** The address that gets the money; a 0zk address for Railgun. */
+  recipient: string;
+  /** Chains and wallets of the sources. The destination is in `result` and `recipient`. */
+  chainIds: number[];
+  wallets: Address[];
+  finishedAt: number;
+  /**
+   * Where to look: the payment's transaction, or the last step of a consolidation that was done. Having a hash doesn't
+   * mean it was paid: a payment that isn't certain gives the hash it may have gone out with.
+   */
+  transactionHash?: string;
+  state: ConsolidationState;
+}
+
+const sameAddress = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+const errorOf = (state: ConsolidationState, step: TransactionStep): TransactionError | undefined =>
+  state.results[step.id]?.error ?? step.error;
+
+/** The symbols a step takes in, each once. A step saved without inputs (the first version) names what it makes. */
+function symbolsOf(step: TransactionStep): string {
+  const tokens = step.inputTokens.length > 0 ? step.inputTokens : [step.outputToken];
+  return [...new Set(tokens.map(({ symbol }) => symbol))].join(" + ");
+}
+
+/** The chains a gas top-up fills, not the one it is paid from. */
+const topUpChains = (step: TransactionStep) =>
+  [
+    ...new Set((step.gasTopUpDestinations ?? [{ chainId: step.chainId }]).map(({ chainId }) => chainNameOf(chainId))),
+  ].join(", ");
+
+/** "Swap of WETH on Base": what a step does, as the start of a sentence. */
+function stepName(step: TransactionStep): string {
+  const chain = chainNameOf(step.chainId);
+  const tokens = symbolsOf(step);
+  switch (step.type) {
+    case "swap":
+    case "route":
+      return `Swap of ${tokens} on ${chain}`;
+    case "bridge":
+    case "gnosis-bridge":
+      return `Bridge of ${tokens} from ${chain}`;
+    case "claim":
+    case "gnosis-claim":
+      return `Claim of ${tokens} on ${chain}`;
+    case "transfer":
+      return step.exactAmount !== undefined ? `Payment on ${chain}` : `Transfer of ${tokens} on ${chain}`;
+    case "shield":
+      return `Shielding of ${tokens} on ${chain}`;
+    case "gas-topup":
+      return `Gas top-up to ${topUpChains(step)}`;
+    case "gas-topup-wait":
+      return `Waiting for gas on ${topUpChains(step)}`;
+    case "attestation":
+      return `Waiting for the bridge attestation on ${chain}`;
+    case "gnosis-wait":
+      return `Waiting for the Omnibridge on ${chain}`;
+    default:
+      return `A step on ${chain}`;
+  }
+}
+
+function statusOf(state: ConsolidationState, isRunning: boolean, fate: string | undefined): HistoryStatus {
+  if (state.status === "executing" && isRunning) return "running";
+  // Whatever was skipped on the way: they got the exact amount, and nobody may pay it again.
+  if (fate === "done") return "completed";
+  if (state.status !== "completed" && state.status !== "partial") return "paused";
+  // A payment that ended says what became of it.
+  if (fate === undefined) return state.status;
+  return fate === "unsure" ? "unsure" : "not-sent";
+}
+
+/** Why a payment fell short: what the run gathered was enough, but the wallet holds less now, or too little arrived. */
+function shortReason(state: ConsolidationState, pay: TransactionStep): string {
+  return gatheredAmount(pay, state.results, state.plan) >= paymentNeed(pay)
+    ? "the wallet now holds less than it needs"
+    : "less arrived than it needs";
+}
+
+/** A payment that waits for more money: how much, and where what it has is. */
+function shortLine(state: ConsolidationState, pay: TransactionStep): string {
+  const missing = errorOf(state, pay)?.missing;
+  const gathered = gatheredAmount(pay, state.results, state.plan);
+  const hasArrived = gathered >= paymentNeed(pay);
+  const why = missing
+    ? `You need ${missingText(state, missing)} more${hasArrived ? `, because ${shortReason(state, pay)}` : ""}.`
+    : `The payment is paused because ${shortReason(state, pay)}.`;
+  // The wallet spent some of it elsewhere, so nobody knows how much is left there.
+  const isPlaceKnown = !hasArrived && gathered > 0n;
+  // A swap into a native coin is counted at its least, so that amount isn't certain.
+  const { outputToken } = pay;
+  const money =
+    outputToken.token === zeroAddress ? "the money" : `your ${tokenText({ ...outputToken, amount: gathered })}`;
+  const place = `${money} is in your wallet on ${chainNameOf(pay.chainId)}.`;
+  if (paymentMayBeOut(state)) {
+    const unsure = `${why} We can't tell if an earlier try was sent.`;
+    return isPlaceKnown ? `${unsure} ${place[0].toUpperCase()}${place.slice(1)}` : unsure;
+  }
+  return isPlaceKnown ? `${why} Nothing has been sent, and ${place}` : `${why} Nothing has been sent.`;
+}
+
+/** The tokens that never left their wallet. Null when it is about something else as well, or not certain. */
+function notMovedLine(leftovers: RunOutcome["leftovers"], failed: TransactionError | undefined): string | null {
+  if (leftovers.length === 0 || !leftovers.every(({ kind, isAmountUnknown }) => kind === "kept" && !isAmountUnknown))
+    return null;
+  const tokens = consolidateTokenAmounts(leftovers.map(({ token }) => token));
+  const names = new Intl.ListFormat("en").format(tokens.map((token) => tokenText(token)));
+  // "Stayed", not "is still": the person can have moved it since.
+  if (tokens.length === 1) {
+    const why = failed ? `: ${failed.title}` : "";
+    return `${names} wasn't moved${why}. It stayed in your wallet on ${chainNameOf(tokens[0].chainId)}.`;
+  }
+  const wallets = unique(tokens.map(({ walletAddress }) => walletAddress));
+  return `${names} weren't moved. They stayed in your ${wallets.length === 1 ? "wallet" : "wallets"}.`;
+}
+
+function statusLineOf(
+  state: ConsolidationState,
+  status: HistoryStatus,
+  leftovers: RunOutcome["leftovers"],
+  pay: TransactionStep | undefined,
+): string | null {
+  const stopped = state.plan.find((step) => step.status === "failed");
+  switch (status) {
+    case "completed":
+      return null;
+    case "unsure":
+      return `${getErrorMessage(ERROR_CODES.PAYMENT_UNCERTAIN)[0]}.`;
+    case "running":
+      return `${currentPhase(state)}.`;
+    case "not-sent": {
+      const error = pay && errorOf(state, pay);
+      if (!error) return "The payment wasn't sent.";
+      if (error.code === ERROR_CODES.PAYMENT_SHORTFALL) return `The payment wasn't sent: ${shortReason(state, pay)}.`;
+      return `The payment wasn't sent: ${error.title}.`;
+    }
+    case "partial": {
+      const left = state.plan.filter((step) => step.status === "skipped" || step.status === "failed");
+      const failed = left.find((step) => errorOf(state, step));
+      const notMoved = notMovedLine(leftovers, failed && errorOf(state, failed));
+      if (notMoved) return notMoved;
+      if (failed) return `${stepName(failed)}: ${errorOf(state, failed)?.title}.`;
+      return left.length === 1 ? "1 step was skipped." : `${left.length} steps were skipped.`;
+    }
+    case "paused": {
+      const error = stopped && errorOf(state, stopped);
+      if (stopped && error) {
+        if (error.code === ERROR_CODES.PAYMENT_SHORTFALL && stopped === pay) return shortLine(state, stopped);
+        return `${stepName(stopped)}: ${error.title}.`;
+      }
+      if (stopped) return `${stepName(stopped)} didn't finish.`;
+      if (!hasTried(state)) return "It hasn't started yet.";
+      return "It stopped before it finished, for example when the tab was closed.";
+    }
+  }
+}
+
+/** Whether anything was tried: a retry, a skip or a top-up also leave a run ready, in the middle. */
+function hasTried(state: ConsolidationState): boolean {
+  return (
+    state.status === "executing" ||
+    Object.keys(state.results).length > 0 ||
+    (state.payment?.earlierTries?.length ?? 0) > 0 ||
+    state.plan.some(
+      (step) =>
+        step.status !== "pending" ||
+        step.attempt !== undefined ||
+        step.transactionHash !== undefined ||
+        step.retryHints !== undefined,
+    )
+  );
+}
+
+function ownerOf(state: ConsolidationState, recipient: string, connected: readonly Address[]): HistoryEntry["owner"] {
+  // A payment's `destinationIsOwn` is about its holding wallet; whoever is paid has their own mark.
+  const mark = state.payment ? state.payment.recipientIsOwn : state.destinationIsOwn;
+  if (mark !== undefined) return mark ? "own" : "external";
+  // Without a mark we only know it from the wallets connected now. Nobody can tell whose a 0zk address is.
+  return !state.destinationToken.railgunAddress && connected.some((wallet) => sameAddress(wallet, recipient))
+    ? "own"
+    : "unknown";
+}
+
+function unique<T extends string | number>(values: T[]): T[] {
+  return values.filter(
+    (value, index) =>
+      values.findIndex((other) => String(other).toLowerCase() === String(value).toLowerCase()) === index,
+  );
+}
+
+/**
+ * One saved run as one entry. Null for a record that can't be read; a record that is only old gives an entry, without
+ * the values it never saved.
+ */
+export function toHistoryEntry(
+  saved: ConsolidationState,
+  ctx: { connected: readonly Address[]; isRunning: (id: string) => boolean },
+): HistoryEntry | null {
+  let state: ConsolidationState;
+  try {
+    state = checkedRecord(saved);
+  } catch (error) {
+    warnLeftOut(saved?.id, error);
+    return null;
+  }
+  // Outside the try: a failure of the caller's own function is not a damaged record.
+  const isRunning = state.status === "executing" && ctx.isRunning(state.id);
+  try {
+    const isPayment = state.kind === "payment" || state.payment !== undefined;
+    const outcome = runOutcome(state);
+    const pay = isPayment ? paymentStep(state) : undefined;
+    if (isPayment && (!pay || !state.payment)) throw new Error("Missing: the payment or its step");
+
+    const fate = outcome.payment?.fate;
+    const isOver = state.status === "completed" || state.status === "partial" || fate === "done";
+    const status = statusOf(state, isRunning, fate);
+    const { received } = outcome;
+    // A payment's destination is the holding wallet; the result is what the recipient gets.
+    const result: TokenAmount =
+      isPayment && pay
+        ? { ...pay.outputToken, amount: received.amount }
+        : { ...state.destinationToken, amount: received.amount };
+
+    const totals = runTotals(state);
+    // Without saved prices there is no value: an amount of zero is worth 0 with or without one.
+    const hasPrices = Object.keys(state.prices ?? {}).length > 0;
+    const hasValues = hasPrices && (totals.usedUsd !== undefined || totals.receivedUsd !== undefined);
+    const recipient =
+      state.payment?.recipient ?? state.destinationToken.railgunAddress ?? state.destinationToken.walletAddress;
+    // A payment gives the hash that is known, also when it isn't certain that it was paid.
+    const lastDone = [...state.plan]
+      .reverse()
+      .find((step) => outcome.steps.get(step.id)?.fate === "done" && outcome.steps.get(step.id)?.hash);
+    const hashStep = pay ?? lastDone;
+    const hash = hashStep && outcome.steps.get(hashStep.id)?.hash;
+    const sources = outcome.sources.map(({ token }) => token);
+
+    return {
+      id: state.id,
+      kind: isPayment ? "payment" : "consolidation",
+      status,
+      needsAttention: status === "paused",
+      statusLine: statusLineOf(state, status, outcome.leftovers, pay),
+      sources,
+      result,
+      resultIsActual: isOver,
+      resultCertainty: received.certainty,
+      totals: hasValues ? totals : {},
+      hasValues,
+      owner: ownerOf(state, recipient, ctx.connected),
+      recipient,
+      chainIds: unique(sources.map(({ chainId }) => chainId)),
+      wallets: unique(sources.map(({ walletAddress }) => walletAddress)),
+      finishedAt: state.updatedAt,
+      ...(hash ? { transactionHash: hash } : {}),
+      state,
+    };
+  } catch (error) {
+    warnLeftOut(state.id, error);
+    return null;
+  }
+}

@@ -617,5 +617,6 @@ export function attemptSender(step: TransactionStep, state: ConsolidationState, 
     // Claims for a Safe are permissionless and go out from the connected wallet.
     return accountFor(toAccountsMap(state.accounts), receiver).kind === "safe" ? connected : receiver;
   }
-  return step.inputTokens[0].walletAddress;
+  // Attestations and claims of the first version were saved without inputs.
+  return (step.inputTokens[0] ?? step.outputToken).walletAddress;
 }

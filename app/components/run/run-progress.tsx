@@ -8,7 +8,7 @@ import { getErrorMessage, RUNS_UNREADABLE } from "~/lib/errors";
 import { paymentStep } from "~/lib/payment";
 import { paymentMayBeOut } from "~/lib/payment-topup";
 import { moneyPlace, runOutcome, unsureAbout } from "~/lib/run-outcome";
-import { stepPhase, tokenText } from "~/lib/run-totals";
+import { currentPhase, tokenText } from "~/lib/run-totals";
 import { getChainName } from "~/lib/tokens";
 import { type ConsolidationState, ERROR_CODES, type TransactionError } from "~/lib/types";
 import { formatAddress } from "~/lib/utils";
@@ -17,12 +17,6 @@ import { InfoCard, Obstacles, RunLayout, withHistoryLink } from "./run-layout";
 import { type PaymentActions, paymentPauseOf, paymentPauseText, ShortChoices, UnsureChoices } from "./run-payment";
 import { RunSteps } from "./run-steps";
 import { RunSummary } from "./run-summary";
-
-/** What is going on now, in a few words. */
-export function currentPhase(state: ConsolidationState): string {
-  const step = state.plan.find(({ status }) => status === "executing");
-  return step ? stepPhase(step) : "Preparing the next step";
-}
 
 interface RunProgressProps {
   state: ConsolidationState;

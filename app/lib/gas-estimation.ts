@@ -26,9 +26,7 @@ import { buildPlannedRouteCalls } from "./routing/route-calls";
 import type { GasEstimateSource, StepGasEstimate, TokenAmount, TransactionStep } from "./types";
 
 // Note: native-token USD pricing is intentionally not handled here. Gas costs are
-// tracked in native wei; fiat conversion belongs at the UI layer (see
-// `GasCostTooltip` in `plan-card.tsx`, which reads native price via
-// `usePrice(chainId, zeroAddress)` and formats with `useFormatFiat`).
+// tracked in native wei; the totals of a run (`run-totals.ts`) give them a value.
 
 export type OperationType =
   | "erc20-approval"

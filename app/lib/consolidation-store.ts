@@ -131,8 +131,10 @@ export function removeConsolidationRecord(id: string) {
   keepRemoval(id, updatedAt);
 }
 
-// Removes the given records (the ones shown in this tab); one another tab added a moment ago stays.
-export function clearConsolidationRecords(shown: string[]) {
+// Removes the given records (the ones shown in this tab), except those to keep; one another tab added a moment ago
+// stays too.
+export function clearConsolidationRecords(all: string[], keepIds: string[]) {
+  const shown = all.filter((id) => !keepIds.includes(id));
   const stored = readStored();
   const updates = shown.map((id) => [id, knownUpdatedAt(id, stored)] as const);
   if (
@@ -143,9 +145,11 @@ export function clearConsolidationRecords(shown: string[]) {
     return;
   }
   if (!stored.ok) {
-    // Nothing readable is stored, so there is nothing to hide; the user asked to delete everything.
+    // Nothing readable is stored, so there is nothing to hide; the user asked to delete everything. What is to be kept
+    // is only in memory then.
+    const kept = Object.entries(withUnsaved(NONE)).filter(([id]) => keepIds.includes(id));
     try {
-      localStorage.setItem(STORAGE_KEY, stringify({}));
+      localStorage.setItem(STORAGE_KEY, stringify(Object.fromEntries(kept)));
       unsaved.clear();
     } catch {
       for (const id of shown) unsaved.delete(id);

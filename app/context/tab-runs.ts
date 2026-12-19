@@ -35,7 +35,13 @@ import {
   type RunRequest,
   snapshotPrices,
 } from "~/lib/run-record";
-import { type ConsolidationState, ERROR_CODES, type TokenAmount, type TransactionStep } from "~/lib/types";
+import {
+  type ConsolidationState,
+  ERROR_CODES,
+  type PaymentRecord,
+  type TokenAmount,
+  type TransactionStep,
+} from "~/lib/types";
 import { missingToGoOn, NO_PLAN, type RunSnapshot, RunStore, startablePlan } from "./run-store";
 
 const ANOTHER_RUN = "Another consolidation is running";
@@ -144,12 +150,28 @@ function askBeforeLeaving(event: BeforeUnloadEvent) {
   event.returnValue = true; // older browsers
 }
 
-/** Left out for a 0zk address: nobody can tell whose that is. */
-export function ownDestination(request: RunRequest, connected: readonly Address[]): { destinationIsOwn?: boolean } {
+/** Whether an address is one of the person's own: a connected wallet, or a Safe they have. */
+function isOwnAddress(request: RunRequest, connected: readonly Address[], address: Address): boolean {
+  return (
+    connected.some((wallet) => wallet.toLowerCase() === address.toLowerCase()) ||
+    accountFor(request.accounts, address).kind === "safe"
+  );
+}
+
+/**
+ * Whose the destination is, saved when the run starts. Left out for a 0zk address: nobody can tell whose that is. For a
+ * payment the destination is the holding wallet, so the mark of whoever is paid goes on the payment.
+ */
+export function ownDestination(
+  request: RunRequest,
+  connected: readonly Address[],
+): { destinationIsOwn?: boolean; payment?: PaymentRecord } {
   const { walletAddress, railgunAddress } = request.destinationToken;
-  if (railgunAddress) return {};
-  const isConnected = connected.some((address) => address.toLowerCase() === walletAddress.toLowerCase());
-  return { destinationIsOwn: isConnected || accountFor(request.accounts, walletAddress).kind === "safe" };
+  const payment = request.payment && {
+    payment: { ...request.payment, recipientIsOwn: isOwnAddress(request, connected, request.payment.recipient) },
+  };
+  if (railgunAddress) return { ...payment };
+  return { destinationIsOwn: isOwnAddress(request, connected, walletAddress), ...payment };
 }
 
 export interface TabRuns extends RunContextValue {

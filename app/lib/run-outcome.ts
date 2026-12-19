@@ -158,7 +158,8 @@ function isSurelyUnsent(state: ConsolidationState, step: TransactionStep): boole
     items.some((item) => smart?.bundles?.[bundleKey(step, item)] !== undefined);
   const code = step.error?.code;
   const isNormalWallet =
-    !step.execution && !isSmartAccount(toAccountsMap(state.accounts), step.inputTokens[0].walletAddress);
+    !step.execution &&
+    !isSmartAccount(toAccountsMap(state.accounts), (step.inputTokens[0] ?? step.outputToken).walletAddress);
   // Every version that saves prices also saves each request of a normal wallet before making it, for a Safe too.
   const savesRequests = state.prices !== undefined;
 
@@ -220,6 +221,14 @@ const BRIDGES = new Set<TransactionStep["type"]>(["bridge", "gnosis-bridge"]);
 const CLAIMS = new Set<TransactionStep["type"]>(["claim", "gnosis-claim"]);
 const isGasTopUp = (step: TransactionStep) => step.type === "gas-topup" || step.type === "gas-topup-wait";
 const isBurn = (step: TransactionStep) => step.type === "route" && step.route?.ending?.kind === "burn";
+const goesAcross = (step: TransactionStep) =>
+  (BRIDGES.has(step.type) || isBurn(step)) && step.chainId !== step.outputToken.chainId;
+/** The first version saved its claims without inputs: such a claim takes what the bridges to its token made. */
+const feedsUnnoted = (bridge: TransactionStep, claim: TransactionStep) =>
+  claim.inputTokens.length === 0 &&
+  CLAIMS.has(claim.type) &&
+  goesAcross(bridge) &&
+  isSameToken(bridge.outputToken, claim.outputToken);
 const total = (tokens: TokenAmount[]) => tokens.reduce((sum, { amount }) => sum + amount, 0n);
 
 /** These give exactly what goes in. */
@@ -282,7 +291,9 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
     const isGone = (input: TokenAmount) =>
       input.provenance !== undefined && movingIds.has(input.provenance) && !isLive(input.provenance);
     const inputs = step.inputTokens.filter((input) => !isGone(input));
-    const isLeftOut = step.status === "skipped" || isOver || inputs.length === 0;
+    // The first version saved its waits and claims without inputs. That isn't the same as having lost them all.
+    const hasLostInputs = inputs.length === 0 && step.inputTokens.length > 0;
+    const isLeftOut = step.status === "skipped" || isOver || hasLostInputs;
     const fate: StepFate = isDone
       ? "done"
       : !isLeftOut
@@ -312,7 +323,8 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
       step.uncutOutput !== undefined ||
       inputs.length < step.inputTokens.length ||
       inputs.some((input) => input.provenance !== undefined && cut.has(input.provenance)) ||
-      (hasUnnotedCut && !isDone);
+      (hasUnnotedCut && !isDone) ||
+      moving.some((other) => feedsUnnoted(other, step) && (!isLive(other.id) || cut.has(other.id)));
     if (isCut) cut.add(step.id);
 
     let areInputsKnown = true;
@@ -329,7 +341,7 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
     if (!isCut) output = actual ?? step.outputToken.amount;
     // The executor falls back on the planned amount when it can't read the real one, and that was for all inputs.
     else if (actual !== undefined && actual !== step.uncutOutput) output = actual;
-    else if (givesItsInputs(shown) && areInputsKnown) output = total(shownInputs);
+    else if (step.inputTokens.length > 0 && givesItsInputs(shown) && areInputsKnown) output = total(shownInputs);
     steps.set(step.id, {
       ...common,
       step: { ...shown, outputToken: { ...step.outputToken, amount: output ?? 0n } },
@@ -353,14 +365,16 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
   for (const { id } of moving) {
     const outcome = steps.get(id);
     if (!outcome || !isLive(id) || id === pay?.id) continue;
-    const takers = moving.filter((other) => other.inputTokens.some((input) => input.provenance === id));
-    if (takers.some((taker) => isLive(taker.id))) continue;
-
     const { step, isOutputKnown } = outcome;
     const token = step.outputToken;
+    const isAcross = goesAcross(step);
+    const takers = moving.filter(
+      (other) => other.inputTokens.some((input) => input.provenance === id) || feedsUnnoted(step, other),
+    );
+    if (takers.some((taker) => isLive(taker.id))) continue;
+
     const unknown = isOutputKnown ? {} : ({ isAmountUnknown: true } as const);
     const fates = takers.map((taker) => steps.get(taker.id)?.fate);
-    const isAcross = (BRIDGES.has(step.type) || isBurn(step)) && step.chainId !== token.chainId;
     const hasArrived = pay ? false : destinationToken.railgunAddress ? step.type === "shield" : isAtDestination(token);
     if (fates.includes("unsure"))
       leftovers.push({ kind: "unsure", token, ...(isAcross ? { fromChainId: step.chainId } : {}), ...unknown });
@@ -550,6 +564,26 @@ export type MoneyPlace =
   | { kind: "wallet"; tokens: TokenAmount[] }
   | { kind: "on-its-way"; token: TokenAmount; fromChainIds: number[]; toChainIds: number[] };
 
+/**
+ * For a wait or claim that the first version saved without inputs: what the claim gives is on its way. Null when that
+ * amount isn't known.
+ */
+function unnotedPlace(state: ConsolidationState, stopped: TransactionStep): MoneyPlace | null {
+  const claim = state.plan.find(
+    (step) =>
+      CLAIMS.has(step.type) && step.inputTokens.length === 0 && isSameToken(step.outputToken, stopped.outputToken),
+  );
+  const outcome = claim && runOutcome(state).steps.get(claim.id);
+  if (!claim || outcome?.fate !== "open" || !outcome.isOutputKnown) return null;
+  const from = state.plan.filter((step) => feedsUnnoted(step, claim));
+  return {
+    kind: "on-its-way",
+    token: outcome.step.outputToken,
+    fromChainIds: [...new Set(from.map(({ chainId }) => chainId))],
+    toChainIds: [claim.chainId],
+  };
+}
+
 /** Where the money of the step that stopped is. Null unless it is certain that nothing of that step was sent. */
 export function moneyPlace(state: ConsolidationState): MoneyPlace | null {
   // More than one when they were sent as a batch.
@@ -558,6 +592,7 @@ export function moneyPlace(state: ConsolidationState): MoneyPlace | null {
   if (!first || !stopped.every((step) => isSurelyUnsent(state, step) && !isShort(step))) return null;
 
   if (WAIT_STEPS.has(first.type) || CLAIMS.has(first.type)) {
+    if (first.inputTokens.length === 0) return unnotedPlace(state, first);
     const isGas = first.type === "gas-topup-wait";
     const from = state.plan.filter((other) =>
       isGas ? other.type === "gas-topup" : first.inputTokens.some((input) => input.provenance === other.id),

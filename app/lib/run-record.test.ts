@@ -77,6 +77,11 @@ describe("snapshotPrices", () => {
 });
 
 describe("unfinishedSigners", () => {
+  test("a claim that the first version saved without inputs: the wallet that gets the money", () => {
+    const claim = step("claim", "claim", "pending", { inputTokens: [] as never });
+    expect(unfinishedSigners(state({ plan: [claim] })).map((a) => a.toLowerCase())).toEqual([A]);
+  });
+
   test("unfinishedSigners: EOA steps give the input wallet, Safe steps owner and executor, waits nothing, finished steps nothing", () => {
     const safeExec = {
       via: "safe" as const,

@@ -1,11 +1,18 @@
+import { firstVersionClaim, firstVersionCutClaim, toBase, usdc as usdcOf, usdt as usdtOf } from "test/history-records";
 import { makeState, makeStep, makeToken, USDC_ETHEREUM, WALLET } from "test/test-helpers";
 import { type Address, zeroAddress } from "viem";
 import { describe, expect, test } from "vitest";
 import { moneyPlace, runOutcome } from "./run-outcome";
 import { priceKey } from "./run-record";
-import { runTotals, type StepWord, stepWords, tokenText } from "./run-totals";
+import { runTotals, type StepWord, stepWords, tokenText, usdValue } from "./run-totals";
 import { chainNameOf } from "./step-progress";
-import type { ConsolidationState, StepGasEstimate, TokenAmount, TransactionStep } from "./types";
+import {
+  type ConsolidationState,
+  ERROR_CODES,
+  type StepGasEstimate,
+  type TokenAmount,
+  type TransactionStep,
+} from "./types";
 import { formatAddress } from "./utils";
 
 const leftovers = (state: ConsolidationState) => runOutcome(state).leftovers;
@@ -764,5 +771,67 @@ describe("payments", () => {
       "to",
       { address: RECIPIENT },
     ]);
+  });
+});
+
+describe("a claim that the first version saved without inputs", () => {
+  const outcome = (claim: Partial<TransactionStep>) => runOutcome(firstVersionClaim(claim));
+  const error = (code: string) => ({ code, title: "", message: "", recoverable: true, timestamp: 1 });
+
+  test.each(["pending", "executing", "failed", "success"] as const)("%s: it gives its saved output", (status) => {
+    const { received, leftovers, steps } = outcome({ status });
+    expect(received).toEqual({ amount: 100_000_000n, certainty: "exact" });
+    expect(steps.get("claim")?.step.outputToken.amount).toBe(100_000_000n);
+    // What the bridge made is what the claim takes, so it isn't left over as well.
+    expect(leftovers).toEqual([]);
+  });
+
+  test("skipped without being sent: nothing was received, and it is still in the bridge", () => {
+    const { received, leftovers } = outcome({ status: "skipped" });
+    expect(received).toEqual({ amount: 0n, certainty: "exact" });
+    expect(leftovers).toMatchObject([{ kind: "in-bridge", fromChainId: OP, token: { amount: 100_000_000n } }]);
+  });
+
+  test("skipped, but it may have been sent: not certain", () => {
+    const { received, leftovers } = outcome({ status: "skipped", error: error(ERROR_CODES.TIMEOUT) });
+    expect(received).toEqual({ amount: 0n, certainty: "at-least" });
+    expect(leftovers).toMatchObject([{ kind: "unsure", fromChainId: OP }]);
+  });
+
+  test("one of its bridges was skipped: what it gives isn't known", () => {
+    const state = firstVersionClaim({ status: "pending", outputToken: usdcOf(150) });
+    const skipped = { ...state.plan[0], id: "other", status: "skipped" as const, outputToken: usdcOf(50) };
+    const cut = { ...state, plan: [skipped, ...state.plan] };
+    expect(runOutcome(cut).received.certainty).toBe("less-than-planned");
+    // Once it is done, what it really gave is known.
+    const done = cut.plan.map((step) => (step.id === "claim" ? { ...step, status: "success" as const } : step));
+    const results = {
+      claim: { stepId: "claim", status: "success" as const, chainId: BASE, actualOutput: usdcOf(100), timestamp: 1 },
+    };
+    expect(runOutcome({ ...cut, plan: done, results }).received).toEqual({ amount: 100_000_000n, certainty: "exact" });
+  });
+
+  test.each(["pending", "failed"] as const)("%s, and its bridge carried less: what it gives isn't known", (status) => {
+    const { received, steps } = runOutcome(firstVersionCutClaim({ status }));
+    expect(steps.get("bridge")?.isOutputKnown).toBe(false);
+    expect(received.certainty).toBe("less-than-planned");
+    expect(steps.get("claim")?.isOutputKnown).toBe(false);
+  });
+
+  test("a pending claim that has inputs gives the same as before", () => {
+    const plan = toBase("x", usdtOf(100), 99).map((step, index) =>
+      index === 1 ? { ...step, status: "pending" as const } : step,
+    );
+    const { received, leftovers } = runOutcome(firstVersionClaim({}, { plan }));
+    expect(received).toEqual({ amount: 99_000_000n, certainty: "exact" });
+    expect(leftovers).toEqual([]);
+  });
+
+  test("without prices not even nothing has a value", () => {
+    const state = firstVersionClaim({ status: "skipped" });
+    expect(usdValue(state, usdcOf(0))).toBeUndefined();
+    expect(usdValue({ ...state, prices: {} }, usdcOf(0))).toBeUndefined();
+    expect(usdValue({ ...state, prices: ALL_PRICES }, usdcOf(0))).toBe(0);
+    expect(runTotals(state).receivedUsd).toBeUndefined();
   });
 });

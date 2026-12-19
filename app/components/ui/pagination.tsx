@@ -82,7 +82,7 @@ function PaginationNav({
       <Button
         variant="outline"
         size="icon"
-        className="h-8 w-8 rtl:rotate-180"
+        className="size-8 rtl:rotate-180 max-md:size-10"
         onClick={() => onPageChange(0)}
         disabled={!canPrev}
       >
@@ -92,7 +92,7 @@ function PaginationNav({
       <Button
         variant="outline"
         size="icon"
-        className="h-8 w-8 rtl:rotate-180"
+        className="size-8 rtl:rotate-180 max-md:size-10"
         onClick={() => onPageChange(pageIndex - 1)}
         disabled={!canPrev}
       >
@@ -105,7 +105,7 @@ function PaginationNav({
       <Button
         variant="outline"
         size="icon"
-        className="h-8 w-8 rtl:rotate-180"
+        className="size-8 rtl:rotate-180 max-md:size-10"
         onClick={() => onPageChange(pageIndex + 1)}
         disabled={!canNext}
       >
@@ -115,7 +115,7 @@ function PaginationNav({
       <Button
         variant="outline"
         size="icon"
-        className="h-8 w-8 rtl:rotate-180"
+        className="size-8 rtl:rotate-180 max-md:size-10"
         onClick={() => onPageChange(pageCount - 1)}
         disabled={!canNext}
       >

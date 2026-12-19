@@ -160,5 +160,6 @@ export function executorFor(accounts: AccountsMap | undefined, wallet: Address):
  */
 export function stepGasPayer(step: TransactionStep, accounts: AccountsMap | undefined): Address {
   if (step.execution?.via === "safe") return step.execution.executorAddress ?? step.execution.ownerAddress;
-  return executorFor(accounts, step.inputTokens[0].walletAddress);
+  // Claims of the first version were saved without inputs.
+  return executorFor(accounts, (step.inputTokens[0] ?? step.outputToken).walletAddress);
 }

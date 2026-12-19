@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { parse, stringify } from "superjson";
-import { beforeEach, describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { forgetUnsavedConsolidations } from "~/lib/consolidation-store";
 import type { ConsolidationState } from "~/lib/types";
 import { useConsolidationRecords } from "./use-consolidation-records";
@@ -54,6 +54,23 @@ describe("useConsolidationRecords", () => {
       expect(result.current.consolidations).toContainEqual(state1);
       expect(result.current.consolidations).toContainEqual(state2);
     });
+  });
+
+  test("what isn't a record is left out, and one without a date comes last", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const good = createMockConsolidationState({ id: "good", updatedAt: 1000 });
+    const newer = createMockConsolidationState({ id: "newer", updatedAt: 2000 });
+    const undated = createMockConsolidationState({ id: "undated", updatedAt: Number.NaN });
+    seed({ undated, good, empty: null, text: "x", newer } as never);
+    const { result, rerender } = renderHook(() => useConsolidationRecords());
+    rerender();
+    renderHook(() => useConsolidationRecords());
+    expect(result.current.consolidations.map(({ id }) => id)).toEqual(["newer", "good", "undated"]);
+    expect(warn.mock.calls.map(([text]) => text)).toEqual([
+      expect.stringContaining("empty"),
+      expect.stringContaining("text"),
+    ]);
+    warn.mockRestore();
   });
 
   describe("saveConsolidation", () => {
@@ -213,7 +230,7 @@ describe("useConsolidationRecords", () => {
       const { result } = renderHook(() => useConsolidationRecords());
 
       act(() => {
-        result.current.clearAll();
+        result.current.clearAll([]);
       });
 
       expect(stored()).toEqual({});
@@ -223,7 +240,7 @@ describe("useConsolidationRecords", () => {
       const { result } = renderHook(() => useConsolidationRecords());
 
       act(() => {
-        result.current.clearAll();
+        result.current.clearAll([]);
       });
 
       expect(stored()).toEqual({});

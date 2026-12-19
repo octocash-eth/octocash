@@ -1,127 +1,37 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { makeState, makeStep, makeToken, USDC_ETHEREUM, USDC_OPTIMISM, USDC_POLYGON } from "test/test-helpers";
-import { describe, expect, test, vi } from "vitest";
+import { MemoryRouter } from "react-router";
+import { stringify } from "superjson";
+import { consolidation, dai, finishedRuns, paidWithSkip, payment, toBase, usdt, WALLET_A } from "test/history-records";
+import { afterAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { forgetUnsavedConsolidations, getSnapshot } from "~/lib/consolidation-store";
+import { ACTIVE_RUN_KEY, acquireRunLock } from "~/lib/run-lock";
 import type { ConsolidationState } from "~/lib/types";
 import History, { meta } from "./route";
 
-// Mock react-router
-vi.mock("react-router", () => ({
-  Link: ({ children, to }: { children: React.ReactNode; to: string }) => <a href={to}>{children}</a>,
-  useLocation: () => ({ pathname: "/wallet/history" }),
-}));
-
-const active = vi.hoisted(() => ({ run: null as { id: string } | null }));
+// The real records, in the real localStorage; only the wallet and the run that is going on are replaced.
+const active = vi.hoisted(() => ({ run: null as { id: string; kind: "consolidation" | "payment" } | null }));
 vi.mock("~/context/run-provider", () => ({ useActiveRun: () => active.run }));
-
-// Mock hooks
-const mockRemoveConsolidation = vi.fn();
-const mockClearAll = vi.fn();
-const mockSaveConsolidation = vi.fn();
-const mockGetConsolidation = vi.fn();
-
-vi.mock("~/hooks/use-consolidation-records", () => ({
-  useConsolidationRecords: vi.fn(() => ({
-    consolidations: [],
-    removeConsolidation: mockRemoveConsolidation,
-    clearAll: mockClearAll,
-    saveConsolidation: mockSaveConsolidation,
-    getConsolidation: mockGetConsolidation,
-  })),
+vi.mock("wagmi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("wagmi")>()),
+  useAccount: () => ({ addresses: [WALLET_A], isConnected: true }),
+  useEnsName: () => ({ data: undefined }),
+  useEnsAddress: () => ({ data: undefined }),
+  useEnsAvatar: () => ({ data: undefined, isLoading: false }),
 }));
-
-// Mock components
-vi.mock("~/components/site", () => ({
-  SiteHeader: () => <header data-testid="site-header">Site Header</header>,
-}));
-
-vi.mock("~/components/consolidation-tokens-summary", () => ({
-  ConsolidationTokensSummary: ({ state }: { state: ConsolidationState }) => (
-    <div data-testid="consolidation-tokens-summary">{state.id}</div>
-  ),
-}));
-
-vi.mock("~/components/transaction-plan/transaction-plan-viewer", () => ({
-  TransactionPlanViewer: ({ state }: { state: ConsolidationState }) => (
-    <div data-testid="transaction-plan-viewer">{state.id}</div>
-  ),
-}));
-
-// Mock UI components
-vi.mock("~/components/ui/button", () => ({
-  Button: ({
-    children,
-    onClick,
-    variant,
-    size,
-    asChild,
-  }: {
-    children: React.ReactNode;
-    onClick?: () => void;
-    variant?: string;
-    size?: string;
-    asChild?: boolean;
-  }) =>
-    asChild ? (
-      children
-    ) : (
-      <button onClick={onClick} data-variant={variant} data-size={size} type="button">
-        {children}
-      </button>
-    ),
-}));
-
-vi.mock("~/components/ui/card", () => ({
-  Card: ({ children, className, onClick }: { children: React.ReactNode; className?: string; onClick?: () => void }) => (
-    // biome-ignore lint/a11y/useSemanticElements: Mocking Card as div
-    <div
-      data-testid="card"
-      className={className}
-      onClick={onClick}
-      onKeyDown={(e) => onClick && e.key === "Enter" && onClick()}
-      role="button"
-      tabIndex={0}
-    >
-      {children}
-    </div>
-  ),
-  CardAction: ({ children }: { children: React.ReactNode }) => <div data-testid="card-action">{children}</div>,
-  CardContent: ({ children }: { children: React.ReactNode }) => <div data-testid="card-content">{children}</div>,
-  CardFooter: ({ children }: { children: React.ReactNode }) => <div data-testid="card-footer">{children}</div>,
-  CardHeader: ({ children }: { children: React.ReactNode }) => <div data-testid="card-header">{children}</div>,
-  CardTitle: ({ children }: { children: React.ReactNode }) => <h3>{children}</h3>,
-}));
-
-vi.mock("~/components/ui/dialog", () => ({
-  Dialog: ({
-    children,
-    open,
-    onOpenChange: _,
-  }: {
-    children: React.ReactNode;
-    open: boolean;
-    onOpenChange: (open: boolean) => void;
-  }) => (
-    <div data-testid="dialog" data-open={open}>
-      {children}
-    </div>
-  ),
-  DialogContent: ({ children }: { children: React.ReactNode }) => <div data-testid="dialog-content">{children}</div>,
-  DialogDescription: ({ children }: { children: React.ReactNode }) => <p>{children}</p>,
-  DialogFooter: ({ children }: { children: React.ReactNode }) => <div data-testid="dialog-footer">{children}</div>,
-  DialogHeader: ({ children }: { children: React.ReactNode }) => <div data-testid="dialog-header">{children}</div>,
-  DialogTitle: ({ children }: { children: React.ReactNode }) => <h2>{children}</h2>,
-}));
-
-// Mock icons
-vi.mock("lucide-react", () => ({
-  ChevronDown: () => <span data-testid="chevron-down">▼</span>,
-  ChevronUp: () => <span data-testid="chevron-up">▲</span>,
-  Inbox: () => <span data-testid="inbox-icon">📥</span>,
-  Trash2: () => <span data-testid="trash-icon">🗑️</span>,
-}));
-
-// Mock meta utilities
+// A card that throws while it draws, whatever the reason.
+vi.mock("~/components/run/run-summary", async (importOriginal) => {
+  const original = await importOriginal<typeof import("~/components/run/run-summary")>();
+  return {
+    ...original,
+    receivedText: (state: ConsolidationState, tense: "will" | "did") => {
+      if (state.id === "breaks" && state.destinationIsOwn) throw new Error("can't draw this");
+      return original.receivedText(state, tense);
+    },
+  };
+});
+vi.mock("~/hooks/use-token", () => ({ useToken: () => ({ data: undefined }) }));
+vi.mock("~/components/site", () => ({ SiteHeader: () => <header /> }));
 vi.mock("~/utils/meta", () => ({
   generateMeta: vi.fn(() => [
     { title: "History" },
@@ -130,60 +40,50 @@ vi.mock("~/utils/meta", () => ({
   ]),
 }));
 
-// Helper to create complete mock return value for useConsolidationRecords
-function createMockHookReturn(consolidations: ConsolidationState[]) {
-  return {
-    consolidations,
-    removeConsolidation: mockRemoveConsolidation,
-    clearAll: mockClearAll,
-    saveConsolidation: mockSaveConsolidation,
-    getConsolidation: mockGetConsolidation,
-  };
-}
+const KEY = "octocash:consolidations";
 
-// Helper to create mock consolidation data using test helpers
-function createMockConsolidation(overrides: Partial<ConsolidationState> = {}): ConsolidationState {
-  const token1 = makeToken(USDC_ETHEREUM, 100000000n, 1);
-  const token2 = makeToken(USDC_OPTIMISM, 200000000n, 10);
-  const outputToken = makeToken(USDC_ETHEREUM, 300000000n, 1);
-
-  return makeState({
-    id: "test-id-1",
-    sourceTokens: [token1, token2],
-    destinationToken: {
-      token: USDC_ETHEREUM,
-      chainId: 1,
-      walletAddress: token1.walletAddress,
-      symbol: "USDC",
-      decimals: 6,
-    },
-    plan: [
-      makeStep({
-        id: "step-1",
-        type: "swap",
-        status: "success",
-        inputTokens: [token1],
-        outputToken,
-      }),
-      makeStep({
-        id: "step-2",
-        type: "bridge",
-        status: "success",
-        inputTokens: [token2],
-        outputToken,
-      }),
-    ],
-    createdAt: new Date("2025-01-01T10:00:00Z").getTime(),
-    updatedAt: new Date("2025-01-01T11:00:00Z").getTime(),
-    ...overrides,
+/** Viewport: `matchMedia` answers for the app's only query, "at least 768 px wide". */
+function setViewport(kind: "desktop" | "mobile") {
+  window.matchMedia = vi.fn().mockReturnValue({
+    matches: kind === "desktop",
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
   });
 }
 
-describe("History route - meta function", () => {
-  test("returns meta tags with noIndex", () => {
-    const result = meta();
+const page = () => (
+  <MemoryRouter>
+    <History />
+  </MemoryRouter>
+);
+function show(...records: ConsolidationState[]) {
+  localStorage.setItem(KEY, stringify(Object.fromEntries(records.map((record) => [record.id, record]))));
+  return { user: userEvent.setup(), ...render(page()) };
+}
+const cards = () => screen.queryAllByRole("article");
+const toggleOf = (card: HTMLElement) => within(card).getByRole("button", { name: /^Details/ });
+const stepsIn = (card: HTMLElement) => within(card).findByRole("region", { name: "Steps" });
+const search = () => screen.getByRole("textbox", { name: "Search history" });
+const storedIds = () => Object.keys(getSnapshot()).sort();
 
-    expect(result).toEqual([
+const paused = (id: string) => consolidation({ id, status: "paused" });
+/** Opens the menu and its question. */
+async function askToClear(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("button", { name: "More history options" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Clear all history" }));
+  return screen.findByRole("dialog", { name: "Clear all history?" });
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  forgetUnsavedConsolidations();
+  active.run = null;
+  setViewport("desktop");
+});
+
+describe("meta", () => {
+  test("returns meta tags with noIndex", () => {
+    expect(meta()).toEqual([
       { title: "History" },
       { name: "description", content: "View your consolidation transaction history" },
       { name: "robots", content: "noindex" },
@@ -191,541 +91,479 @@ describe("History route - meta function", () => {
   });
 });
 
-describe("History component - Empty state", () => {
-  test("renders without crashing when empty", () => {
-    render(<History />);
-    expect(screen.getByTestId("site-header")).toBeInTheDocument();
-  });
-
-  test("shows empty state when no consolidations", () => {
-    render(<History />);
-
+describe("empty page", () => {
+  test("says so and links to the dashboard", () => {
+    show();
+    expect(screen.getByRole("heading", { name: "History" })).toBeInTheDocument();
     expect(screen.getByText("No consolidations yet")).toBeInTheDocument();
-    expect(screen.getByText(/Run a consolidation to see it here/)).toBeInTheDocument();
-    expect(screen.getByTestId("inbox-icon")).toBeInTheDocument();
+    expect(screen.getByText("Run a consolidation to see it here.")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Start consolidating" })).toHaveAttribute("href", "/dashboard");
   });
 
-  test("empty state has link to start consolidating", () => {
-    render(<History />);
-
-    const link = screen.getByText("Start Consolidating").closest("a");
-    expect(link).toHaveAttribute("href", "/dashboard");
+  test("has no menu, search or filters", () => {
+    show();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   });
 
-  test("does not show Clear All button when empty", () => {
-    render(<History />);
-
-    expect(screen.queryByText("Clear All")).not.toBeInTheDocument();
+  test("a record that can't be read is left out and the page still opens", () => {
+    show(consolidation(), { id: "damaged" } as ConsolidationState);
+    expect(cards()).toHaveLength(1);
   });
 });
 
-describe("History component - With consolidations", () => {
-  test("renders consolidations list", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation();
+describe("damaged records", () => {
+  /** A record to break: nothing about its shape is checked. */
+  type Loose = ReturnType<typeof JSON.parse>;
+  const seed = (records: Record<string, unknown>) => localStorage.setItem(KEY, stringify(records));
+  const warn = vi.spyOn(console, "warn");
+  beforeEach(() => {
+    warn.mockReset().mockImplementation(() => {});
+  });
+  afterAll(() => warn.mockRestore());
 
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    render(<History />);
-
-    expect(screen.getByText("Consolidation History")).toBeInTheDocument();
-    expect(screen.queryByText("No consolidations yet")).not.toBeInTheDocument();
+  test("a record that is null doesn't take the page down", () => {
+    seed({ a: consolidation({ id: "a" }), b: null });
+    render(page());
+    expect(cards()).toHaveLength(1);
   });
 
-  test("shows Clear All button when consolidations exist", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation();
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    render(<History />);
-
-    expect(screen.getByText("Clear All")).toBeInTheDocument();
-  });
-
-  test("renders multiple consolidation cards", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidations = [
-      createMockConsolidation({ id: "test-1" }),
-      createMockConsolidation({ id: "test-2" }),
-      createMockConsolidation({ id: "test-3" }),
+  test("the page, its search and its open cards work next to damaged records, and each is named once", async () => {
+    const broken: [record: ConsolidationState, change: (record: Loose) => void][] = [
+      [consolidation({ id: "page-symbol" }), (record) => delete record.sourceTokens[0].symbol],
+      [consolidation({ id: "page-decimals" }), (record) => Object.assign(record.destinationToken, { decimals: "x" })],
+      [consolidation({ id: "page-wallet" }), (record) => delete record.destinationToken.walletAddress],
+      [consolidation({ id: "page-date" }), (record) => Object.assign(record, { updatedAt: Number.NaN })],
+      [consolidation({ id: "page-step" }), (record) => delete record.plan[0].inputTokens[0].symbol],
+      [payment("not-sent", { id: "page-unsent" }), (record) => delete record.payment.amount],
+      // Only this one shows: a hash is optional.
+      [consolidation({ id: "page-hash" }), (record) => Object.assign(record.results.eth, { transactionHash: null })],
     ];
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn(mockConsolidations));
-
-    render(<History />);
-
-    const cards = screen.getAllByTestId("card");
-    expect(cards).toHaveLength(3);
-  });
-});
-
-describe("ConsolidationCard component", () => {
-  test("displays consolidation date and time", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation({
-      updatedAt: new Date("2025-01-15T14:30:00Z").getTime(),
-    });
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    render(<History />);
-
-    // Date will be formatted based on locale
-    const cardHeader = screen.getByTestId("card-header");
-    expect(cardHeader).toBeInTheDocument();
-  });
-
-  test("displays consolidation status with correct color", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation({ status: "completed" });
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    render(<History />);
-
-    expect(screen.getByText("completed")).toBeInTheDocument();
-  });
-
-  test("a payment that ended says Sent, Not sent or Not certain", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const recipient = "0x9e21000000000000000000000000000000b7d4aa" as const;
-    const held = makeToken(USDC_ETHEREUM, 2_000_000_000n, 1);
-    const payment = (id: string, status: ConsolidationState["status"], over = {}) =>
-      createMockConsolidation({
-        id,
-        kind: "payment",
-        status,
-        sourceTokens: [held],
-        payment: { recipient, amount: 2_000_000_000n },
-        plan: [
-          makeStep({
-            id: `${id}-pay`,
-            type: "transfer",
-            status: status === "completed" ? "success" : "skipped",
-            inputTokens: [held],
-            outputToken: { ...held, walletAddress: recipient },
-            exactAmount: 2_000_000_000n,
-            ...over,
+    seed(
+      Object.fromEntries(
+        [
+          consolidation({ id: "good" }),
+          ...broken.map(([record, change]) => {
+            const copy = structuredClone(record);
+            change(copy);
+            return copy;
           }),
-        ],
+        ].map((record) => [record.id, record]),
+      ),
+    );
+    const user = userEvent.setup();
+    render(page());
+    expect(cards()).toHaveLength(2);
+    await user.type(search(), "consolidation");
+    expect(cards()).toHaveLength(2);
+    for (const card of cards()) await user.click(toggleOf(card));
+    for (const card of cards()) expect(await stepsIn(card)).toBeInTheDocument();
+    const named = warn.mock.calls.map(([text]) => String(text));
+    for (const id of ["symbol", "decimals", "wallet", "date", "step", "unsent"])
+      expect(named.filter((text) => text.includes(`page-${id}`))).toHaveLength(1);
+  });
+
+  test("a card that breaks says so and can be deleted; the rest of the page works", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { user } = show(consolidation({ id: "breaks" }), consolidation({ id: "good", updatedAt: 1 }));
+    expect(cards()).toHaveLength(2);
+    const [card, other] = cards();
+    expect(card).toHaveTextContent("This record can't be shown.");
+    await user.click(toggleOf(other));
+    expect(await stepsIn(other)).toBeInTheDocument();
+    await user.click(within(card).getByRole("button", { name: "Delete" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await vi.waitFor(() => expect(storedIds()).toEqual(["good"]));
+    expect(screen.queryByText("This record can't be shown.")).not.toBeInTheDocument();
+    await vi.waitFor(() => expect(screen.getByRole("group", { name: "Runs" })).toHaveFocus());
+    error.mockRestore();
+  });
+});
+
+test("a card that broke shows again after its record changes", () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  show(consolidation({ id: "breaks" }));
+  expect(cards()[0]).toHaveTextContent("This record can't be shown.");
+  act(() => {
+    // In the same month, so it is the same card.
+    localStorage.setItem(KEY, stringify({ breaks: consolidation({ id: "breaks", destinationIsOwn: false }) }));
+    window.dispatchEvent(new StorageEvent("storage", { key: KEY }));
+  });
+  expect(screen.queryByText("This record can't be shown.")).not.toBeInTheDocument();
+  expect(cards()[0]).toHaveTextContent("3,899.50 USDC");
+  error.mockRestore();
+});
+
+describe("a run in progress whose id isn't known", () => {
+  // Storage is full: the tab that runs holds the lock, but couldn't save which run it is.
+  const REFUSAL = "A run is in progress. Try again when it's done.";
+  async function withUnknownRun(test: () => Promise<void>) {
+    const release = await acquireRunLock("somewhere");
+    localStorage.removeItem(ACTIVE_RUN_KEY);
+    try {
+      await test();
+    } finally {
+      release?.();
+    }
+  }
+
+  test("nothing is deleted until it is done", async () => {
+    const { user } = show(paused("maybe-running"));
+    await user.click(toggleOf(cards()[0]));
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await withUnknownRun(async () => {
+      await user.click(dialog.getByRole("button", { name: "Delete" }));
+      expect(await dialog.findByRole("alert")).toHaveTextContent(REFUSAL);
+      expect(storedIds()).toEqual(["maybe-running"]);
+    });
+    await user.click(dialog.getByRole("button", { name: "Delete" }));
+    await vi.waitFor(() => expect(storedIds()).toEqual([]));
+  });
+
+  test("nothing is cleared until it is done", async () => {
+    const { user } = show(paused("maybe-running"), consolidation({ id: "done" }));
+    const dialog = within(await askToClear(user));
+    await withUnknownRun(async () => {
+      await user.click(dialog.getByRole("button", { name: "Clear all" }));
+      expect(await dialog.findByRole("alert")).toHaveTextContent(REFUSAL);
+      expect(storedIds()).toEqual(["done", "maybe-running"]);
+    });
+    await user.click(dialog.getByRole("button", { name: "Clear all" }));
+    await vi.waitFor(() => expect(storedIds()).toEqual([]));
+  });
+
+  test("this tab knows its own run, so the others can go", async () => {
+    active.run = { id: "mine", kind: "consolidation" };
+    const { user } = show(consolidation({ id: "mine", status: "executing" }), consolidation({ id: "done" }));
+    const dialog = within(await askToClear(user));
+    await withUnknownRun(async () => {
+      await user.click(dialog.getByRole("button", { name: "Clear all" }));
+      await vi.waitFor(() => expect(storedIds()).toEqual(["mine"]));
+    });
+  });
+});
+
+describe("list", () => {
+  test("counts the runs, with those that need attention first and the rest by month", () => {
+    show(consolidation({ id: "a" }), paused("b"), payment());
+    expect(screen.getByRole("status")).toHaveTextContent("2 consolidations, 1 payment");
+    const headings = screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent);
+    expect(headings).toEqual(["Needs attention", "December 2026"]);
+    expect(within(cards()[0]).getByRole("link", { name: "Resume" })).toBeInTheDocument();
+  });
+
+  test("10 entries per page; attention isn't split over pages", async () => {
+    const { user } = show(...Array.from({ length: 11 }, (_, i) => paused(`paused-${i}`)), ...finishedRuns(12));
+    expect(cards()).toHaveLength(21);
+    expect(screen.getByText("Page 1 of 2")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Go to next page" }));
+    expect(cards()).toHaveLength(2);
+    expect(screen.queryByText("Needs attention")).not.toBeInTheDocument();
+  });
+
+  test("a search or a filter goes back to the first page", async () => {
+    const { user } = show(...finishedRuns(25));
+    await user.click(screen.getByRole("button", { name: "Go to last page" }));
+    expect(screen.getByText("Page 3 of 3")).toBeInTheDocument();
+    await user.type(search(), "usdt");
+    expect(screen.getByText("Page 1 of 3")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Go to last page" }));
+    await user.click(screen.getByRole("button", { name: "Type" }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: "Consolidations" }));
+    expect(screen.getByText("Page 1 of 3")).toBeInTheDocument();
+  });
+
+  test("deleting the last entry of the last page shows the page before", async () => {
+    const { user } = show(...finishedRuns(11));
+    await user.click(screen.getByRole("button", { name: "Go to last page" }));
+    expect(cards()).toHaveLength(1);
+    await user.click(toggleOf(cards()[0]));
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
+    await vi.waitFor(() => expect(cards()).toHaveLength(10));
+    expect(screen.queryByText(/^Page/)).not.toBeInTheDocument();
+  });
+});
+
+describe("expand and collapse", () => {
+  test("a card is closed by default, and opens and closes", async () => {
+    const { user } = show(consolidation());
+    const [card] = cards();
+    expect(toggleOf(card)).toHaveAttribute("aria-expanded", "false");
+    expect(within(card).queryByRole("region", { name: "Steps" })).not.toBeInTheDocument();
+    await user.click(toggleOf(card));
+    expect(await stepsIn(card)).toBeInTheDocument();
+    expect(toggleOf(card)).toHaveAttribute("aria-expanded", "true");
+    await user.click(toggleOf(card));
+    expect(within(card).queryByRole("region", { name: "Steps" })).not.toBeInTheDocument();
+  });
+
+  test("cards open independently", async () => {
+    const { user } = show(...finishedRuns(2));
+    for (const card of cards()) await user.click(toggleOf(card));
+    for (const card of cards()) expect(await stepsIn(card)).toBeInTheDocument();
+  });
+});
+
+describe("delete", () => {
+  async function askToDelete(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(toggleOf(cards()[0]));
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    return within(await screen.findByRole("dialog", { name: "Delete consolidation?" }));
+  }
+
+  test("confirming removes the record", async () => {
+    const { user } = show(consolidation({ id: "delete-me" }), payment("done", { id: "keep-me", updatedAt: 1 }));
+    const dialog = await askToDelete(user);
+    expect(dialog.getByText(/This will permanently delete this consolidation/)).toBeInTheDocument();
+    await user.click(dialog.getByRole("button", { name: "Delete" }));
+    await vi.waitFor(() => expect(storedIds()).toEqual(["keep-me"]));
+    expect(cards()).toHaveLength(1);
+  });
+
+  test("canceling keeps it", async () => {
+    const { user } = show(consolidation({ id: "keep-me" }));
+    const dialog = await askToDelete(user);
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(storedIds()).toEqual(["keep-me"]);
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Delete" })).toHaveFocus());
+  });
+
+  test("focus goes to the list after it, also when nothing is left", async () => {
+    const { user } = show(consolidation({ id: "a" }), consolidation({ id: "b" }));
+    for (const left of [1, 0]) {
+      const dialog = await askToDelete(user);
+      await user.click(dialog.getByRole("button", { name: "Delete" }));
+      await vi.waitFor(() => expect(cards()).toHaveLength(left));
+      await vi.waitFor(() => expect(screen.getByRole("group", { name: "Runs" })).toHaveFocus());
+    }
+    expect(screen.getByText("No consolidations yet")).toBeInTheDocument();
+  });
+
+  test("not when it started while the question was open", async () => {
+    const { user } = show(consolidation({ id: "started", status: "paused" }));
+    const dialog = await askToDelete(user);
+    const release = await acquireRunLock("started");
+    try {
+      await user.click(dialog.getByRole("button", { name: "Delete" }));
+      expect(await dialog.findByText("A run in progress can't be deleted.")).toBeInTheDocument();
+      expect(storedIds()).toEqual(["started"]);
+    } finally {
+      release?.();
+    }
+  });
+});
+
+describe("clear all", () => {
+  test("'Clear all history' is in the menu, asks, names the number of unfinished runs, and keeps a running one", async () => {
+    active.run = { id: "running", kind: "consolidation" };
+    const { user } = show(
+      consolidation({ id: "running", status: "executing" }),
+      consolidation({ id: "done" }),
+      paused("paused-1"),
+      payment("short", { id: "paused-2" }),
+    );
+    expect(screen.queryByText("Clear all history")).not.toBeInTheDocument();
+    const dialog = within(await askToClear(user));
+    expect(dialog.getByText(/2 unfinished runs will be lost/)).toBeInTheDocument();
+    expect(dialog.getByText(/The run in progress stays/)).toBeInTheDocument();
+    expect(storedIds()).toHaveLength(4);
+    await user.click(dialog.getByRole("button", { name: "Clear all" }));
+    await vi.waitFor(() => expect(storedIds()).toEqual(["running"]));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  test("focus goes to the title after it: the menu is gone", async () => {
+    const { user } = show(consolidation());
+    const dialog = within(await askToClear(user));
+    await user.click(dialog.getByRole("button", { name: "Clear all" }));
+    await vi.waitFor(() => expect(screen.getByRole("heading", { name: "History" })).toHaveFocus());
+  });
+
+  test("without unfinished runs it doesn't mention them", async () => {
+    const { user } = show(consolidation());
+    const dialog = within(await askToClear(user));
+    expect(dialog.queryByText(/unfinished/)).not.toBeInTheDocument();
+    expect(dialog.queryByText(/in progress/)).not.toBeInTheDocument();
+  });
+
+  test("canceling keeps everything", async () => {
+    const { user } = show(consolidation({ id: "a" }));
+    const dialog = within(await askToClear(user));
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(storedIds()).toEqual(["a"]);
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "More history options" })).toHaveFocus());
+  });
+
+  test("keeps a run that started while the question was open", async () => {
+    const { user } = show(paused("started"), consolidation({ id: "done" }));
+    const dialog = within(await askToClear(user));
+    const release = await acquireRunLock("started");
+    try {
+      await user.click(dialog.getByRole("button", { name: "Clear all" }));
+      await vi.waitFor(() => expect(storedIds()).toEqual(["started"]));
+    } finally {
+      release?.();
+    }
+  });
+});
+
+describe("search and filters", () => {
+  const records = () => [consolidation(), payment(), payment("not-sent", { id: "payment-2" })];
+
+  test("searches, and says how many are left", async () => {
+    const { user } = show(...records());
+    await user.type(search(), "external");
+    expect(cards()).toHaveLength(2);
+    expect(screen.getByRole("status")).toHaveTextContent("2 of 3 results");
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(cards()).toHaveLength(3);
+  });
+
+  test("no match: 'Nothing matches' and Clear filters", async () => {
+    const { user } = show(...records());
+    await user.type(search(), "zzz");
+    expect(screen.getByText("Nothing matches")).toBeInTheDocument();
+    expect(cards()).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(cards()).toHaveLength(3);
+    expect(search()).toHaveValue("");
+  });
+
+  test("types, statuses, tokens and chains offer what occurs, and only that", async () => {
+    const { user } = show(...records());
+    await user.click(screen.getByRole("button", { name: "Status" }));
+    const expectOptions = async (...names: string[]) => {
+      await screen.findByRole("menu");
+      expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(names.length);
+      for (const name of names) expect(screen.getByRole("menuitemcheckbox", { name })).toBeInTheDocument();
+    };
+    await expectOptions("Completed", "Not sent");
+    await user.click(screen.getByRole("menuitemcheckbox", { name: "Not sent" }));
+    expect(cards()).toHaveLength(0); // the open menu hides the page from screen readers
+    await user.keyboard("{Escape}");
+    expect(cards()).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Clear all" }));
+    await user.click(screen.getByRole("button", { name: "Chains" }));
+    await expectOptions("Arbitrum One", "OP Mainnet", "Polygon", "Base");
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Type" }));
+    await expectOptions("Consolidations", "Payments");
+  });
+
+  test.each([
+    ["Consolidations", consolidation()],
+    ["Payments", payment()],
+  ])("with only one type: %s", async (name, record) => {
+    const { user } = show(record);
+    await user.click(screen.getByRole("button", { name: "Type" }));
+    const options = await screen.findAllByRole("menuitemcheckbox");
+    expect(options.map((option) => option.textContent)).toEqual([name]);
+  });
+
+  test("a selected value stays among the options when its last entry goes", async () => {
+    const { user } = show(consolidation({ id: "a" }), payment());
+    for (const [filter, option] of [
+      ["Type", "Payments"],
+      ["Wallets", /0x9E21/],
+    ] as const) {
+      await user.click(screen.getByRole("button", { name: filter }));
+      await user.click(await screen.findByRole("menuitemcheckbox", { name: option }));
+      await user.keyboard("{Escape}");
+    }
+    const other = consolidation({ id: "a", sourceTokens: [usdt(1)], plan: toBase("x", usdt(1), 1) });
+    const change = (records: Record<string, ConsolidationState>) =>
+      act(() => {
+        localStorage.setItem(KEY, stringify(records));
+        window.dispatchEvent(new StorageEvent("storage", { key: KEY }));
       });
-    const unsure = { code: "PAYMENT_UNCERTAIN", title: "", message: "", recoverable: true, timestamp: 1 };
-    vi.mocked(useConsolidationRecords).mockReturnValue(
-      createMockHookReturn([
-        payment("paid", "completed"),
-        payment("kept", "partial"),
-        payment("closed", "partial", { error: unsure }),
-      ]),
+    change({ a: other });
+    expect(screen.getByText("Nothing matches")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Type 1" }));
+    expect(await screen.findByRole("menuitemcheckbox", { name: "Payments" })).toBeChecked();
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Wallets 1" }));
+    expect(await screen.findByRole("menuitemcheckbox", { name: /0x9E21/ })).toBeChecked();
+    // Whose it was isn't known anymore.
+    expect(screen.getByRole("menu")).not.toHaveTextContent("External");
+    await user.click(screen.getByRole("menuitemcheckbox", { name: /0x9E21/ }));
+    expect(screen.queryByRole("menuitemcheckbox", { name: /0x9E21/ })).not.toBeInTheDocument();
+  });
+
+  test("a selected status, token and chain stay too", async () => {
+    const eurOnPolygon = { ...dai(5), symbol: "EURX" };
+    const { user } = show(
+      consolidation({ id: "a", sourceTokens: [usdt(1)], plan: toBase("x", usdt(1), 1) }),
+      consolidation({ id: "b", status: "paused", sourceTokens: [eurOnPolygon], plan: toBase("y", eurOnPolygon, 5) }),
     );
-
-    render(<History />);
-
-    for (const label of ["Sent", "Not sent", "Not certain"]) expect(screen.getByText(label)).toBeInTheDocument();
-    expect(screen.queryByText("partial")).not.toBeInTheDocument();
-  });
-
-  test("displays token and chain counts", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation({
-      sourceTokens: [
-        makeToken(USDC_ETHEREUM, 100000000n, 1),
-        makeToken(USDC_OPTIMISM, 200000000n, 10),
-        makeToken(USDC_POLYGON, 300000000n, 137),
-      ],
-    });
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    render(<History />);
-
-    expect(screen.getByText(/3 tokens across 3 chains/)).toBeInTheDocument();
-  });
-
-  test("displays step completion status", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-
-    const token1 = makeToken(USDC_ETHEREUM, 100000000n, 1);
-    const token2 = makeToken(USDC_ETHEREUM, 100000000n, 1);
-    const token3 = makeToken(USDC_ETHEREUM, 100000000n, 1);
-    const token4 = makeToken(USDC_OPTIMISM, 200000000n, 10);
-    const token5 = makeToken(USDC_OPTIMISM, 200000000n, 10);
-
-    const mockConsolidation = createMockConsolidation({
-      plan: [
-        makeStep({
-          id: "step-1",
-          type: "swap",
-          status: "success",
-          inputTokens: [token1],
-          outputToken: token2,
-        }),
-        makeStep({
-          id: "step-2",
-          type: "bridge",
-          status: "success",
-          inputTokens: [token2],
-          outputToken: token3,
-        }),
-        makeStep({
-          id: "step-3",
-          type: "swap",
-          status: "pending",
-          inputTokens: [token4],
-          outputToken: token5,
-        }),
-      ],
-    });
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    render(<History />);
-
-    expect(screen.getByText("2/3 steps completed")).toBeInTheDocument();
-  });
-
-  test("displays consolidation ID", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation({ id: "unique-test-id-123" });
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    render(<History />);
-
-    expect(screen.getByText(/ID: unique-test-id-123/)).toBeInTheDocument();
-  });
-
-  test("shows expand button", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation();
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    render(<History />);
-
-    expect(screen.getByTestId("chevron-down")).toBeInTheDocument();
-  });
-
-  test("shows delete button when expanded", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation();
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    await user.click(screen.getByTestId("card"));
-
-    expect(await screen.findByTestId("trash-icon")).toBeInTheDocument();
-  });
-});
-
-describe("ConsolidationCard - Expand/Collapse", () => {
-  test("card is collapsed by default", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation();
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    render(<History />);
-
-    expect(screen.queryByTestId("consolidation-tokens-summary")).not.toBeInTheDocument();
-    expect(screen.queryByText("Transaction Steps")).not.toBeInTheDocument();
-  });
-
-  test("clicking card expands it", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation();
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    const card = screen.getByTestId("card");
-    await user.click(card);
-
-    expect(await screen.findByTestId("consolidation-tokens-summary")).toBeInTheDocument();
-    expect(screen.getByText("Transaction Steps")).toBeInTheDocument();
-    expect(screen.getByTestId("chevron-up")).toBeInTheDocument();
-  });
-
-  test("clicking chevron collapses an expanded card", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation();
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    const card = screen.getByTestId("card");
-
-    // Expand by clicking the card
-    await user.click(card);
-    expect(await screen.findByTestId("consolidation-tokens-summary")).toBeInTheDocument();
-
-    // Collapse by clicking the chevron-up button (card body click is disabled when expanded)
-    const chevronUpButton = screen.getByTestId("chevron-up").closest("button");
-    if (!chevronUpButton) throw new Error("Chevron up button not found");
-    await user.click(chevronUpButton);
-    expect(screen.queryByTestId("consolidation-tokens-summary")).not.toBeInTheDocument();
-  });
-
-  test("expanded card shows consolidation tokens summary", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation({ id: "test-123" });
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    const card = screen.getByTestId("card");
-    await user.click(card);
-
-    const summary = await screen.findByTestId("consolidation-tokens-summary");
-    expect(summary).toHaveTextContent("test-123");
-  });
-
-  test("expanded card shows transaction plan viewer", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation({ id: "test-456" });
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    const card = screen.getByTestId("card");
-    await user.click(card);
-
-    const viewer = await screen.findByTestId("transaction-plan-viewer");
-    expect(viewer).toHaveTextContent("test-456");
-  });
-});
-
-describe("ConsolidationCard - Delete functionality", () => {
-  test("clicking delete button shows confirmation dialog", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation();
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    await user.click(screen.getByTestId("card"));
-    const deleteButton = (await screen.findByTestId("trash-icon")).closest("button");
-    if (!deleteButton) throw new Error("Delete button not found");
-    await user.click(deleteButton);
-
-    expect(screen.getByText("Delete Consolidation?")).toBeInTheDocument();
-    expect(screen.getByText(/This will permanently delete this consolidation record/)).toBeInTheDocument();
-  });
-
-  test("confirming delete calls removeConsolidation", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation({ id: "delete-me-123" });
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    // Expand the card, then open the delete dialog
-    await user.click(screen.getByTestId("card"));
-    const deleteButton = (await screen.findByTestId("trash-icon")).closest("button");
-    if (!deleteButton) throw new Error("Delete button not found");
-    await user.click(deleteButton);
-
-    // Confirm deletion
-    const dialogs = screen.getAllByTestId("dialog-footer");
-    const deleteDialog = dialogs[0]; // First dialog is the card's delete dialog
-    const confirmButton = within(deleteDialog).getByText("Delete");
-    await user.click(confirmButton);
-
-    expect(mockRemoveConsolidation).toHaveBeenCalledWith("delete-me-123");
-  });
-
-  test("canceling delete does not call removeConsolidation", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation({ id: "keep-me-456" });
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    mockRemoveConsolidation.mockClear();
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    // Expand the card, then open the delete dialog
-    await user.click(screen.getByTestId("card"));
-    const deleteButton = (await screen.findByTestId("trash-icon")).closest("button");
-    if (!deleteButton) throw new Error("Delete button not found");
-    await user.click(deleteButton);
-
-    // Cancel deletion
-    const dialogs = screen.getAllByTestId("dialog-footer");
-    const deleteDialog = dialogs[0];
-    const cancelButton = within(deleteDialog).getByText("Cancel");
-    await user.click(cancelButton);
-
-    expect(mockRemoveConsolidation).not.toHaveBeenCalled();
-  });
-});
-
-describe("Clear All functionality", () => {
-  test("clicking Clear All shows confirmation dialog", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation();
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    const clearAllButton = screen.getByText("Clear All");
-    await user.click(clearAllButton);
-
-    expect(screen.getByText("Clear All History?")).toBeInTheDocument();
-    expect(screen.getByText(/This will permanently delete all consolidation records/)).toBeInTheDocument();
-  });
-
-  test("confirming Clear All calls clearAll", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation();
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    // Open Clear All dialog
-    const clearAllButton = screen.getByText("Clear All");
-    await user.click(clearAllButton);
-
-    // Confirm clear all - we need to find the "Delete All" button in the dialog footer
-    const _dialogs = screen.getAllByTestId("dialog");
-    // Find the dialog that's currently open (last one in the array)
-    const confirmButton = screen.getByText("Delete All");
-    await user.click(confirmButton);
-
-    expect(mockClearAll).toHaveBeenCalled();
-  });
-
-  test("canceling Clear All does not call clearAll", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation();
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    mockClearAll.mockClear();
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    // Open Clear All dialog
-    const clearAllButton = screen.getByText("Clear All");
-    await user.click(clearAllButton);
-
-    // Cancel - find the cancel button (there are multiple, get all and find the right one)
-    const cancelButtons = screen.getAllByText("Cancel");
-    // The Clear All dialog's cancel button should be the last one
-    const clearAllCancelButton = cancelButtons[cancelButtons.length - 1];
-    await user.click(clearAllCancelButton);
-
-    expect(mockClearAll).not.toHaveBeenCalled();
-  });
-});
-
-describe("Status colors", () => {
-  const statusColors = [
-    { status: "completed", expectedText: "completed" },
-    { status: "partial", expectedText: "partial" },
-    { status: "paused", expectedText: "paused" },
-    { status: "executing", expectedText: "executing" },
-  ] as const;
-
-  test.each(statusColors)("displays correct color for $status status", async ({ status, expectedText }) => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidation = createMockConsolidation({ status: status as ConsolidationState["status"] });
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn([mockConsolidation]));
-
-    render(<History />);
-
-    expect(screen.getByText(expectedText)).toBeInTheDocument();
-  });
-});
-
-describe("Multiple consolidations", () => {
-  test("can expand different cards independently", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidations = [createMockConsolidation({ id: "card-1" }), createMockConsolidation({ id: "card-2" })];
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn(mockConsolidations));
-
-    const user = userEvent.setup();
-    render(<History />);
-
-    const cards = screen.getAllByTestId("card");
-
-    // Expand first card
-    await user.click(cards[0]);
-    const summaries = await screen.findAllByTestId("consolidation-tokens-summary");
-    expect(summaries).toHaveLength(1);
-    expect(summaries[0]).toHaveTextContent("card-1");
-
-    // Expand second card
-    await user.click(cards[1]);
-    const summariesAfter = await screen.findAllByTestId("consolidation-tokens-summary");
-    expect(summariesAfter).toHaveLength(2);
-  });
-
-  test("displays consolidations in order", async () => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    const mockConsolidations = [
-      createMockConsolidation({ id: "first-consolidation" }),
-      createMockConsolidation({ id: "second-consolidation" }),
-      createMockConsolidation({ id: "third-consolidation" }),
+    const chosen = [
+      ["Status", "Paused"],
+      ["Tokens", "EURX"],
+      ["Chains", "Polygon"],
     ];
-
-    vi.mocked(useConsolidationRecords).mockReturnValue(createMockHookReturn(mockConsolidations));
-
-    render(<History />);
-
-    expect(screen.getByText(/ID: first-consolidation/)).toBeInTheDocument();
-    expect(screen.getByText(/ID: second-consolidation/)).toBeInTheDocument();
-    expect(screen.getByText(/ID: third-consolidation/)).toBeInTheDocument();
-  });
-});
-
-describe("going on with a run", () => {
-  const show = async (status: ConsolidationState["status"]) => {
-    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
-    vi.mocked(useConsolidationRecords).mockReturnValue(
-      createMockHookReturn([createMockConsolidation({ id: "run 1", status })]),
-    );
-    return render(<History />);
-  };
-
-  test.each(["executing", "paused", "ready"] as const)("a record that is %s links to its page", async (status) => {
-    await show(status);
-    expect(screen.getByRole("link", { name: "Resume" })).toHaveAttribute("href", "/run?id=run%201");
+    for (const [filter, name] of chosen) {
+      await user.click(screen.getByRole("button", { name: filter }));
+      await user.click(await screen.findByRole("menuitemcheckbox", { name }));
+      await user.keyboard("{Escape}");
+    }
+    await user.click(toggleOf(cards()[0]));
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
+    expect(await screen.findByText("Nothing matches")).toBeInTheDocument();
+    for (const [filter, name] of chosen) {
+      await user.click(screen.getByRole("button", { name: `${filter} 1` }));
+      expect(await screen.findByRole("menuitemcheckbox", { name })).toBeChecked();
+      await user.keyboard("{Escape}");
+    }
   });
 
-  test.each(["completed", "partial"] as const)("a record that is %s has nothing to resume", async (status) => {
-    await show(status);
-    expect(screen.queryByRole("link", { name: "Resume" })).not.toBeInTheDocument();
+  test("the wallets are yours or external", async () => {
+    const { user } = show(...records());
+    await user.click(screen.getByRole("button", { name: "Wallets" }));
+    const menu = await screen.findByRole("menu");
+    expect(menu).toHaveTextContent(/Your wallets.*0x7A3f\.\.C8E2.*0x1d94\.\.4Ba6.*External wallets.*0x9E21\.\.b7D4/);
   });
 
-  test("a run that is going on now can be viewed, not resumed", async () => {
-    active.run = { id: "run 1" };
-    await show("executing");
-    expect(screen.getByRole("link", { name: "View" })).toHaveAttribute("href", "/run?id=run%201");
-    expect(screen.queryByRole("link", { name: "Resume" })).not.toBeInTheDocument();
-    active.run = null;
+  test("a paid payment with a skipped step is under Completed", async () => {
+    const { user } = show(paidWithSkip(), consolidation({ id: "p", status: "partial" }));
+    await user.click(screen.getByRole("button", { name: "Status" }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: "Completed" }));
+    await user.keyboard("{Escape}");
+    expect(cards()).toHaveLength(1);
+    expect(within(cards()[0]).getByText("Payment")).toBeInTheDocument();
+  });
+
+  test("one period at a time", async () => {
+    const { user } = show(...records(), consolidation({ id: "old", updatedAt: new Date(2020, 1, 1).getTime() }));
+    await user.click(screen.getByRole("button", { name: "Date" }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "Last 7 days" }));
+    await user.click(screen.getByRole("menuitemradio", { name: "Last 12 months" }));
+    expect(screen.getByRole("menuitemradio", { name: "Last 7 days" })).not.toBeChecked();
+    expect(screen.getByRole("menuitemradio", { name: "Last 12 months" })).toBeChecked();
+  });
+
+  test("mobile: one Filters button with the number of active filters", async () => {
+    setViewport("mobile");
+    const { user } = show(...records());
+    expect(screen.queryByRole("button", { name: "Status" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Filters" }));
+    const panel = within(await screen.findByRole("dialog", { name: "Filters" }));
+    await user.click(panel.getByRole("button", { name: "Payments" }));
+    await user.click(panel.getByRole("button", { name: "Completed" }));
+    expect(panel.getByRole("button", { name: "Payments" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(panel.getByRole("button", { name: "Show 1 result" }));
+    expect(screen.getByRole("button", { name: "Filters 2" })).toBeInTheDocument();
+    expect(cards()).toHaveLength(1);
+  });
+
+  test("a change by another tab shows", () => {
+    show(consolidation());
+    const more = consolidation({ id: "b", sourceTokens: [usdt(1)], plan: toBase("x", usdt(1), 1) });
+    act(() => {
+      localStorage.setItem(KEY, stringify({ b: more, a: consolidation({ id: "a" }) }));
+      window.dispatchEvent(new StorageEvent("storage", { key: KEY }));
+    });
+    expect(cards()).toHaveLength(2);
   });
 });

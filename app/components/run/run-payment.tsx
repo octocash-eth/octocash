@@ -8,9 +8,8 @@ import { supportedChains } from "~/data/supported-chains";
 import { formatPaymentAmount } from "~/hooks/use-payment-form";
 import { useTopUpSuggestion } from "~/hooks/use-top-up-suggestion";
 import { formatExactAmount, gatheredAmount, paymentNeed, paymentStep } from "~/lib/payment";
-import { paymentMayBeOut, withKeptMoney } from "~/lib/payment-topup";
+import { missingText, paymentMayBeOut, withKeptMoney } from "~/lib/payment-topup";
 import { runOutcome } from "~/lib/run-outcome";
-import { priceKey } from "~/lib/run-record";
 import { formatAdaptiveAmount, getChainName } from "~/lib/tokens";
 import { type ConsolidationState, ERROR_CODES, type TokenAmount, type TransactionStep } from "~/lib/types";
 import { cn, formatAddress } from "~/lib/utils";
@@ -20,17 +19,6 @@ import { Obstacles } from "./run-layout";
 export function paymentText(state: ConsolidationState): string {
   const { decimals, symbol } = state.destinationToken;
   return `${formatExactAmount(state.payment?.amount ?? 0n, decimals)} ${symbol}`;
-}
-
-/** The price of one whole payment token, as saved for the run. */
-function unitPrice(state: ConsolidationState): number | undefined {
-  return state.prices?.[priceKey(state.destinationToken)];
-}
-
-/** "3.20 USDC": rounded up, so that adding it is enough. */
-function missingText(state: ConsolidationState, missing: bigint): string {
-  const { decimals, symbol } = state.destinationToken;
-  return `${formatPaymentAmount(missing, decimals, unitPrice(state), "up")} ${symbol}`;
 }
 
 const warningClass =
@@ -342,7 +330,7 @@ export function paymentLink(state: ConsolidationState): string | undefined {
   return hash && explorer ? `${explorer}/tx/${hash}` : undefined;
 }
 
-export function CopyTransactionLink({ url }: { url: string }) {
+export function CopyTransactionLink({ url, className }: { url: string; className?: string }) {
   const [isCopied, setIsCopied] = useState(false);
   useEffect(() => {
     if (!isCopied) return;
@@ -359,7 +347,7 @@ export function CopyTransactionLink({ url }: { url: string }) {
   };
   const Icon = isCopied ? Check : Copy;
   return (
-    <Button variant="outline" onClick={() => void copy()} className="h-12 w-full md:h-[42px]">
+    <Button variant="outline" onClick={() => void copy()} className={cn("h-12 w-full md:h-[42px]", className)}>
       <Icon aria-hidden className="size-4" />
       <span aria-live="polite">{isCopied ? "Copied" : "Copy transaction link"}</span>
     </Button>

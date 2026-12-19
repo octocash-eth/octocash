@@ -144,7 +144,7 @@ test("review, start, a step that fails, skip it, and the result says what arrive
 
   await user.click(screen.getByRole("button", { name: "Skip and continue" }));
   await waitFor(() => expect(screen.getByText("Some steps were skipped")).toBeInTheDocument());
-  expect(line("Not moved")).toBe("$40.00");
+  expect(line("Not moved")).toBe("-$40.00");
   expect(within(screen.getByRole("list", { name: /steps/i })).getAllByRole("listitem")).toHaveLength(2);
   expect(document.body.textContent).toContain("100.00 USDC");
   expect(document.body.textContent).not.toContain("139.90");

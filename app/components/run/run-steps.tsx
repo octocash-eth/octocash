@@ -42,15 +42,18 @@ interface RunStepsProps {
   liveProgress?: LiveProgress;
   /** Nothing is running now, also when a step is stored as executing. */
   isStopped?: boolean;
+  /** A part of a card: a deeper heading, and on a phone "View tx" goes below its text. */
+  isInCard?: boolean;
 }
 
 /** The steps of a plan: numbered before the start, and with their status after it. */
-export function RunSteps({ state, liveProgress, isStopped = false }: RunStepsProps) {
+export function RunSteps({ state, liveProgress, isStopped = false, isInCard = false }: RunStepsProps) {
+  const Heading = isInCard ? "h3" : "h2";
   const { steps } = runOutcome(state);
   const hasStarted = state.status !== "ready" || state.plan.some((step) => step.status !== "pending");
   return (
     <section aria-label="Steps" className="min-w-0">
-      <h2 className="mb-2 text-sm font-semibold">Steps</h2>
+      <Heading className="mb-2 text-sm font-semibold">Steps</Heading>
       {state.plan.length === 0 ? (
         <p className="rounded-lg border border-border bg-card px-3.5 py-3 text-sm text-muted-foreground">
           Nothing to do: your tokens are already there.
@@ -65,6 +68,7 @@ export function RunSteps({ state, liveProgress, isStopped = false }: RunStepsPro
               number={hasStarted ? undefined : index + 1}
               progress={liveProgress?.[outcome.step.id]}
               isStopped={isStopped}
+              wrapsLink={isInCard}
             />
           ))}
         </ol>
@@ -79,9 +83,10 @@ interface StepRowProps {
   number?: number;
   progress?: StepLiveProgress;
   isStopped: boolean;
+  wrapsLink: boolean;
 }
 
-function StepRow({ state, outcome, number, progress, isStopped }: StepRowProps) {
+function StepRow({ state, outcome, number, progress, isStopped, wrapsLink }: StepRowProps) {
   const { step, mayBeSent, hash } = outcome;
   const isInterrupted = isStopped && step.status === "executing";
   const isBusy = step.status === "executing" && !isStopped;
@@ -96,11 +101,17 @@ function StepRow({ state, outcome, number, progress, isStopped }: StepRowProps) 
         ? undefined
         : STATUS[step.status];
   const explorer = supportedChains.find(({ id }) => id === step.chainId)?.explorerUrl;
+  const txUrl = hash && explorer ? `${explorer}/tx/${hash}` : undefined;
+  const isLinkBelow = wrapsLink && txUrl !== undefined;
 
   return (
     <li
       aria-current={isBusy ? "step" : undefined}
-      className={cn("flex gap-3 px-3.5 py-2.5", isBusy && "bg-pink-50 dark:bg-pink-500/15")}
+      className={cn(
+        "flex gap-x-3 px-3.5 py-2.5",
+        isLinkBelow && "max-md:flex-wrap",
+        isBusy && "bg-pink-50 dark:bg-pink-500/15",
+      )}
     >
       <span className="flex size-5 shrink-0 items-center justify-center">
         {number !== undefined ? (
@@ -123,7 +134,7 @@ function StepRow({ state, outcome, number, progress, isStopped }: StepRowProps) 
         )}
       </span>
 
-      <div className="min-w-0 flex-1 leading-5">
+      <div className={cn("min-w-0 flex-1 leading-5", isLinkBelow && "max-md:basis-[calc(100%-2rem)]")}>
         <span>
           <Words words={what} />
         </span>{" "}
@@ -138,11 +149,17 @@ function StepRow({ state, outcome, number, progress, isStopped }: StepRowProps) 
         {(isBusy || isInterrupted || step.status === "failed") && <SafeQueueLink step={step} />}
       </div>
 
-      <div className="shrink-0 text-right tabular-nums">
+      <div
+        className={cn(
+          "shrink-0 text-right tabular-nums",
+          // Below the text, with room for a finger.
+          isLinkBelow && "max-md:-mb-2.5 max-md:ml-8 max-md:[&>a]:min-h-10",
+        )}
+      >
         <StepAside
           fee={step.status === "pending" ? stepFeeUsd(state, step) : undefined}
           status={step.status}
-          txUrl={hash && explorer ? `${explorer}/tx/${hash}` : undefined}
+          txUrl={txUrl}
         />
       </div>
     </li>
@@ -206,7 +223,11 @@ function Word({ word, isFirstOfPlace }: { word: StepWord; isFirstOfPlace: boolea
       : formatAdaptiveAmount(Number(formatTokenAmount(token))));
   return (
     <IconText icon={<InlineTokenIcon token={token} />}>
-      {amount && <span>{amount}</span>} {token.symbol}
+      {amount && <span>{amount}</span>}{" "}
+      {/* Anyone can name a token, so a long name is cut. With "hidden" it would drop below the line. */}
+      <span title={token.symbol} className="inline-block max-w-[16ch] overflow-clip text-ellipsis">
+        {token.symbol}
+      </span>
     </IconText>
   );
 }
@@ -259,7 +280,7 @@ function SafeQueueLink({ step }: { step: TransactionStep }) {
   const url = safeAppQueueUrl(step.chainId, step.execution.safeAddress);
   return (
     url && (
-      <a href={url} target="_blank" rel="noopener noreferrer" className={cn(linkClass, "text-[13px]")}>
+      <a href={url} target="_blank" rel="noopener noreferrer" className={cn(linkClass, "text-[13px] max-md:min-h-10")}>
         Open the Safe queue
         <ExternalLink aria-hidden className="size-3" />
         <span className="sr-only">(opens in a new tab)</span>

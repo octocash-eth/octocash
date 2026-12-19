@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router";
+import { firstVersionClaim, firstVersionCutClaim, usdc as savedUsdc } from "test/history-records";
 import { makeState, makeStep, makeToken, WALLET } from "test/test-helpers";
 import { type Address, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
@@ -533,6 +534,45 @@ describe("paused", () => {
     expect(alert).not.toHaveTextContent(/history page/i);
   });
 
+  describe("saved by the first version, without inputs for the wait and the claim", () => {
+    const stoppedAt = (id: string, over: Partial<TransactionStep> = {}) => {
+      const state = firstVersionClaim({ status: "pending" });
+      const plan = state.plan.map((step) =>
+        step.id === id ? ({ ...step, ...failure(ERROR_CODES.USER_REJECTED), ...over } as TransactionStep) : step,
+      );
+      return { ...state, plan };
+    };
+    const onItsWay = "100 USDC is on its way from OP Mainnet to Base.";
+
+    test("a claim that stopped: what it gives is on its way", () => {
+      show({ phase: "paused", state: stoppedAt("claim") });
+      expect(screen.getByRole("alert")).toHaveTextContent(onItsWay);
+      expect(document.body.textContent).not.toMatch(/NaN|undefined/);
+    });
+
+    test("a wait that stopped: what its claim gives, because the wait itself was saved with 0", () => {
+      show({ phase: "paused", state: stoppedAt("wait", { outputToken: savedUsdc(0) }) });
+      expect(screen.getByRole("alert")).toHaveTextContent(onItsWay);
+      expect(document.body.textContent).not.toMatch(/NaN|undefined/);
+    });
+
+    test("the bridge carried less than planned: no amount either", () => {
+      show({ phase: "paused", state: firstVersionCutClaim(failure(ERROR_CODES.USER_REJECTED)) });
+      expect(screen.getByRole("alert")).toHaveTextContent("Transaction cancelled");
+      expect(screen.getByRole("alert")).not.toHaveTextContent("on its way");
+      expect(text(region("The destination receives"))).toContain("Less than planned");
+    });
+
+    test.each(["claim", "wait"])("one bridge was skipped: no amount, because it isn't known (%s)", (id) => {
+      const state = stoppedAt(id);
+      const skipped = { ...state.plan[0], id: "other", status: "skipped" as const };
+      show({ phase: "paused", state: { ...state, plan: [skipped, ...state.plan] } });
+      expect(screen.getByRole("alert")).toHaveTextContent("Transaction cancelled");
+      expect(screen.getByRole("alert")).not.toHaveTextContent("on its way");
+      expect(document.body.textContent).not.toMatch(/NaN|undefined/);
+    });
+  });
+
   test("missing wallet: 'Connect 0x7A3f..C8E2 to continue.' and no Retry; Skip only when the rest doesn't need it", async () => {
     const view = { phase: "paused", state: paused(ERROR_CODES.USER_REJECTED), missingSigners: [MISSING] } as const;
     const { update } = show({ ...view, missingSigners: [MISSING], canSkip: false });
@@ -683,7 +723,7 @@ describe("done", () => {
     const skipped = PLAN.map((step): TransactionStep => ({ ...step, status: "skipped" }));
     update({ phase: "done", state: makeRun({ status: "partial", plan: skipped }) });
     expect(heading()).toHaveTextContent("Partly complete");
-    expect(line("Not moved")).toBe("$4,026.23");
+    expect(line("Not moved")).toBe("-$4,026.23");
     expect(line("You received")).toBe("1,250.19 USDC");
     expect(text(within(region("You used")).getAllByRole("listitem")[0])).toContain("Not moved");
     expect(text(steps()[0])).toContain("Skipped");
@@ -727,7 +767,7 @@ describe("done, but not everything is certain or arrived", () => {
     show({ phase: "done", state });
     expect(summary()).not.toContain("Everything arrived");
     expect(summary()).toContain("Some tokens were left out");
-    expect(line("Not moved")).toBe("$5.00");
+    expect(line("Not moved")).toBe("-$5.00");
   });
 
   test("a skipped step that may have been sent", () => {
@@ -966,6 +1006,25 @@ describe("payments", () => {
     expect(within(receives).getByText(EXTERNAL)).toBeInTheDocument();
     await userEvent.click(toggle);
     expect(within(receives).queryByText(EXTERNAL)).toBeNull();
+  });
+
+  test("External follows the saved mark, whatever is connected now; without a mark, the wallets connected", () => {
+    const marked = (recipientIsOwn?: boolean) =>
+      short({
+        payment: { recipient: EXTERNAL, amount: PAID, ...(recipientIsOwn === undefined ? {} : { recipientIsOwn }) },
+      });
+    const { update } = show({ phase: "paused", state: marked(true), canSkip: false });
+    expect(within(region("They receive exactly")).queryByText("External")).toBeNull();
+
+    wallet.connected = [WALLET, EXTERNAL];
+    update({ phase: "paused", state: marked(false), canSkip: false });
+    expect(within(region("They receive exactly")).getByText("External")).toBeInTheDocument();
+
+    update({ phase: "paused", state: marked(), canSkip: false });
+    expect(within(region("They receive exactly")).queryByText("External")).toBeNull();
+    wallet.connected = [WALLET];
+    update({ phase: "paused", state: marked(), canSkip: false });
+    expect(within(region("They receive exactly")).getByText("External")).toBeInTheDocument();
   });
 
   test("planned too little: the missing amount and 'Go back and add it', which raises the target by it", async () => {

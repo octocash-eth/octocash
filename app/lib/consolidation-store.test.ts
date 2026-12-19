@@ -76,7 +76,7 @@ describe("a removal that couldn't be written", () => {
   test("U1: the same after a clearAll that failed", () => {
     seed({ a: makeState({ id: "a", status: "paused", updatedAt: 1 }), b: makeState({ id: "b" }) });
     const restore = limitStorage(0);
-    clearConsolidationRecords(["a", "b"]);
+    clearConsolidationRecords(["a", "b"], []);
     restore();
     expect(Object.keys(getSnapshot())).toEqual([]);
     seed({ a: makeState({ id: "a", status: "executing", updatedAt: 9 }), b: makeState({ id: "b" }) });

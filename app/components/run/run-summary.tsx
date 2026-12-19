@@ -56,8 +56,28 @@ interface RunSummaryProps {
   children?: ReactNode;
 }
 
-/** The sum of a run. A line whose price isn't known is left out. */
+/** The sum of a run, with its heading and buttons. */
 export function RunSummary({ state, tense, heading, children }: RunSummaryProps) {
+  return (
+    <div className="rounded-xl border border-border bg-card px-5 py-4 text-card-foreground max-md:px-4">
+      <section aria-label="Summary">
+        {heading}
+        <RunTotalsList state={state} tense={tense} />
+      </section>
+      {children}
+    </div>
+  );
+}
+
+interface RunTotalsListProps {
+  state: ConsolidationState;
+  tense: "will" | "did";
+  /** Another name for whoever gets the tokens. */
+  receiver?: string;
+}
+
+/** The sum of a run, line by line. A line whose price isn't known is left out. */
+export function RunTotalsList({ state, tense, receiver = receiverTitle(state, tense) }: RunTotalsListProps) {
   const formatFiat = useFormatFiat();
   const { usedUsd, notMovedUsd, feesAndPriceUsd, networkFeesUsd } = runTotals(state);
   const outcome = runOutcome(state);
@@ -77,7 +97,7 @@ export function RunSummary({ state, tense, heading, children }: RunSummaryProps)
           : leftovers.every(({ kind }) => kind === "arriving")
             ? "Arrives by itself"
             : "Not arrived",
-      notMovedUsd !== undefined && notMovedUsd >= 0.005 && formatFiat(notMovedUsd),
+      notMovedUsd !== undefined && notMovedUsd >= 0.005 && changeText(-notMovedUsd, formatFiat),
     ],
     ["Fees and price changes", feesAndPriceUsd !== undefined && `${changeText(-feesAndPriceUsd, formatFiat)}`],
     // Always an estimate: what the wallet really paid isn't saved.
@@ -87,25 +107,19 @@ export function RunSummary({ state, tense, heading, children }: RunSummaryProps)
   const shown = lines.filter(([, value]) => value);
 
   return (
-    <div className="rounded-xl border border-border bg-card px-5 py-4 text-card-foreground max-md:px-4">
-      <section aria-label="Summary">
-        {heading}
-        <dl className="text-sm tabular-nums">
-          {shown.map(([label, value]) => (
-            <div key={label} className="flex justify-between gap-4 py-[3px] text-muted-foreground">
-              <dt>{label}</dt>
-              <dd className="text-right">{value}</dd>
-            </div>
-          ))}
-          <div
-            className={`flex justify-between gap-4 font-semibold ${shown.length > 0 ? "mt-1.5 border-t border-border/60 pt-2.5" : ""}`}
-          >
-            <dt>{receiverTitle(state, tense)}</dt>
-            <dd className="text-right">{receivedText(state, tense)}</dd>
-          </div>
-        </dl>
-      </section>
-      {children}
-    </div>
+    <dl className="text-sm tabular-nums">
+      {shown.map(([label, value]) => (
+        <div key={label} className="flex justify-between gap-4 py-[3px] text-muted-foreground">
+          <dt>{label}</dt>
+          <dd className="text-right">{value}</dd>
+        </div>
+      ))}
+      <div
+        className={`flex justify-between gap-4 font-semibold ${shown.length > 0 ? "mt-1.5 border-t border-border/60 pt-2.5" : ""}`}
+      >
+        <dt>{receiver}</dt>
+        <dd className="min-w-0 text-right wrap-anywhere">{receivedText(state, tense)}</dd>
+      </div>
+    </dl>
   );
 }

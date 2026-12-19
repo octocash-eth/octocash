@@ -30,10 +30,11 @@ export function receiverTitle(state: ConsolidationState, tense: "will" | "did"):
   return state.destinationIsOwn === false ? `The external wallet ${third}` : `The destination ${third}`;
 }
 
-/** USD value of an amount, with the prices saved in the state. */
+/** USD value of an amount, with the prices saved in the state. Without any, not even nothing has a value. */
 export function usdValue(state: ConsolidationState, token: TokenAmount): number | undefined {
-  if (token.amount === 0n) return 0;
-  const price = state.prices?.[priceKey(token)];
+  const prices = state.prices ?? {};
+  if (token.amount === 0n) return Object.keys(prices).length > 0 ? 0 : undefined;
+  const price = prices[priceKey(token)];
   return price === undefined ? undefined : Number(formatUnits(token.amount, token.decimals)) * price;
 }
 
@@ -202,6 +203,12 @@ export function stepWords(
     default:
       return { what: [verb], where: here };
   }
+}
+
+/** What is going on now, in a few words: the step that executes, else the next one is being prepared. */
+export function currentPhase(state: ConsolidationState): string {
+  const step = state.plan.find(({ status }) => status === "executing");
+  return step ? stepPhase(step) : "Preparing the next step";
 }
 
 /** What is going on while this step runs: "Swapping and bridging". */

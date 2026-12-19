@@ -5,7 +5,7 @@ import { useAccount } from "wagmi";
 import { usedText, useOtherRun } from "~/components/run/run-layout";
 import { RunMissing } from "~/components/run/run-missing";
 import { type PaymentActions, paymentText } from "~/components/run/run-payment";
-import { currentPhase, RunPaused, RunProgress } from "~/components/run/run-progress";
+import { RunPaused, RunProgress } from "~/components/run/run-progress";
 import { RunResult, resultTitle } from "~/components/run/run-result";
 import { RunReview } from "~/components/run/run-review";
 import { SiteHeader } from "~/components/site";
@@ -16,7 +16,7 @@ import { usePriceMap } from "~/context/token-price-provider";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { withPaymentRaised } from "~/hooks/use-payment-form";
 import { snapshotPrices } from "~/lib/run-record";
-import { runTotals } from "~/lib/run-totals";
+import { currentPhase, runTotals } from "~/lib/run-totals";
 import type { ConsolidationState } from "~/lib/types";
 import { generateMeta } from "~/utils/meta";
 

@@ -1059,7 +1059,8 @@ async function settledResults(
 /** The attempt of a step that pauses with SEND_UNCERTAIN, with a note that the user was told. */
 function reportedAttempt(step: TransactionStep, accounts: AccountsMap): SendAttempt | undefined {
   // A smart wallet's bundle has nowhere else to keep that note.
-  const smart = isSmartAccount(accounts, step.inputTokens[0].walletAddress);
+  // Waits and claims of the first version were saved without inputs.
+  const smart = isSmartAccount(accounts, (step.inputTokens[0] ?? step.outputToken).walletAddress);
   const attempt = step.attempt ?? (smart ? { startedAt: Date.now(), sent: [] } : undefined);
   return attempt && { ...attempt, reported: true };
 }

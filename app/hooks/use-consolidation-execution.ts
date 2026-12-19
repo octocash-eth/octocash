@@ -18,7 +18,7 @@ import type { ConsolidationState, TransactionStep } from "~/lib/types";
 import { useConsolidationRecords } from "./use-consolidation-records";
 
 /**
- * Generic, step-type-agnostic feedback for an executing wait step. `PlanCard`
+ * Generic, step-type-agnostic feedback for an executing wait step. `RunSteps`
  * renders this as `{stage} · <timer> · {note}` without knowing the step type.
  */
 export interface StepLiveProgress {

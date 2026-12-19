@@ -555,6 +555,24 @@ describe("resume after the tab closed", () => {
     expect(final.plan[0].attempt).toMatchObject({ nonce: 5, sent: [] });
   });
 
+  test("a claim that the first version saved without inputs pauses the same way", async () => {
+    const token = makeToken(USDC, 5n, 1);
+    const claim: TransactionStep = {
+      id: "claim-1",
+      type: "claim",
+      status: "executing",
+      chainId: 1,
+      inputTokens: [] as never,
+      outputToken: token,
+      attempt: attempt(5),
+    };
+    const { final } = await run(makeRun([claim]));
+
+    expectUncertain(final, "claim-1");
+    expect(final.plan[0].attempt).toMatchObject({ nonce: 5, reported: true });
+    expect(sendTransaction).not.toHaveBeenCalled();
+  });
+
   test("a pending transaction is replaced at the same nonce", async () => {
     sendTransaction.mockResolvedValue(h(2));
     const { final } = await run(makeRun([swap({ status: "executing", attempt: attempt(5, [h(1), true]) })]));

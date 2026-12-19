@@ -1,6 +1,6 @@
 import { type Hex, isAddressEqual, zeroAddress } from "viem";
 import { accountFor, deployedOn, toAccountsMap } from "./accounts";
-import { gatheredAmount, isHeldLess, paymentNeed, paymentStep } from "./payment";
+import { formatPaymentAmount, gatheredAmount, isHeldLess, paymentNeed, paymentStep } from "./payment";
 import { needs, type PickerTarget, toPickerTokens } from "./payment-picker";
 import type { HeldNative } from "./planning";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
@@ -34,6 +34,13 @@ function missingOf(state: ConsolidationState): bigint | undefined {
   if (paymentPause(state) !== ERROR_CODES.PAYMENT_SHORTFALL) return undefined;
   const step = paymentStep(state) as TransactionStep;
   return state.results[step.id]?.error?.missing ?? step.error?.missing;
+}
+
+/** "3.20 USDC": what a payment lacks, rounded up, so that adding it is enough. */
+export function missingText(state: ConsolidationState, missing: bigint): string {
+  const { decimals, symbol } = state.destinationToken;
+  const price = state.prices?.[priceKey(state.destinationToken)];
+  return `${formatPaymentAmount(missing, decimals, price, "up")} ${symbol}`;
 }
 
 const sameHolding = (t: TokenAmount, step: TransactionStep) =>

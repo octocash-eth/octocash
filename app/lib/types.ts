@@ -334,6 +334,8 @@ export interface PaymentRecord {
   recipient: Address;
   amount: bigint;
   recipientName?: string; // e.g. the ENS name that was typed
+  // Whether the recipient was one of the person's own wallets when the run started. Absent on earlier records.
+  recipientIsOwn?: boolean;
   outcome?: "paid" | "not-sent";
   // The holding wallet held less than the run gathered (it spent some elsewhere): what stays there isn't known.
   heldLess?: true;

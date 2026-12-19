@@ -158,7 +158,7 @@ describe("hooks and direct writes", () => {
     const { result } = renderHook(() => useConsolidationRecords());
     act(() => result.current.saveConsolidation(makeState({ id: "a" })));
     localStorage.setItem(KEY, stringify({ a: makeState({ id: "a" }), z: makeState({ id: "z" }) }));
-    act(() => result.current.clearAll());
+    act(() => result.current.clearAll([]));
     const stored = parse(localStorage.getItem(KEY) ?? "") as Record<string, ConsolidationState>;
     expect(Object.keys(stored)).toEqual(["z"]);
   });
@@ -261,7 +261,7 @@ describe("after a failed save", () => {
     const restore = failWrites();
     try {
       act(() => result.current.saveConsolidation(makeState({ id: "a" })));
-      act(() => result.current.clearAll());
+      act(() => result.current.clearAll([]));
       expect(result.current.consolidations).toEqual([]);
     } finally {
       restore();
@@ -272,7 +272,7 @@ describe("after a failed save", () => {
     localStorage.setItem(KEY, stringify({ s: makeState({ id: "s" }) }));
     const { result } = renderHook(() => useConsolidationRecords());
     const restore = failWrites();
-    act(() => result.current.clearAll());
+    act(() => result.current.clearAll([]));
     expect(result.current.consolidations).toEqual([]);
     restore();
     act(() => result.current.saveConsolidation(makeState({ id: "n" })));
@@ -371,8 +371,56 @@ describe("after a failed save", () => {
   test("6: clearAll may replace a value that can't be parsed", () => {
     localStorage.setItem(KEY, "{not json");
     const { result } = renderHook(() => useConsolidationRecords());
-    act(() => result.current.clearAll());
+    act(() => result.current.clearAll([]));
     expect(read()).toEqual({});
+  });
+
+  test("clearAll keeps the given runs", () => {
+    localStorage.setItem(KEY, stringify({ a: makeState({ id: "a" }), b: makeState({ id: "b" }) }));
+    const { result } = renderHook(() => useConsolidationRecords());
+    act(() => result.current.clearAll(["b"]));
+    expect(Object.keys(read())).toEqual(["b"]);
+  });
+
+  test("clearAll keeps the given runs when nothing can be written", () => {
+    localStorage.setItem(KEY, stringify({ a: makeState({ id: "a" }) }));
+    const { result } = renderHook(() => useConsolidationRecords());
+    const restore = failWrites();
+    try {
+      act(() => result.current.saveConsolidation(makeState({ id: "b" })));
+      act(() => result.current.clearAll(["b"]));
+      expect(result.current.consolidations.map((c) => c.id)).toEqual(["b"]);
+    } finally {
+      restore();
+    }
+  });
+
+  test("clearAll keeps the given runs when what is stored can't be parsed", () => {
+    localStorage.setItem(KEY, "{not json");
+    const { result } = renderHook(() => useConsolidationRecords());
+    act(() => result.current.saveConsolidation(makeState({ id: "a" })));
+    act(() => result.current.saveConsolidation(makeState({ id: "b", updatedAt: 7 })));
+    act(() => result.current.clearAll(["b"]));
+    expect(Object.keys(read())).toEqual(["b"]);
+    expect(result.current.getConsolidation("b")?.updatedAt).toBe(7);
+  });
+
+  test("clearAll keeps the given runs when storage can't be read or written", () => {
+    const originalGet = Storage.prototype.getItem;
+    Storage.prototype.getItem = () => {
+      throw new Error("SecurityError");
+    };
+    const restore = failWrites();
+    try {
+      const { result } = renderHook(() => useConsolidationRecords());
+      act(() => result.current.saveConsolidation(makeState({ id: "a" })));
+      act(() => result.current.saveConsolidation(makeState({ id: "b" })));
+      act(() => result.current.clearAll(["b"]));
+      expect(result.current.consolidations.map((c) => c.id)).toEqual(["b"]);
+    } finally {
+      restore();
+      Storage.prototype.getItem = originalGet;
+    }
   });
 
   test("a change by another tab is shown", () => {

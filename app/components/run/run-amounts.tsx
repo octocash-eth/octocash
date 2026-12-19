@@ -3,6 +3,7 @@ import { type ReactNode, useId, useState } from "react";
 import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
 import { ChainIcon } from "~/components/chain/chain-icon";
 import { TokenDisplayAmount, TokenDisplayIcon, TokenDisplayRoot, TokenDisplaySymbol } from "~/components/token";
+import { Pill } from "~/components/ui/pill";
 import { Skeleton } from "~/components/ui/skeleton";
 import { useFormatFiat } from "~/context/currency-provider";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
@@ -24,25 +25,31 @@ interface RunAmountsProps {
   isReview?: boolean;
 }
 
-/** What became of a source, next to its wallet when it is about all of it, and below it when it is about a part. */
-function sourceRemarks(source: SourceOutcome, tense: "will" | "did"): { label?: string; notes: string[] } {
+/**
+ * What became of a source: a word when it is about all of it, and a line below when it is about a part. What didn't go
+ * as planned stands next to the amount.
+ */
+function sourceRemarks(
+  source: SourceOutcome,
+  tense: "will" | "did",
+): { label?: string; warning?: string; notes: string[] } {
   const { token, forFees, forFeesElsewhere, feeChainIds, kept, unsure, short } = source;
   const text = (amount: bigint) => tokenText({ ...token, amount });
   const all = token.amount - forFees - forFeesElsewhere;
-  const label =
-    all === 0n
+  const isAllKept = all > 0n && kept === all;
+  const label = isAllKept && tense === "will" ? "Stays here" : undefined;
+  const warning =
+    all === 0n || label
       ? undefined
-      : kept === all
-        ? tense === "will"
-          ? "Stays here"
-          : "Not moved"
+      : isAllKept
+        ? "Not moved"
         : unsure === all
           ? "Not sure if sent"
           : short === all
             ? "Not used"
             : undefined;
   const notes: string[] = [];
-  if (!label) {
+  if (!label && !warning) {
     if (kept > 0n) notes.push(`${text(kept)} ${tense === "will" ? "stays" : "stayed"} in this wallet`);
     if (unsure > 0n) notes.push(`We can't tell if ${text(unsure)} was sent`);
     if (short > 0n) notes.push(`${text(short)} wasn't used: the wallet held less`);
@@ -52,33 +59,16 @@ function sourceRemarks(source: SourceOutcome, tense: "will" | "did"): { label?: 
     const chains = new Intl.ListFormat("en").format(feeChainIds.map(getChainName));
     notes.push(`${text(forFeesElsewhere)} used for network fees on ${chains}`);
   }
-  return { label, notes };
+  return { label, warning, notes };
 }
 
 /** What goes in and what comes out, side by side when there is room. */
 export function RunAmounts({ state, tense, isPlanning = false, isReview = false }: RunAmountsProps) {
-  const formatFiat = useFormatFiat();
-  const { usedUsd } = runTotals(state);
-  const { sources, received, payment } = runOutcome(state);
+  const { received, payment } = runOutcome(state);
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-6 md:grid-cols-2">
-      <AmountSection title={tense === "will" ? "You use" : "You used"} value={isPlanning ? undefined : usedUsd}>
-        {sources.map((source) => {
-          const { token, forFees, forFeesElsewhere } = source;
-          const used = { ...token, amount: isPlanning ? token.amount : token.amount - forFees - forFeesElsewhere };
-          const value = usdValue(state, used);
-          return (
-            <AmountCard
-              key={getTokenId(token)}
-              token={token}
-              amount={<TokenDisplayAmount amount={used.amount} />}
-              value={value !== undefined && formatFiat(value)}
-              {...(isPlanning ? {} : sourceRemarks(source, tense))}
-            />
-          );
-        })}
-      </AmountSection>
+      <UsedSection state={state} tense={tense} isPlanning={isPlanning} />
 
       <div className="space-y-6">
         <AmountSection title={receiverTitle(state, tense)}>
@@ -94,21 +84,59 @@ export function RunAmounts({ state, tense, isPlanning = false, isReview = false 
   );
 }
 
+/** Each selected token, and what became of it. */
+export function UsedSection({
+  state,
+  tense,
+  isPlanning = false,
+  heading,
+}: Pick<RunAmountsProps, "state" | "tense" | "isPlanning"> & Pick<AmountSectionProps, "heading">) {
+  const formatFiat = useFormatFiat();
+  const { usedUsd } = runTotals(state);
+  return (
+    <AmountSection
+      title={tense === "will" ? "You use" : "You used"}
+      value={isPlanning ? undefined : usedUsd}
+      heading={heading}
+    >
+      {runOutcome(state).sources.map((source) => {
+        const { token, forFees, forFeesElsewhere } = source;
+        const used = { ...token, amount: isPlanning ? token.amount : token.amount - forFees - forFeesElsewhere };
+        const value = usdValue(state, used);
+        return (
+          <AmountCard
+            key={getTokenId(token)}
+            token={token}
+            amount={<TokenDisplayAmount amount={used.amount} />}
+            value={value !== undefined && formatFiat(value)}
+            {...(isPlanning ? {} : sourceRemarks(source, tense))}
+          />
+        );
+      })}
+    </AmountSection>
+  );
+}
+
 /** The recipient of a payment and the exact amount: nothing is approximate about it. */
-function PaidCard({
+export function PaidCard({
   state,
   received,
-  isReview,
+  isReview = false,
+  isExternal,
 }: {
   state: ConsolidationState;
   received: Received | null;
-  isReview: boolean;
+  isReview?: boolean;
+  /** Without it: every recipient that isn't known to be the person's own. */
+  isExternal?: boolean;
 }) {
   const formatFiat = useFormatFiat();
   const connected = useConnectedAddresses();
   const { destinationToken, payment } = state;
   if (!payment) return null;
-  const isOwn = connected.some((address) => address.toLowerCase() === payment.recipient.toLowerCase());
+  // What was saved at the start wins; an earlier record doesn't say, so it is judged by the wallets connected now.
+  const isOwn =
+    payment.recipientIsOwn ?? connected.some((address) => address.toLowerCase() === payment.recipient.toLowerCase());
   const amount = received?.certainty === "exact" ? received.amount : 0n;
   const value = amount > 0n ? usdValue(state, { ...destinationToken, amount }) : undefined;
   return (
@@ -126,7 +154,7 @@ function PaidCard({
         )
       }
       value={value !== undefined && formatFiat(value)}
-      label={!isOwn && "External"}
+      label={(isExternal ?? !isOwn) && "External"}
       // Whoever sends money away has to be able to check every character. Once it started, that is one tap away.
       fullAddress={isReview ? "shown" : "on-tap"}
     />
@@ -134,22 +162,23 @@ function PaidCard({
 }
 
 /** What a payment gathered beyond its amount, in the wallet that gathered it. */
-function KeptSection({
+export function KeptSection({
   state,
   payment,
   tense,
+  heading,
 }: {
   state: ConsolidationState;
   payment: PaymentOutcome;
   tense: "will" | "did";
-}) {
+} & Pick<AmountSectionProps, "heading">) {
   const formatFiat = useFormatFiat();
   if (!payment.stays || (payment.fate !== "done" && payment.fate !== "open")) return null;
   const kept = { ...state.destinationToken, amount: payment.stays };
   const approximately = tense === "will" || payment.isEstimate ? "~" : "";
   const value = usdValue(state, kept);
   return (
-    <AmountSection title={tense === "will" ? "You keep" : "You kept"}>
+    <AmountSection title={tense === "will" ? "You keep" : "You kept"} heading={heading}>
       <AmountCard
         token={kept}
         amount={
@@ -169,9 +198,11 @@ interface ReceivedCardProps {
   tense: "will" | "did";
   /** Null while nobody knows. */
   received: Received | null;
+  /** How to show an address that isn't the person's own. */
+  fullAddress?: AmountCardProps["fullAddress"];
 }
 
-function ReceivedCard({ state, tense, received }: ReceivedCardProps) {
+export function ReceivedCard({ state, tense, received, fullAddress = "shown" }: ReceivedCardProps) {
   const formatFiat = useFormatFiat();
   const { destinationToken } = state;
   const isExternal = state.destinationIsOwn === false;
@@ -203,17 +234,25 @@ function ReceivedCard({ state, tense, received }: ReceivedCardProps) {
       value={value !== undefined && `${approximately}${formatFiat(value)}`}
       label={isExternal && "External"}
       // Whoever sends money away has to be able to check every character.
-      fullAddress={isExternal || destinationToken.railgunAddress !== undefined ? "shown" : undefined}
+      fullAddress={isExternal || destinationToken.railgunAddress !== undefined ? fullAddress : undefined}
     />
   );
 }
 
-function AmountSection({ title, value, children }: { title: string; value?: number; children: ReactNode }) {
+interface AmountSectionProps {
+  title: string;
+  value?: number;
+  /** Deeper where the section is a part of something with a heading of its own. */
+  heading?: "h2" | "h3";
+  children: ReactNode;
+}
+
+export function AmountSection({ title, value, heading: Heading = "h2", children }: AmountSectionProps) {
   const formatFiat = useFormatFiat();
   return (
     <section aria-label={title} className="min-w-0">
       <div className="mb-2 flex items-baseline justify-between gap-3 pr-3.5 text-sm font-semibold">
-        <h2>{title}</h2>
+        <Heading>{title}</Heading>
         {value !== undefined && <span className="tabular-nums">{formatFiat(value)}</span>}
       </div>
       <ul className="space-y-2">{children}</ul>
@@ -227,21 +266,18 @@ interface AmountCardProps {
   value: ReactNode;
   /** A word about this card next to the wallet. */
   label?: string | false;
+  /** A word next to the amount about what didn't go as planned. */
+  warning?: string;
   notes?: string[];
   /** The whole address below the chain, always or after a tap. Without it only the short one shows. */
   fullAddress?: "shown" | "on-tap";
 }
 
-function AmountCard({ token, amount, value, label, notes, fullAddress }: AmountCardProps) {
+export function AmountCard({ token, amount, value, label, warning, notes, fullAddress }: AmountCardProps) {
   const [isOpen, setIsOpen] = useState(false);
   const fullAddressId = useId();
   const showFullAddress = fullAddress === "shown" || (fullAddress === "on-tap" && isOpen);
   const chainName = getChainName(token.chainId);
-  const pill = label && (
-    <span className="rounded-md bg-violet-50 px-1.5 py-px text-xs font-semibold whitespace-nowrap text-violet-500 dark:bg-violet-400 dark:text-white">
-      {label}
-    </span>
-  );
   return (
     <li className="rounded-lg border border-border bg-card px-3.5 py-3 text-card-foreground">
       <TokenDisplayRoot
@@ -257,8 +293,12 @@ function AmountCard({ token, amount, value, label, notes, fullAddress }: AmountC
           <ChainIcon chain={chainName} className="absolute -right-1 -bottom-1 size-4 ring-2 ring-card" />
         </div>
         <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-center gap-1 text-sm leading-5 font-semibold">
-            {amount} <TokenDisplaySymbol />
+          {/* A long name gives way, not the amount. */}
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <div className="flex min-w-0 items-center gap-1 text-sm leading-5 font-semibold *:first:max-w-full *:first:shrink-0">
+              {amount} <TokenDisplaySymbol />
+            </div>
+            {warning && <Pill tone="warning">{warning}</Pill>}
           </div>
           <div className="flex flex-wrap items-center gap-x-1.5 text-[13px] leading-[18px] text-muted-foreground">
             <span>{chainName}</span> <span aria-hidden>·</span>{" "}
@@ -283,7 +323,7 @@ function AmountCard({ token, amount, value, label, notes, fullAddress }: AmountC
                 )}
               </AddressDisplayRoot>
             )}
-            {pill}
+            {label && <Pill>{label}</Pill>}
           </div>
           {showFullAddress && (
             <AddressDisplayRoot address={token.walletAddress} className="mt-1 items-start gap-1.5">

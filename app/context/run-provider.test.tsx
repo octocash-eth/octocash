@@ -420,6 +420,18 @@ describe("start", () => {
     expect(readRecords()["run-1"].destinationIsOwn).toBe(expected);
   });
 
+  test.each([
+    ["a connected wallet", WALLET, undefined, true],
+    ["an enabled Safe", SAFE, safes, true],
+    ["another address", OTHER, undefined, false],
+  ])("a payment saves whether its recipient is own: %s", async (_name, recipient, accounts, expected) => {
+    holdExecution();
+    await renderApp();
+    await review(makeRequest({ kind: "payment", payment: { recipient, amount: 5n }, accounts }));
+    await call(actions.start);
+    expect(readRecords()["run-1"].payment).toMatchObject({ recipient, amount: 5n, recipientIsOwn: expected });
+  });
+
   test("start fails with a message when the record can't be saved, and nothing is sent", async () => {
     await renderApp();
     await review();
@@ -1219,6 +1231,13 @@ describe("a payment that paused", () => {
   const unsure = (attempt: TransactionStep["attempt"], more = {}) =>
     pausedPayment(pausedError("PAYMENT_UNCERTAIN"), { attempt }, more);
   const payStep = (state: ConsolidationState) => state.plan.find((step) => step.id === "pay");
+
+  test("a later save keeps the mark of whose the recipient is", async () => {
+    writeRecord(short({ payment: { recipient: RECIPIENT, amount: 2000n, recipientIsOwn: false } }));
+    await renderApp();
+    await act(() => actions.keepMoney("run-1"));
+    expect(readRecords()["run-1"].payment).toMatchObject({ outcome: "not-sent", recipientIsOwn: false });
+  });
 
   test("keepMoney: partial, outcome 'not-sent', can't be resumed", async () => {
     writeRecord(short());
