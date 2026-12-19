@@ -4,6 +4,7 @@ import { Link, useSearchParams } from "react-router";
 import { useAccount } from "wagmi";
 import { usedText, useOtherRun } from "~/components/run/run-layout";
 import { RunMissing } from "~/components/run/run-missing";
+import { type PaymentActions, paymentText } from "~/components/run/run-payment";
 import { currentPhase, RunPaused, RunProgress } from "~/components/run/run-progress";
 import { RunResult, resultTitle } from "~/components/run/run-result";
 import { RunReview } from "~/components/run/run-review";
@@ -13,6 +14,7 @@ import { type RunView, useRun, useRunActions } from "~/context/run-provider";
 import { ownDestination } from "~/context/tab-runs";
 import { usePriceMap } from "~/context/token-price-provider";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
+import { withPaymentRaised } from "~/hooks/use-payment-form";
 import { snapshotPrices } from "~/lib/run-record";
 import { runTotals } from "~/lib/run-totals";
 import type { ConsolidationState } from "~/lib/types";
@@ -51,6 +53,8 @@ function useShownState({ state, request }: RunView): ConsolidationState | null {
       results: {},
       sourceTokens: request.sourceTokens,
       destinationToken: request.destinationToken,
+      kind: request.kind,
+      ...(request.payment ? { payment: request.payment } : {}),
       createdAt: 0,
       updatedAt: 0,
     };
@@ -92,12 +96,22 @@ export default function RunPage() {
 }
 
 function Run({ id, view }: { id: string; view: RunView }) {
-  const { start, resume, retry, skip, replan } = useRunActions();
+  const actions = useRunActions();
+  const { start, resume, retry, skip, replan } = actions;
   const { status: walletStatus } = useAccount();
   const otherRun = useOtherRun(id);
   const formatFiat = useFormatFiat();
   const state = useShownState(view);
   const { phase } = view;
+  const isPayment = state?.payment !== undefined;
+  const payment: PaymentActions = {
+    addTopUp: (source) => void actions.addTopUp(id, source),
+    keepMoney: () => void actions.keepMoney(id),
+    sendAgain: (evenIfPaidTwice) =>
+      evenIfPaidTwice ? actions.sendPaymentAgain(id, { evenIfPaidTwice: true }) : actions.sendPaymentAgain(id),
+    confirmPaid: (hash) => actions.confirmPaid(id, hash),
+    closeWithoutOutcome: () => void actions.closeWithoutOutcome(id),
+  };
 
   const heading = useRef<HTMLHeadingElement>(null);
   // Also when the button that had focus went away with the phase.
@@ -136,7 +150,7 @@ function Run({ id, view }: { id: string; view: RunView }) {
     case "plan-error":
     case "review":
       return titled(
-        "Review consolidation",
+        isPayment ? "Review payment" : "Review consolidation",
         <RunReview
           view={view}
           state={state}
@@ -144,18 +158,21 @@ function Run({ id, view }: { id: string; view: RunView }) {
           // It resolves when the run ends, and the view follows it.
           onStart={() => void start()}
           onReplan={replan}
+          onRaise={(missing) => actions.updateForm((form) => withPaymentRaised(form, missing))}
         />,
       );
     case "running":
     case "running-elsewhere":
       return titled(
-        `Consolidating ${usedText(state, runTotals(state).usedUsd, formatFiat)}`,
+        isPayment
+          ? `Sending ${paymentText(state)}`
+          : `Consolidating ${usedText(state, runTotals(state).usedUsd, formatFiat)}`,
         <RunProgress state={state} liveProgress={view.liveProgress} isElsewhere={phase === "running-elsewhere"} />,
         currentPhase(state),
       );
     case "paused":
       return titled(
-        "Consolidation paused",
+        isPayment ? "Payment paused" : "Consolidation paused",
         <RunPaused
           state={state}
           missingSigners={view.missingSigners}
@@ -168,6 +185,7 @@ function Run({ id, view }: { id: string; view: RunView }) {
           onResume={() => void resume(id)}
           onRetry={() => void retry(id)}
           onSkip={() => void skip(id)}
+          payment={payment}
         />,
       );
     case "done":

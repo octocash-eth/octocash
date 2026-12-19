@@ -113,6 +113,8 @@ export interface TransactionStep {
   // Input/Output
   inputTokens: [TokenAmount, ...TokenAmount[]]; // Tokens consumed by this step (minimum one)
   outputToken: TokenAmount; // Token produced (estimated pre-exec, actual post-exec)
+  // Only on the payment step: the amount it sends, always. Its inputs are everything gathered for it; the rest stays.
+  exactAmount?: bigint;
   // Set when the executor took out the inputs of a skipped step: what the output was planned to be with them.
   // Only for showing that `outputToken` is too high now. Nothing that is sent depends on it.
   uncutOutput?: bigint;
@@ -327,6 +329,18 @@ export interface StepResult {
   metadataPatch?: Partial<NonNullable<ConsolidationState["metadata"]>>;
 }
 
+/** A payment of an exact amount to someone. Absent on consolidations and on records saved before payments. */
+export interface PaymentRecord {
+  recipient: Address;
+  amount: bigint;
+  recipientName?: string; // e.g. the ENS name that was typed
+  outcome?: "paid" | "not-sent";
+  // The holding wallet held less than the run gathered (it spent some elsewhere): what stays there isn't known.
+  heldLess?: true;
+  // Each time the person chose "Send again": what the try before had sent, and whether it went out at that nonce.
+  earlierTries?: { at: number; hashes: Hex[]; sameNonce: boolean }[];
+}
+
 /**
  * Main state object for consolidation (persisted to localStorage)
  */
@@ -355,6 +369,8 @@ export interface ConsolidationState {
   prices?: Record<string, number>;
   // Whether the destination was one of the person's own wallets when the run started.
   destinationIsOwn?: boolean;
+  // Only on a payment: who gets paid and how much. `destinationToken.walletAddress` is the holding wallet.
+  payment?: PaymentRecord;
 
   // Execution metadata (intermediate data between steps)
   metadata?: {
@@ -390,6 +406,7 @@ export interface TransactionError {
   title: string; // User-friendly title
   message: string; // User-friendly message
   details?: unknown; // Technical details for debugging
+  missing?: bigint; // PAYMENT_SHORTFALL: how much the payment lacks, in its token's units (kept when saved, unlike `details`)
   recoverable: boolean; // Can user retry?
   timestamp: number;
 }
@@ -408,6 +425,8 @@ export const ERROR_CODES = {
   TX_NOT_BROADCAST: "TX_NOT_BROADCAST",
   SEND_UNCERTAIN: "SEND_UNCERTAIN",
   RUN_NOT_SAVED: "RUN_NOT_SAVED",
+  PAYMENT_SHORTFALL: "PAYMENT_SHORTFALL",
+  PAYMENT_UNCERTAIN: "PAYMENT_UNCERTAIN",
   ATTESTATION_TIMEOUT: "ATTESTATION_TIMEOUT",
   OMNIBRIDGE_TIMEOUT: "OMNIBRIDGE_TIMEOUT",
   GAS_TOPUP_TIMEOUT: "GAS_TOPUP_TIMEOUT",

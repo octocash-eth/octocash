@@ -11,7 +11,9 @@ export interface RunTotals {
   receivedUsd?: number;
   /** Stayed where it was, or moved but didn't arrive because a later step was skipped. */
   notMovedUsd?: number;
-  /** used − not moved − received. Negative when prices moved in the person's favor. */
+  /** Of a payment that is done or will run: what stays in the wallet that gathered the money. */
+  staysUsd?: number;
+  /** used − not moved − received (− what stays, for a payment). Negative when prices moved in the person's favor. */
   feesAndPriceUsd?: number;
   /** Gas, as estimated when planning. Paid on top of the amounts. */
   networkFeesUsd?: number;
@@ -20,6 +22,7 @@ export interface RunTotals {
 /** How to call whoever gets the tokens. */
 export function receiverTitle(state: ConsolidationState, tense: "will" | "did"): string {
   const verb = tense === "will" ? "receive" : "received";
+  if (state.payment) return tense === "will" ? "They receive exactly" : "They received";
   if (state.destinationIsOwn) return `You ${verb}`;
   const third = tense === "will" ? "receives" : verb;
   if (state.destinationToken.railgunAddress) return `The Railgun address ${third}`;
@@ -53,7 +56,7 @@ function totalInput(step: TransactionStep): TokenAmount {
 }
 
 export function runTotals(state: ConsolidationState): RunTotals {
-  const { steps, sources, received, leftovers } = runOutcome(state);
+  const { steps, sources, received, leftovers, payment } = runOutcome(state);
   const usedUsd = sum(
     sources.map(({ token, forFees, forFeesElsewhere }) =>
       usdValue(state, { ...token, amount: token.amount - forFees - forFeesElsewhere }),
@@ -69,13 +72,30 @@ export function runTotals(state: ConsolidationState): RunTotals {
       .filter(({ kind }) => kind !== "unsure" && kind !== "short")
       .map(({ token, isAmountUnknown }) => (isAmountUnknown ? undefined : usdValue(state, token))),
   );
-  const isKnown = isSure && usedUsd !== undefined && receivedUsd !== undefined && notMovedUsd !== undefined;
+  // What a payment gathered beyond its amount stays in the wallet that gathered it. One that wasn't sent left all of it
+  // there, and that is among what didn't move on.
+  const isPaying = payment !== undefined && (payment.fate === "done" || payment.fate === "open");
+  const staysUsd =
+    isPaying && payment.stays !== undefined
+      ? usdValue(state, { ...payment.step.outputToken, amount: payment.stays })
+      : undefined;
+  // A native payment's fee comes out of what was gathered; it is counted once, in the network fees.
+  const paymentFeeUsd =
+    isPaying && payment.step.outputToken.token === zeroAddress ? stepFeeUsd(state, payment.step) : 0;
+  const isKnown =
+    isSure &&
+    usedUsd !== undefined &&
+    receivedUsd !== undefined &&
+    notMovedUsd !== undefined &&
+    paymentFeeUsd !== undefined &&
+    (!isPaying || staysUsd !== undefined);
   const paying = [...steps.values()].filter(({ paysGas }) => paysGas);
   return {
     usedUsd,
     receivedUsd,
     notMovedUsd,
-    feesAndPriceUsd: isKnown ? usedUsd - notMovedUsd - receivedUsd : undefined,
+    staysUsd,
+    feesAndPriceUsd: isKnown ? usedUsd - notMovedUsd - receivedUsd - (staysUsd ?? 0) - paymentFeeUsd : undefined,
     // Gas may have been paid for a step that may have been sent.
     networkFeesUsd: [...steps.values()].some(({ fate }) => fate === "unsure")
       ? undefined
@@ -90,14 +110,15 @@ export function runTotals(state: ConsolidationState): RunTotals {
 export type StepTense = "will" | "doing" | "did";
 export type StepWord =
   | string
-  | { token: TokenAmount }
+  /** `exact`: every decimal, as a payment's amount is shown everywhere. */
+  | { token: TokenAmount; exact?: true }
   | { symbol: TokenAmount }
   | { address: string }
   | { chainId: number };
 
-/** "0.8421 ETH". Without trailing zeros, for running text. */
-export function tokenText(token: TokenAmount): string {
-  return `${formatAdaptiveAmount(Number(formatUnits(token.amount, token.decimals)), 0)} ${token.symbol}`;
+/** "0.8421 ETH". Without trailing zeros, for running text, unless `minDecimals` asks for them. */
+export function tokenText(token: TokenAmount, minDecimals = 0): string {
+  return `${formatAdaptiveAmount(Number(formatUnits(token.amount, token.decimals)), minDecimals)} ${token.symbol}`;
 }
 
 const VERBS: Record<TransactionStep["type"], [will: string, doing: string, did: string]> = {
@@ -153,6 +174,18 @@ export function stepWords(
     case "gnosis-claim":
       return { what: [verb, output], where: here };
     case "transfer":
+      // A payment sends its fixed amount, whatever it takes in.
+      if (step.exactAmount !== undefined) {
+        return {
+          what: [
+            verb,
+            { token: { ...step.outputToken, amount: step.exactAmount }, exact: true },
+            "to",
+            { address: step.outputToken.walletAddress },
+          ],
+          where: here,
+        };
+      }
       return {
         what: [verb, inputWord(totalInput(step)), "to", { address: step.outputToken.walletAddress }],
         where: here,

@@ -7,6 +7,7 @@ import { useActiveRun, usePausedRun, useRunActions } from "~/context/run-provide
 import type { ConsolidationForm } from "~/hooks/use-consolidation-form";
 import type { AccountsMap } from "~/lib/accounts";
 import { isRailgunAddress } from "~/lib/railgun";
+import type { RunRequest } from "~/lib/run-record";
 import { cn } from "~/lib/utils";
 import { DestinationFields, RailgunBetaBox } from "./destination-fields";
 import { BottomBar } from "./selection-bar";
@@ -20,18 +21,43 @@ interface PanelProps {
   accounts?: AccountsMap;
 }
 
+interface Reviewable {
+  request: RunRequest | null;
+  blockedReason: string | null;
+  /** Makes the request again just before it is opened, from what is true then; null when it can't. */
+  prepare?: () => Promise<RunRequest | null>;
+  /** What Review says while `prepare` runs. */
+  preparingLabel?: string;
+}
+
 /** Review: opens the plan on its own page. It doesn't wait for anything there. */
-function useReview(form: ConsolidationForm) {
+export function useReview(form: Reviewable) {
   const activeRun = useActiveRun();
   const pausedRun = usePausedRun();
   const { openDraft } = useRunActions();
   const navigate = useNavigate();
   const reasonId = React.useId();
-  const isEnabled = form.request !== null && activeRun === null;
+  const [isPreparing, setIsPreparing] = React.useState(false);
+  const latestRun = React.useRef(activeRun);
+  latestRun.current = activeRun;
+  const isEnabled = form.request !== null && activeRun === null && !isPreparing;
+  const open = (request: RunRequest) => {
+    openDraft(request);
+    navigate(`/run?id=${encodeURIComponent(request.id)}`);
+  };
   const review = () => {
-    if (!form.request || activeRun) return;
-    openDraft(form.request);
-    navigate(`/run?id=${encodeURIComponent(form.request.id)}`);
+    if (!form.request || activeRun || isPreparing) return;
+    if (!form.prepare) {
+      open(form.request);
+      return;
+    }
+    setIsPreparing(true);
+    form
+      .prepare()
+      .then((request) => {
+        if (request && !latestRun.current) open(request);
+      })
+      .finally(() => setIsPreparing(false));
   };
   const reason = activeRun ? (
     <>
@@ -61,10 +87,11 @@ function useReview(form: ConsolidationForm) {
       )}
     </>
   );
-  return { isEnabled, review, reason, reasonId };
+  const label = isPreparing && form.preparingLabel ? form.preparingLabel : "Review";
+  return { isEnabled, review, reason, reasonId, label };
 }
 
-function ReviewButton({ review, isEnabled, reasonId }: ReturnType<typeof useReview>) {
+export function ReviewButton({ review, isEnabled, reasonId, label }: ReturnType<typeof useReview>) {
   return (
     <Button
       className={ACTION_BUTTON_CLASS}
@@ -72,12 +99,12 @@ function ReviewButton({ review, isEnabled, reasonId }: ReturnType<typeof useRevi
       aria-describedby={isEnabled ? undefined : reasonId}
       onClick={review}
     >
-      Review
+      {label}
     </Button>
   );
 }
 
-function Reason({ reason, reasonId, className }: ReturnType<typeof useReview> & { className?: string }) {
+export function Reason({ reason, reasonId, className }: ReturnType<typeof useReview> & { className?: string }) {
   // Always there, so that a new reason is announced.
   return (
     <p id={reasonId} aria-live="polite" className={cn("text-sm text-muted-foreground empty:mt-0", className)}>
@@ -118,7 +145,7 @@ export function ConsolidatePanel({ form, accounts }: PanelProps) {
       <SelectedValue usd={form.selectedUsd} className="mt-5 border-t border-border/60 pt-4" />
       {/* On a low screen the sidebar scrolls, and Review stays in view at its bottom, above the support button, with
           what it waits for. */}
-      <div data-slot="review-bar" className="sticky bottom-14 z-10 -mx-5 mt-4 space-y-3 bg-card px-5 pt-1">
+      <div data-slot="review-bar" className="sticky bottom-14 z-10 -mx-5 lg:bottom-0 mt-4 space-y-3 bg-card px-5 pt-1">
         {isRailgunAddress(form.destination.walletAddress) && (
           <RailgunBetaBox checked={form.betaAccepted} onCheckedChange={form.setBetaAccepted} />
         )}

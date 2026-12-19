@@ -10,6 +10,7 @@ import { receiverTitle } from "~/lib/run-totals";
 import { type ConsolidationState, ERROR_CODES } from "~/lib/types";
 import { RunAmounts } from "./run-amounts";
 import { Obstacles, RunLayout } from "./run-layout";
+import { PlannedTooLittle, paymentText } from "./run-payment";
 import { RunSteps } from "./run-steps";
 import { RunSummary, receivedText } from "./run-summary";
 
@@ -24,18 +25,24 @@ interface RunReviewProps {
     | "missingSigners"
     | "startError"
     | "isStarting"
-  >;
+  > & {
+    /** A payment that the quotes of now don't cover: by how much. */
+    planMissing?: bigint | null;
+  };
   /** The plan with the prices of now; without steps while there is no plan. */
   state: ConsolidationState;
   otherRun: { id: string } | null;
   onStart: () => void;
   onReplan: () => void;
+  /** Raises what the dashboard picks for the payment by `missing`, before going back there. */
+  onRaise?: (missing: bigint) => void;
 }
 
 /** The plan before it starts, also while it is being made. */
-export function RunReview({ view, state, otherRun, onStart, onReplan }: RunReviewProps) {
-  const { planError, planWarnings, missingSigners, startError, isStarting } = view;
+export function RunReview({ view, state, otherRun, onStart, onReplan, onRaise = () => {} }: RunReviewProps) {
+  const { planError, planWarnings, missingSigners, startError, isStarting, planMissing } = view;
   const hasPlan = view.phase === "review";
+  const isPayment = state.payment !== undefined;
 
   return (
     <RunLayout
@@ -57,17 +64,21 @@ export function RunReview({ view, state, otherRun, onStart, onReplan }: RunRevie
                 // Leaves room for the shadow, and on mobile for the support button.
                 className="h-12 w-[calc(100%-3px)] text-base font-semibold max-md:w-[calc(100%-62px)] md:h-[46px]"
               >
-                {isStarting ? "Starting…" : "Consolidate tokens"}
+                {isStarting ? "Starting…" : isPayment ? `Send ${paymentText(state)}` : "Consolidate tokens"}
               </Button>
             </ActionBar>
             <p className="mt-3 text-[13px] text-muted-foreground">
-              Your wallet will ask you to confirm each transaction.
+              {isPayment
+                ? "If prices move and there isn't enough, nothing is sent to them. The money stays in your wallet."
+                : "Your wallet will ask you to confirm each transaction."}
             </p>
           </RunSummary>
         ) : (
           <div className="space-y-3 rounded-xl border border-border bg-card px-5 py-4 text-card-foreground">
             <Obstacles otherRun={otherRun} missingSigners={[]} startError={startError} />
-            {view.phase === "plan-error" ? (
+            {view.phase === "plan-error" && isPayment && planMissing ? (
+              <PlannedTooLittle state={state} missing={planMissing} onRaise={onRaise} />
+            ) : view.phase === "plan-error" ? (
               <PlanError
                 error={planError}
                 onRetry={onReplan}
@@ -93,7 +104,7 @@ export function RunReview({ view, state, otherRun, onStart, onReplan }: RunRevie
           </AlertDescription>
         </Alert>
       )}
-      <RunAmounts state={state} tense="will" isPlanning={!hasPlan} />
+      <RunAmounts state={state} tense="will" isPlanning={!hasPlan} isReview />
       {hasPlan && <RunSteps state={state} />}
     </RunLayout>
   );

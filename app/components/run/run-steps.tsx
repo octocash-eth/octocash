@@ -6,6 +6,7 @@ import { useFormatFiat } from "~/context/currency-provider";
 import { safeAppQueueUrl } from "~/data/safe-contracts";
 import { supportedChains } from "~/data/supported-chains";
 import type { LiveProgress, StepLiveProgress } from "~/hooks/use-consolidation-execution";
+import { formatExactAmount } from "~/lib/payment";
 import { runOutcome, type StepOutcome } from "~/lib/run-outcome";
 import { type StepTense, type StepWord, stepFeeUsd, stepWords } from "~/lib/run-totals";
 import { formatAdaptiveAmount, formatTokenAmount, getChainName, getTokenIconUrl } from "~/lib/tokens";
@@ -198,9 +199,14 @@ function Word({ word, isFirstOfPlace }: { word: StepWord; isFirstOfPlace: boolea
     );
   }
   const token = "token" in word ? word.token : word.symbol;
+  const amount =
+    "token" in word &&
+    (word.exact
+      ? formatExactAmount(token.amount, token.decimals)
+      : formatAdaptiveAmount(Number(formatTokenAmount(token))));
   return (
     <IconText icon={<InlineTokenIcon token={token} />}>
-      {"token" in word && <span>{formatAdaptiveAmount(Number(formatTokenAmount(token)))}</span>} {token.symbol}
+      {amount && <span>{amount}</span>} {token.symbol}
     </IconText>
   );
 }

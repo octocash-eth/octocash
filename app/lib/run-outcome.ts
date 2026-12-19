@@ -1,6 +1,7 @@
 import { zeroAddress } from "viem";
 import { gnosis } from "viem/chains";
 import { isSmartAccount, toAccountsMap } from "./accounts";
+import { isHeldLess } from "./payment";
 import { priceKey, WAIT_STEPS } from "./run-record";
 import { attemptSender, bundleKey, depositOrder, maySendPartly, surelyNothingPaid } from "./send-attempt";
 import { consolidateTokenAmounts, isSameToken } from "./tokens";
@@ -18,11 +19,26 @@ import {
  */
 export interface RunOutcome {
   steps: ReadonlyMap<string, StepOutcome>;
-  /** In the order of `state.sourceTokens`. */
+  /** In the order of `state.sourceTokens`. The same token of the same wallet listed twice is one source. */
   sources: SourceOutcome[];
   received: Received;
   /** The money that doesn't reach the destination, and how far it came. */
   leftovers: Leftover[];
+  /** Only for a payment. Its `received` is what the recipient gets: the exact amount, or nothing. */
+  payment?: PaymentOutcome;
+}
+
+/** The payment step of a run, and what stays with the person once it is out. */
+export interface PaymentOutcome {
+  step: TransactionStep;
+  fate: StepFate;
+  /**
+   * What the run gathered beyond the amount, which stays in the wallet that gathered it. Only while the payment is done
+   * or will run, and when it is known.
+   */
+  stays?: bigint;
+  /** `stays` isn't final: the payment isn't done, or it is a native coin whose fee comes out of it. */
+  isEstimate: boolean;
 }
 
 /**
@@ -97,6 +113,7 @@ export type Leftover = {
 /** These come before the wallet is asked, or are its refusal. */
 const NOTHING_SENT = new Set<string>([
   ERROR_CODES.USER_REJECTED,
+  ERROR_CODES.PAYMENT_SHORTFALL,
   ERROR_CODES.INSUFFICIENT_INPUT_BALANCE,
   ERROR_CODES.SWAP_ROUTE_FAILED,
   ERROR_CODES.RUN_NOT_SAVED,
@@ -110,6 +127,7 @@ const NOTHING_SENT = new Set<string>([
 /** These are about something that was sent or proposed. */
 const MAYBE_SENT = new Set<string>([
   ERROR_CODES.SEND_UNCERTAIN,
+  ERROR_CODES.PAYMENT_UNCERTAIN,
   ERROR_CODES.TIMEOUT,
   ERROR_CODES.TX_NOT_BROADCAST,
   ERROR_CODES.BUNDLE_NOT_CONFIRMED,
@@ -238,6 +256,8 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
   };
   const isAtDestination = (token: TokenAmount) =>
     destinationToken.railgunAddress === undefined && isSameToken(token, destinationToken);
+  // A payment's destination is the wallet that gathers the money for it: what reaches that wallet isn't received.
+  const pay = plan.find((step) => step.exactAmount !== undefined);
 
   // An earlier version took a skipped input out of a step without noting it there. What shows it is that nobody takes
   // what the skipped step would have made.
@@ -247,6 +267,7 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
       (step) =>
         step.status === "skipped" &&
         step.type !== "shield" &&
+        step.id !== pay?.id &&
         !isAtDestination(step.outputToken) &&
         !moving.some((other) => other.inputTokens.some((input) => input.provenance === step.id)),
     );
@@ -321,7 +342,7 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
   let received = 0n;
   let isReceivedKnown = true;
 
-  const sources = divideSources(state, movingIds, steps, isAtDestination);
+  const sources = divideSources(state, movingIds, steps, pay ? () => false : isAtDestination);
   for (const source of sources) {
     received += source.there;
     for (const kind of ["kept", "unsure", "short"] as const) {
@@ -331,7 +352,7 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
 
   for (const { id } of moving) {
     const outcome = steps.get(id);
-    if (!outcome || !isLive(id)) continue;
+    if (!outcome || !isLive(id) || id === pay?.id) continue;
     const takers = moving.filter((other) => other.inputTokens.some((input) => input.provenance === id));
     if (takers.some((taker) => isLive(taker.id))) continue;
 
@@ -340,7 +361,7 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
     const unknown = isOutputKnown ? {} : ({ isAmountUnknown: true } as const);
     const fates = takers.map((taker) => steps.get(taker.id)?.fate);
     const isAcross = (BRIDGES.has(step.type) || isBurn(step)) && step.chainId !== token.chainId;
-    const hasArrived = destinationToken.railgunAddress ? step.type === "shield" : isAtDestination(token);
+    const hasArrived = pay ? false : destinationToken.railgunAddress ? step.type === "shield" : isAtDestination(token);
     if (fates.includes("unsure"))
       leftovers.push({ kind: "unsure", token, ...(isAcross ? { fromChainId: step.chainId } : {}), ...unknown });
     else if (isAcross && step.type === "gnosis-bridge" && token.chainId === gnosis.id)
@@ -361,7 +382,60 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
     : mayMoreArrive
       ? "unknown"
       : "less-than-planned";
+  if (pay) {
+    const heldLess = isHeldLess(state);
+    const payment = paymentOutcome(pay, steps.get(pay.id) as StepOutcome, heldLess);
+    const holding = pay.inputTokens[0].walletAddress;
+    // The wallet spent some of what was gathered elsewhere: how much of it is still there isn't known.
+    const isInHolding = (token: TokenAmount) =>
+      token.chainId === pay.chainId &&
+      token.token.toLowerCase() === pay.outputToken.token.toLowerCase() &&
+      token.walletAddress.toLowerCase() === holding.toLowerCase();
+    if (heldLess) {
+      for (const [index, leftover] of leftovers.entries()) {
+        if ((leftover.kind === "kept" || leftover.kind === "halfway") && isInHolding(leftover.token)) {
+          leftovers[index] = { ...leftover, isAmountUnknown: true };
+        }
+      }
+    }
+    const { fate } = payment;
+    const isLivePayment = fate === "done" || fate === "open";
+    return {
+      steps,
+      sources,
+      // Exactly the amount or nothing: never a part of it.
+      received: isLivePayment
+        ? { amount: pay.exactAmount as bigint, certainty: "exact" }
+        : { amount: 0n, certainty: fate === "unsure" ? "unknown" : "exact" },
+      leftovers,
+      payment,
+    };
+  }
   return { steps, sources, received: { amount: received, certainty }, leftovers };
+}
+
+/** What stays with the person of what was gathered for the payment. */
+function paymentOutcome(
+  pay: TransactionStep,
+  { fate, step, areInputsKnown }: StepOutcome,
+  heldLess: boolean,
+): PaymentOutcome {
+  const isNative = pay.outputToken.token === zeroAddress;
+  const isEstimate = fate !== "done" || isNative;
+  if ((fate !== "done" && fate !== "open") || !areInputsKnown || heldLess) return { step: pay, fate, isEstimate };
+  // What one step brought is counted once, also when the payment lists it twice.
+  const seen = new Set<string>();
+  let gathered = 0n;
+  for (const input of step.inputTokens) {
+    if (input.provenance !== undefined) {
+      if (seen.has(input.provenance)) continue;
+      seen.add(input.provenance);
+    }
+    gathered += input.amount;
+  }
+  const fee = isNative ? (pay.estimatedGas?.gasCostWei ?? 0n) : 0n;
+  const stays = gathered - (pay.exactAmount as bigint) - fee;
+  return { step: pay, fate, isEstimate, ...(stays >= 0n ? { stays } : {}) };
 }
 
 /** Where each part of the selected tokens went. */
@@ -407,7 +481,7 @@ function divideSources(
       gasPayers.add(`${step.chainId}:${attemptSender(step, state, step.outputToken.walletAddress)}`.toLowerCase());
   }
 
-  return sourceTokens.map((token) => {
+  const outcomes = sourceTokens.map((token) => {
     const outcome: SourceOutcome = {
       token,
       used: 0n,
@@ -440,6 +514,32 @@ function divideSources(
     outcome[part] += rest;
     return outcome;
   });
+  return mergeSources(outcomes, keyOf);
+}
+
+/** A token added to a payment that the wallet already gave to it is one source, not two. */
+function mergeSources(outcomes: SourceOutcome[], keyOf: (token: TokenAmount) => string): SourceOutcome[] {
+  const merged = new Map<string, SourceOutcome>();
+  for (const outcome of outcomes) {
+    const key = keyOf(outcome.token);
+    const first = merged.get(key);
+    if (!first) {
+      merged.set(key, outcome);
+      continue;
+    }
+    merged.set(key, {
+      token: { ...first.token, amount: first.token.amount + outcome.token.amount },
+      used: first.used + outcome.used,
+      there: first.there + outcome.there,
+      kept: first.kept + outcome.kept,
+      forFees: first.forFees + outcome.forFees,
+      forFeesElsewhere: first.forFeesElsewhere + outcome.forFeesElsewhere,
+      feeChainIds: [...new Set([...first.feeChainIds, ...outcome.feeChainIds])],
+      unsure: first.unsure + outcome.unsure,
+      short: first.short + outcome.short,
+    });
+  }
+  return [...merged.values()];
 }
 
 // ---------------------------------------------------------------------------

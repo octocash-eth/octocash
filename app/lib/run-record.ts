@@ -2,7 +2,14 @@ import { type Address, getAddress, zeroAddress } from "viem";
 import { chains } from "~/data/supported-chains";
 import { type AccountsMap, stepGasPayer, toAccountsMap } from "./accounts";
 import { deloraPriceKey } from "./api/delora";
-import type { ConsolidationState, DestinationToken, SourceToken, TokenAmount, TransactionType } from "./types";
+import type {
+  ConsolidationState,
+  DestinationToken,
+  PaymentRecord,
+  SourceToken,
+  TokenAmount,
+  TransactionType,
+} from "./types";
 
 /**
  * What is chosen on the dashboard: the one copy of it, which the fields show and the draft is made from. It stays while
@@ -34,6 +41,35 @@ export interface DashboardForm {
   destinationDefaultsFor?: "safes" | "addresses";
   /** The connected wallets and enabled Safes when the person last changed something here. */
   madeFor?: string;
+  /** Which form the sidebar shows. Switching keeps both. */
+  mode?: "consolidate" | "payment";
+  /** The "Send exact amount" form, beside the consolidation. */
+  payment?: PaymentFormState;
+}
+
+/** A token to pay in. */
+export interface TokenOption {
+  address: Address;
+  decimals: number;
+  symbol: string;
+}
+
+/** What the "Send exact amount" form holds. Amounts in token units, as decimal strings. */
+export interface PaymentFormState {
+  /** As typed: an address or an ENS name. */
+  recipient: string;
+  /** As typed. */
+  amount: string;
+  chainId: number;
+  token: TokenOption;
+  /** Amounts the person set with a slider or typed, per token id; "0" takes a token out. */
+  locks: Record<string, string>;
+  /**
+   * Tokens the person ticked in the list, with where the picker puts them: in the place of the token they replaced.
+   */
+  ticked: Record<string, number>;
+  /** Gathered on top of the amount, in its units: set when a review found the pick short. */
+  extra?: string;
 }
 
 export const EMPTY_FORM: DashboardForm = {
@@ -53,6 +89,8 @@ export interface RunRequest {
   destinationToken: DestinationToken;
   accounts?: AccountsMap;
   form?: DashboardForm;
+  // Only for a payment: `destinationToken.walletAddress` is then the holding wallet.
+  payment?: PaymentRecord;
 }
 
 /** Key for `ConsolidationState.prices`: `${chainId}:${token.toLowerCase()}`. */

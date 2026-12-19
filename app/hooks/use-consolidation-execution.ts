@@ -72,10 +72,11 @@ export function withRetry(state: ConsolidationState): ConsolidationState | null 
   };
 }
 
-/** The run with its last failed step left out; null when nothing failed. */
+/** The run with its last failed step left out; null when nothing failed, or when that is the payment, which never is. */
 export function withSkip(state: ConsolidationState): ConsolidationState | null {
   const affected = lastFailedIds(state);
   if (affected.size === 0) return null;
+  if (state.plan.some((step) => affected.has(step.id) && step.exactAmount !== undefined)) return null;
   const skipped = state.plan
     .filter((step) => affected.has(step.id))
     .map((step) => [

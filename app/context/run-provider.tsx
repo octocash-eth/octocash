@@ -12,6 +12,7 @@ import {
   subscribe as subscribeToRecords,
 } from "~/lib/consolidation-store";
 import { getErrorMessage } from "~/lib/errors";
+import { PaymentShortfallError } from "~/lib/payment";
 import { balanceShortfall } from "~/lib/run-balances";
 import { ACTIVE_RUN_KEY } from "~/lib/run-lock";
 import { type DashboardForm, EMPTY_FORM, involvedTokens, type RunRequest } from "~/lib/run-record";
@@ -214,6 +215,7 @@ function DraftPlanner({ request, revision }: { request: RunRequest; revision: nu
     accounts,
     revision,
     beforePlanning,
+    payment: request.payment,
   });
   const {
     state,
@@ -222,10 +224,12 @@ function DraftPlanner({ request, revision }: { request: RunRequest; revision: nu
     planningPhase,
     hasError,
     planError,
+    planFailure,
     planWarnings,
     attemptCount,
     generatePlan,
   } = planning;
+  const missing = planFailure instanceof PaymentShortfallError ? planFailure.missing : null;
 
   // From the click on, so the old plan can't be started in the moment before the query reports it.
   const [isReplanning, setIsReplanning] = React.useState(false);
@@ -238,6 +242,7 @@ function DraftPlanner({ request, revision }: { request: RunRequest; revision: nu
         isPlanning: isReplanning || isPlanning || isFetching || (!state && !hasError),
         phase: planningPhase,
         error: hasError ? planError || getErrorMessage(ERROR_CODES.PLANNING_ERROR)[0] : "",
+        missing: hasError ? missing : null,
         warnings: planWarnings,
         attemptCount,
       },
@@ -252,6 +257,7 @@ function DraftPlanner({ request, revision }: { request: RunRequest; revision: nu
     planningPhase,
     hasError,
     planError,
+    missing,
     planWarnings,
     attemptCount,
   ]);

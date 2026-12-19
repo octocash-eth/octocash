@@ -475,7 +475,11 @@ async function settleBundle(
 
   const batchId = bundleKey(step);
   const bundle = state.metadata?.smart?.bundles?.[batchId];
-  if (!bundle || bundle.chainId !== step.chainId) return interrupted ? { kind: "uncertain" } : { kind: "none" };
+  // A payment's attempt is saved before the wallet is asked and gives way to the bundle: with neither, nothing was asked.
+  const neverAsked = step.exactAmount !== undefined && !step.attempt && !step.transactionHash;
+  if (!bundle || bundle.chainId !== step.chainId) {
+    return interrupted && !neverAsked ? { kind: "uncertain" } : { kind: "none" };
+  }
 
   // Planning makes batches that go out at once, but a wallet can refuse that and send them one by one.
   const batch = bundle.stepIds.length > 1;

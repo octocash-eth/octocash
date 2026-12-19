@@ -1,7 +1,9 @@
 import type { Account, Address, Chain, Hex, HttpTransport, Log, WalletClient } from "viem";
 import {
   type Call,
+  decodeFunctionData,
   encodeFunctionData,
+  erc20Abi,
   formatUnits,
   getAddress,
   isAddressEqual,
@@ -9,6 +11,7 @@ import {
   parseEventLogs,
   zeroAddress,
 } from "viem";
+import { entryPoint06Address, entryPoint07Address, entryPoint08Address } from "viem/account-abstraction";
 import { waitForTransactionReceipt } from "viem/actions";
 import { gnosis, mainnet } from "viem/chains";
 import { tokenMessenger } from "~/data/cctp-contracts";
@@ -20,16 +23,16 @@ import { SWAP_VENUES } from "~/data/swap-venues";
 import { USDC } from "~/data/token-contracts";
 import { type AccountsMap, accountFor, isSmartAccount, toAccountsMap } from "./accounts";
 import { executeCCTPBurn, executeCCTPMint, getBridgeFee, retrieveAttestations } from "./cctp";
+import { canReadRecords, getSnapshot } from "./consolidation-store";
 import {
   buildDeloraCalls,
   deriveSwapOutputAmount,
   executeDeloraSwap,
   getSwapQuote,
-  SLIPPAGE_LIMIT,
   simulateSwapDelivery,
   sumTransfersToWallet,
 } from "./delora";
-import { createTransactionError, RunNotSavedError, SendUncertainError } from "./errors";
+import { createTransactionError, PaymentUncertainError, RunNotSavedError, SendUncertainError } from "./errors";
 import { getNativeBalance } from "./gas";
 import {
   estimateChainGasCosts,
@@ -47,11 +50,18 @@ import {
   waitForOmnibridgeDelivery,
 } from "./omnibridge";
 import { callKeys, indexAfterPaid } from "./paid-calls";
+import {
+  gatheredAmount,
+  PaymentShortfallError,
+  paymentStep,
+  QUOTE_DRIFT_TOLERANCE_BPS,
+  transferAmount,
+} from "./payment";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 import { buildRouteCalls, getOwnQuote, simulateRouteDelivery } from "./routing";
 import { getLiveSettler, invalidateLiveSettler } from "./routing/settler-guard";
 import { WAIT_STEPS } from "./run-record";
-import { findSafeExecution } from "./safe";
+import { findSafeExecution, safeExecutionsIn } from "./safe";
 import {
   isSafeWallet,
   prepareStepSendCalls,
@@ -104,13 +114,6 @@ export { type AttemptOutcome, resolveAttempt, type SubmittedOutcome, settleSubmi
  */
 /** Quotes younger than this are reused; older ones get a fresh Delora round-trip. */
 const SWAP_QUOTE_STALE_MS = 10_000;
-
-/**
- * Quote-drift tolerance in basis points, single-sourced from the on-chain
- * slippage limit ({@link SLIPPAGE_LIMIT}): a fresh quote may under-deliver the
- * plan's expected output by at most this fraction before execution pauses.
- */
-const QUOTE_DRIFT_TOLERANCE_BPS = BigInt(Math.round(SLIPPAGE_LIMIT * 10_000));
 
 /**
  * Thrown (into the step's error, pausing the plan) when the fresh pre-swap
@@ -249,7 +252,8 @@ export interface ExecuteOptions {
   onInterimState?: (state: ConsolidationState) => unknown;
 }
 
-export async function validateInputBalances(step: TransactionStep, _state: ConsolidationState): Promise<void> {
+export async function validateInputBalances(step: TransactionStep, state: ConsolidationState): Promise<void> {
+  if (step.exactAmount !== undefined) return validatePaymentBalance(step, step.exactAmount, state);
   // Wait/claim steps consume in-flight bridge outputs, not wallet-held funds.
   if (
     step.type === "claim" ||
@@ -279,6 +283,58 @@ export async function validateInputBalances(step: TransactionStep, _state: Conso
       throw new InsufficientInputBalanceError(chainId, wallet, token, amount, balance);
     }
   }
+}
+
+/**
+ * The payment needs its amount in the wallet, and for a native coin the fee on top, at today's price. Not the sum of
+ * its inputs: those can be more than it sends, and the wallet's own earlier steps may have spent some on gas.
+ * When it is sent again, the money may be missing because the first try went out: that is no shortfall.
+ */
+async function validatePaymentBalance(step: TransactionStep, amount: bigint, state: ConsolidationState): Promise<void> {
+  const { chainId, outputToken } = step;
+  const wallet = step.inputTokens[0].walletAddress;
+  // A Safe's owner pays the fee of its transaction.
+  const fee =
+    isAddressEqual(outputToken.token, zeroAddress) && step.execution?.via !== "safe" ? await paymentFee(step) : 0n;
+  const balance = await getTokenBalance(chainId, wallet, outputToken.token);
+  if (balance >= amount + fee) return;
+  if (step.retryHints || (state.payment?.earlierTries?.length ?? 0) > 0) {
+    throw new PaymentUncertainError(`Payment ${step.id} is sent again, and the money for it is gone`);
+  }
+  throw new PaymentShortfallError(amount + fee - balance, outputToken);
+}
+
+/** The fee for sending the payment now: its measured gas at the current price. */
+async function paymentFee(step: TransactionStep): Promise<bigint> {
+  const maxFeePerGas = await fetchMaxFeePerGas(step.chainId);
+  if (step.estimatedGas) return step.estimatedGas.gasUnits * maxFeePerGas;
+  return (await estimateChainGasCosts(step.chainId, ["transfer-native"], maxFeePerGas)).totalGasCost;
+}
+
+/**
+ * What the payment still lacks of what this run gathered for it, as an error, or undefined when it's covered. A
+ * native coin needs the planned fee on top, as planning required. Money in the wallet that the plan didn't bring
+ * never counts.
+ */
+function paymentShortfall(step: TransactionStep, state: ConsolidationState): PaymentShortfallError | undefined {
+  if (step.exactAmount === undefined) return undefined;
+  const native = isAddressEqual(step.outputToken.token, zeroAddress) && step.execution?.via !== "safe";
+  const need = step.exactAmount + (native ? (step.estimatedGas?.gasCostWei ?? 0n) : 0n);
+  const have = gatheredAmount(step, state.results, state.plan);
+  return have < need ? new PaymentShortfallError(need - have, step.outputToken) : undefined;
+}
+
+/** For the payment, an uncertain send is a payment that may have gone out. */
+function forPayment(step: TransactionStep, error: unknown): unknown {
+  if (step.exactAmount === undefined || !(error instanceof SendUncertainError)) return error;
+  return error instanceof PaymentUncertainError ? error : new PaymentUncertainError(error.message);
+}
+
+/** Notes on the run that the payment went out, once its step succeeded. */
+function notePaid(state: ConsolidationState): void {
+  const step = paymentStep(state);
+  if (!state.payment || !step || state.results[step.id]?.status !== "success") return;
+  if (state.payment.outcome !== "paid") state.payment = { ...state.payment, outcome: "paid" };
 }
 
 /**
@@ -382,6 +438,16 @@ export async function* executeConsolidationPlan(
       continue;
     }
     const submitted = earlier.submitted === true;
+
+    // The payment goes out only when what this run gathered for it covers it, and then exactly its amount.
+    // `step` is the one from before pruning: what failed counts for nothing either way.
+    const shortfall = submitted ? undefined : paymentShortfall(step, workingState);
+    if (shortfall) {
+      pauseOnEarlierSend(workingState, i, [workingState.plan[i]], shortfall);
+      yield structuredClone(workingState);
+      return;
+    }
+
     if (maySendPartly(step) && !step.tracked) {
       step = { ...step, tracked: true };
       workingState.plan = workingState.plan.map((planStep) =>
@@ -565,7 +631,23 @@ export async function* executeConsolidationPlan(
     // intact), fall through with fresh nonce (chain-confirmed revert), or
     // pause for user intervention (nonce consumed by an unrelated tx).
     if (executingStep.transactionHash && !executingStep.attempt && !earlier.viaAccount) {
-      const outcome = await tryReconcileFromChain(executingStep, workingState);
+      let outcome = await tryReconcileFromChain(executingStep, workingState);
+      // A payment is never sent again next to one that may have gone out: only a pending one is waited for.
+      if (
+        executingStep.exactAmount !== undefined &&
+        outcome &&
+        outcome.kind !== "success" &&
+        outcome.kind !== "reverted"
+      ) {
+        const waited = await waitForPendingPayment(executingStep);
+        outcome = waited ? await tryReconcileFromChain(executingStep, workingState) : outcome;
+        if (outcome?.kind !== "success" && outcome?.kind !== "reverted") {
+          const cause = new PaymentUncertainError(`Can't tell whether payment ${executingStep.id} was sent`);
+          pauseOnEarlierSend(workingState, i, [executingStep], cause);
+          yield structuredClone(workingState);
+          return;
+        }
+      }
       if (outcome?.kind === "success") {
         await applyStepResults(workingState, [outcome.result]);
         yield structuredClone(workingState);
@@ -647,6 +729,7 @@ export async function* executeConsolidationPlan(
       workingState.plan = [...workingState.plan];
       workingState.plan[i] = successStep;
       workingState.updatedAt = Date.now();
+      notePaid(workingState);
 
       // Apply any metadata patch the step requested (e.g. attestation step
       // stashes Circle attestations here for the downstream claim step).
@@ -669,7 +752,8 @@ export async function* executeConsolidationPlan(
       // the hash so the user has a chain link and the retry path can verify
       // on-chain status before re-broadcasting (avoids double-spend when the
       // tx actually succeeded but our parsing / receipt wait failed).
-      const txError = createTransactionError(error);
+      const cause = forPayment(executingStep, error);
+      const txError = createTransactionError(cause);
       const recoveredHash = error instanceof SendCallsError ? error.transactionHash : undefined;
       // Whenever the wallet captured nonce + fees for this broadcast, preserve
       // them so the next attempt can replay at the same nonce. The retry path
@@ -691,7 +775,7 @@ export async function* executeConsolidationPlan(
         error: txError,
         transactionHash: recoveredHash ?? executingStep.transactionHash,
         retryHints: retryHints ?? executingStep.retryHints,
-        attempt: attemptAfter(error, executingStep, toAccountsMap(workingState.accounts)),
+        attempt: attemptAfter(cause, executingStep, toAccountsMap(workingState.accounts)),
       };
       workingState.results = {
         ...workingState.results,
@@ -757,6 +841,7 @@ async function applyStepResults(state: ConsolidationState, results: StepResult[]
     const index = state.plan.findIndex((planStep) => planStep.id === result.stepId);
     state.plan = (await recalculatePlan(state, index, result.actualOutput)).plan;
   }
+  notePaid(state);
   state.updatedAt = Date.now();
 }
 
@@ -782,9 +867,12 @@ async function settleEarlierSend(
   const step = members[0];
   const { attempt, retryHints } = step;
   if (WAIT_STEPS.has(step.type)) return { kind: "run", retryHints };
+  const isPayment = step.exactAmount !== undefined;
   const uncertain: EarlierSend = {
     kind: "failed",
-    error: new SendUncertainError(`Can't tell whether step ${step.id} was already sent`),
+    error: isPayment
+      ? new PaymentUncertainError(`Can't tell whether payment ${step.id} was already sent`)
+      : new SendUncertainError(`Can't tell whether step ${step.id} was already sent`),
   };
   const settled = async (hash: Hex): Promise<EarlierSend> => {
     const results = await settledResults(members, hash, state);
@@ -796,6 +884,9 @@ async function settleEarlierSend(
     const outcome = await settleSubmitted(step, state, walletClient);
     if (outcome.kind === "settled") return settled(outcome.hash);
     if (outcome.kind === "uncertain") return uncertain;
+    // The wallet was asked for the payment and no bundle or proposal is known: it may be out, and a Retry isn't an
+    // answer to that.
+    if (isPayment && outcome.kind === "none" && attempt) return uncertain;
     // The Safe's own nonce keeps a proposal from executing twice, so this only
     // replaces an execTransaction that is still pending.
     const hints = viaSafe && attempt ? await unusedNonceHints(step, sender).catch(() => undefined) : retryHints;
@@ -815,8 +906,14 @@ async function settleEarlierSend(
     // and didn't save which of its payments went through.
     if (!interrupted && !step.tracked && "error" in step && maySendPartly(step)) return uncertain;
     if (!interrupted) return { kind: "run", retryHints };
+    // A payment's attempt is saved before the wallet is asked, and every version that pays saves one: without an
+    // attempt or a hash, the wallet was never asked.
+    if (isPayment && !step.transactionHash) return { kind: "run", retryHints };
     // Saved by a version that didn't record attempts.
-    const outcome = await tryReconcileFromChain(step, state);
+    let outcome = await tryReconcileFromChain(step, state);
+    if (isPayment && outcome?.kind !== "success" && (await waitForPendingPayment(step))) {
+      outcome = await tryReconcileFromChain(step, state);
+    }
     return outcome?.kind === "success" ? { kind: "settled", results: [outcome.result] } : uncertain;
   }
 
@@ -829,7 +926,14 @@ async function settleEarlierSend(
     return { kind: "run", submitted: true };
   }
 
-  const outcome = await resolveAttempt(step, sender, Promise.resolve(hints));
+  let outcome = await resolveAttempt(step, sender, Promise.resolve(hints));
+  if (isPayment && (outcome.kind === "replace" || outcome.kind === "uncertain")) {
+    // A payment that may have gone out is never sent again by itself, on resume or on Retry: not at the same nonce
+    // either, since the person may have sped it up in the wallet. Only one the network has pending is waited for.
+    if (!(await waitForPendingPayment(step))) return uncertain;
+    outcome = await resolveAttempt(step, sender);
+    if (outcome.kind === "replace" || outcome.kind === "uncertain") return uncertain;
+  }
   switch (outcome.kind) {
     case "done":
       return settled(outcome.hash);
@@ -853,6 +957,37 @@ async function settleEarlierSend(
       return { kind: "run", retryHints: hints, submitted: (await confirmedCalls(step, hints)).length > 0 };
     }
   }
+}
+
+/** How long a payment that the network has pending is waited for before the run pauses. */
+const PENDING_PAYMENT_TIMEOUT_MS = 5 * 60_000;
+
+/**
+ * Waits for the first transaction of the payment that the network knows and hasn't mined yet. True when there was
+ * one and it was mined; false when there is none, it can't be read, or it didn't get mined in time.
+ */
+async function waitForPendingPayment(step: TransactionStep): Promise<boolean> {
+  const sent = (step.attempt?.sent ?? []).filter((entry) => !entry.cancelled).map((entry) => entry.hash);
+  const hashes = [...new Set([...sent, step.transactionHash].filter((hash): hash is Hex => hash !== undefined))];
+  const client = getPublicClient(step.chainId);
+  for (const hash of hashes) {
+    let pending: boolean;
+    try {
+      const tx = await retryOnRateLimit(() => client.getTransaction({ hash }));
+      pending = tx.blockNumber === null;
+    } catch {
+      continue; // unknown to this node
+    }
+    if (!pending) continue;
+    try {
+      await waitForTransactionReceipt(client, { hash, timeout: PENDING_PAYMENT_TIMEOUT_MS });
+      return true;
+    } catch (error) {
+      console.warn(`[execution] payment ${hash} is still pending`, error);
+      return false;
+    }
+  }
+  return false;
 }
 
 /**
@@ -943,8 +1078,9 @@ function pauseOnEarlierSend(
   state: ConsolidationState,
   index: number,
   members: TransactionStep[],
-  cause: unknown,
+  earlierCause: unknown,
 ): void {
+  const cause = forPayment(members[0], earlierCause);
   const error = createTransactionError(cause);
   const uncertain = cause instanceof SendUncertainError;
   const accounts = toAccountsMap(state.accounts);
@@ -1250,7 +1386,7 @@ async function tryReconcileFromChain(
       };
     }
     case "transfer": {
-      const amount = step.inputTokens.reduce((sum, t) => sum + t.amount, 0n);
+      const amount = transferAmount(step);
       return {
         kind: "success",
         result: {
@@ -1919,7 +2055,7 @@ async function buildBatchCalls(members: TransactionStep[]): Promise<Call[]> {
       );
       built.push(...calls);
     } else if (member.type === "transfer") {
-      const totalAmount = member.inputTokens.reduce((sum, t) => sum + t.amount, 0n);
+      const totalAmount = transferAmount(member);
       const call: Call = isAddressEqual(member.outputToken.token, zeroAddress)
         ? { to: member.outputToken.walletAddress, data: "0x", value: totalAmount }
         : {
@@ -1958,7 +2094,7 @@ function batchResults(members: TransactionStep[], transactionHash: string, flatL
   for (const member of members) {
     if (member.type !== "transfer") continue;
     const key = targetKey(member);
-    const amount = member.inputTokens.reduce((sum, t) => sum + t.amount, 0n);
+    const amount = transferAmount(member);
     transferredByTarget.set(key, (transferredByTarget.get(key) ?? 0n) + amount);
   }
   for (const [key, targetMembers] of byTarget) {
@@ -1985,9 +2121,7 @@ function batchResults(members: TransactionStep[], transactionHash: string, flatL
 
   return members.map((member) => {
     const amount =
-      member.type === "swap"
-        ? (swapAmounts.get(member.id) ?? member.outputToken.amount)
-        : member.inputTokens.reduce((sum, t) => sum + t.amount, 0n);
+      member.type === "swap" ? (swapAmounts.get(member.id) ?? member.outputToken.amount) : transferAmount(member);
     return {
       stepId: member.id,
       status: "success" as const,
@@ -2382,19 +2516,22 @@ async function executeStep(
       // The planned amount was capped against planning-time fees, which by now
       // (after earlier steps and waits) can be stale enough that the node
       // rejects value + gasLimit × maxFeePerGas. Same policy as swap steps.
-      const adjustedTransferTokens = await adjustNativeTokenForGas(
-        step.inputTokens as [TokenAmount, ...TokenAmount[]],
-        step,
-        state,
-      );
-      if (adjustedTransferTokens !== step.inputTokens) {
-        step.inputTokens = adjustedTransferTokens;
+      // Never for the payment: its amount is fixed, and it pauses when the fee doesn't fit.
+      if (step.exactAmount === undefined) {
+        const adjustedTransferTokens = await adjustNativeTokenForGas(
+          step.inputTokens as [TokenAmount, ...TokenAmount[]],
+          step,
+          state,
+        );
+        if (adjustedTransferTokens !== step.inputTokens) {
+          step.inputTokens = adjustedTransferTokens;
+        }
       }
 
       if (!submitted) await validateInputBalances(step, state);
 
-      // Calculate total amount to transfer
-      const totalAmount = step.inputTokens.reduce((sum, t) => sum + t.amount, 0n);
+      // The payment's fixed amount, otherwise everything the step takes in.
+      const totalAmount = transferAmount(step);
 
       // Build transfer call - handle native tokens (ETH) specially
       const calls: Call[] = [];
@@ -2894,6 +3031,8 @@ function getProvenanceSteps(step: TransactionStep): Set<string> {
  * @returns True if step should be skipped
  */
 export function shouldSkipStep(step: TransactionStep, results: Record<string, StepResult>): boolean {
+  // The payment is never skipped by itself: with nothing gathered it pauses as short.
+  if (step.exactAmount !== undefined) return false;
   // No provenance on any input → fully independent funds, never auto-skipped.
   if (getProvenanceSteps(step).size === 0) return false;
 
@@ -3008,8 +3147,8 @@ async function calculateStepOutput(
       };
     }
     case "transfer": {
-      // Transfer outputs sum of all inputs
-      const totalAmount = updatedInputs.reduce((sum, t) => sum + t.amount, 0n);
+      // Transfer outputs sum of all inputs; the payment always its fixed amount.
+      const totalAmount = transferAmount({ ...step, inputTokens: updatedInputs });
       return {
         ...step.outputToken,
         amount: totalAmount,
@@ -3108,4 +3247,203 @@ async function recalculatePlan(
   }
 
   return { plan: updatedPlan };
+}
+
+// ---------------------------------------------------------------------------
+// Checking a payment the person says was sent
+// ---------------------------------------------------------------------------
+
+/** What is said when the chain can't tell whether a transaction paid. */
+export const PAYMENT_UNCHECKED = "We couldn't check this transaction.";
+
+export type PaymentCheck = { ok: true } | { ok: false; reason: string };
+
+const USER_OPERATION_EVENT = parseAbi([
+  "event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)",
+]);
+const ENTRY_POINTS = [entryPoint06Address, entryPoint07Address, entryPoint08Address];
+
+/** How far the browser's clock, which dated the run, may be ahead of the chain's. */
+const CLOCK_TOLERANCE_MS = 5 * 60_000;
+
+const sameHash = (a: string | undefined, b: Hex) => a?.toLowerCase() === b.toLowerCase();
+
+/** Every hash a run saved for these steps: results, steps, attempts, bundles and Safe executions. */
+function savedHashes(record: ConsolidationState, steps: TransactionStep[]): (string | undefined)[] {
+  const ids = new Set(steps.map((step) => step.id));
+  const batches = new Set(steps.map((step) => step.execution?.batchId ?? step.id));
+  return [
+    ...Object.values(record.results ?? {})
+      .filter((result) => ids.has(result.stepId))
+      .map((result) => result.transactionHash),
+    ...steps.flatMap((step) => [
+      step.transactionHash,
+      ...[...(step.attempt?.sent ?? []), ...(step.attempt?.earlier ?? [])].map((entry) => entry.hash),
+    ]),
+    ...Object.entries(record.metadata?.smart?.bundles ?? {})
+      .filter(([key]) => batches.has(key.split(":")[0]))
+      .map(([, bundle]) => bundle.transactionHash),
+    ...Object.entries(record.metadata?.safe?.proposals ?? {})
+      .filter(([key]) => batches.has(key))
+      .map(([, proposal]) => proposal.executedTxHash),
+  ];
+}
+
+/** Whether another saved run names `hash` as one of its own transactions; null when the saved runs can't be read. */
+function usedByAnotherRun(state: ConsolidationState, hash: Hex): boolean | null {
+  if (!canReadRecords()) return null;
+  return Object.values(getSnapshot()).some((record) => {
+    if (record.id === state.id) return false;
+    // A payment sent again keeps its earlier tries here: any of them may be that run's payment.
+    const tries = (record.payment?.earlierTries ?? []).flatMap((attempt) => attempt.hashes);
+    return [...savedHashes(record, record.plan), ...tries].some((saved) => sameHash(saved, hash));
+  });
+}
+
+/** Whether this run saved `hash` for one of its steps other than the payment. */
+function usedByOtherStep(state: ConsolidationState, payment: TransactionStep, hash: Hex): boolean {
+  const others = state.plan.filter((step) => step.id !== payment.id);
+  // A payment batched with nothing shares no bundle or proposal with them.
+  return savedHashes(state, others).some((saved) => sameHash(saved, hash));
+}
+
+/** Whether the logs show the smart wallet or Safe `holder` itself running its calls, and only with success. */
+function executedBy(kind: "smart" | "safe", holder: Address, logs: Log[]): boolean {
+  if (kind === "safe") {
+    const executions = safeExecutionsIn(logs, holder);
+    return executions.length > 0 && executions.every((execution) => execution.success);
+  }
+  const operations = parseEventLogs({ abi: USER_OPERATION_EVENT, logs }).filter(
+    (log) =>
+      ENTRY_POINTS.some((entryPoint) => isAddressEqual(log.address, entryPoint)) &&
+      isAddressEqual(log.args.sender, holder),
+  );
+  return operations.length > 0 && operations.every((log) => log.args.success);
+}
+
+const HANDLE_OPS = parseAbi([
+  // EntryPoint v0.6
+  "function handleOps((address sender, uint256 nonce, bytes initCode, bytes callData, uint256 callGasLimit, uint256 verificationGasLimit, uint256 preVerificationGas, uint256 maxFeePerGas, uint256 maxPriorityFeePerGas, bytes paymasterAndData, bytes signature)[] ops, address beneficiary)",
+  // EntryPoint v0.7 and v0.8
+  "function handleOps((address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature)[] ops, address beneficiary)",
+]);
+const ACCOUNT_CALLS = parseAbi([
+  "function execute(address dest, uint256 value, bytes func)",
+  "function executeBatch((address target, uint256 value, bytes data)[] calls)",
+  "function executeBatch(address[] dest, uint256[] value, bytes[] func)",
+]);
+const EXEC_TRANSACTION = parseAbi([
+  "function execTransaction(address to, uint256 value, bytes data, uint8 operation, uint256 safeTxGas, uint256 baseGas, uint256 gasPrice, address gasToken, address refundReceiver, bytes signatures)",
+]);
+
+type PlainCall = { to: Address; value: bigint; data: Hex; operation?: number };
+
+/** The calls of a smart wallet's operation, from its callData; null when the account's format isn't known. */
+function accountCalls(callData: Hex): PlainCall[] | null {
+  try {
+    const { functionName, args } = decodeFunctionData({ abi: ACCOUNT_CALLS, data: callData });
+    if (functionName === "execute") return [{ to: args[0], value: args[1], data: args[2] }];
+    if (args.length === 1) return args[0].map((call) => ({ to: call.target, value: call.value, data: call.data }));
+    const [targets, values, data] = args;
+    return targets.map((to, i) => ({ to, value: values[i] ?? 0n, data: data[i] ?? "0x" }));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What the smart wallet or Safe `holder` itself asked for in this transaction, read from its calldata: the calls of
+ * its user operations, or the Safe transaction. Null when the calldata can't be read that way.
+ */
+function callsOf(kind: "smart" | "safe", holder: Address, tx: { to: Address | null; input?: Hex }): PlainCall[] | null {
+  if (!tx.to || !tx.input) return null;
+  try {
+    if (kind === "safe") {
+      if (!isAddressEqual(tx.to, holder)) return null;
+      const { args } = decodeFunctionData({ abi: EXEC_TRANSACTION, data: tx.input });
+      return [{ to: args[0], value: args[1], data: args[2], operation: args[3] }];
+    }
+    if (!ENTRY_POINTS.some((entryPoint) => isAddressEqual(tx.to as Address, entryPoint))) return null;
+    const { args } = decodeFunctionData({ abi: HANDLE_OPS, data: tx.input });
+    const calls: PlainCall[] = [];
+    for (const op of args[0].filter((op) => isAddressEqual(op.sender, holder))) {
+      const inner = accountCalls(op.callData);
+      if (!inner) return null;
+      calls.push(...inner);
+    }
+    return calls;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether `hash` is the payment of this run: a successful transaction, mined after the run was made, that moved
+ * exactly the payment's amount of its token from the holding wallet to the recipient, and that no other step of this
+ * run, nor another saved run, counts as its own. A native payment from a smart wallet or Safe goes through another
+ * contract: then its calldata has to ask for exactly that payment, and the sender's own events show it succeeded.
+ * Anything the RPC or the calldata can't answer gives {@link PAYMENT_UNCHECKED}.
+ */
+export async function checkPayment(state: ConsolidationState, hash: Hex): Promise<PaymentCheck> {
+  const step = paymentStep(state);
+  if (!step || step.exactAmount === undefined) return { ok: false, reason: "This run has no payment." };
+  if (usedByOtherStep(state, step, hash)) {
+    return { ok: false, reason: "This transaction is one of this run's own steps." };
+  }
+  const usedElsewhere = usedByAnotherRun(state, hash);
+  if (usedElsewhere === null) return { ok: false, reason: PAYMENT_UNCHECKED };
+  if (usedElsewhere) return { ok: false, reason: "Another run already counts this transaction." };
+  const amount = step.exactAmount;
+  const { token, walletAddress: recipient } = step.outputToken;
+  const holder = step.inputTokens[0].walletAddress;
+  const notIt: PaymentCheck = { ok: false, reason: "This transaction didn't send this payment." };
+  const client = getPublicClient(step.chainId);
+  try {
+    const receipt = await retryOnRateLimit(() => client.getTransactionReceipt({ hash }));
+    if (receipt.status !== "success") return { ok: false, reason: "This transaction failed." };
+    const block = await retryOnRateLimit(() => client.getBlock({ blockNumber: receipt.blockNumber }));
+    // The whole second of the block lies before the run was made, even if the browser's clock was ahead.
+    if ((Number(block.timestamp) + 1) * 1000 + CLOCK_TOLERANCE_MS <= state.createdAt) {
+      return { ok: false, reason: "This transaction is from before this payment." };
+    }
+    const logs = (receipt.logs ?? []) as Log[];
+
+    if (!isAddressEqual(token, zeroAddress)) {
+      const transfers = parseEventLogs({ abi: erc20Abi, eventName: "Transfer", logs });
+      const pays = transfers.some(
+        ({ address, args }) =>
+          isAddressEqual(address, token) &&
+          isAddressEqual(args.from, holder) &&
+          isAddressEqual(args.to, recipient) &&
+          args.value === amount,
+      );
+      return pays ? { ok: true } : notIt;
+    }
+
+    const tx = await retryOnRateLimit(() => client.getTransaction({ hash }));
+    const direct = tx.to && isAddressEqual(tx.from, holder) && isAddressEqual(tx.to, recipient);
+    if (direct && tx.value === amount) return { ok: true };
+    const { kind } = accountFor(toAccountsMap(state.accounts), holder);
+    if (kind === "eoa") return notIt;
+    const calls = callsOf(kind, holder, tx);
+    if (calls === null) return { ok: false, reason: PAYMENT_UNCHECKED };
+    const pays = calls.some(
+      (call) =>
+        isAddressEqual(call.to, recipient) &&
+        call.value === amount &&
+        (call.data === "0x" || call.data === undefined) &&
+        (call.operation ?? 0) === 0,
+    );
+    return pays && executedBy(kind, holder, logs) ? { ok: true } : notIt;
+  } catch (error) {
+    console.warn(`[execution] can't check payment transaction ${hash}`, error);
+    return { ok: false, reason: PAYMENT_UNCHECKED };
+  }
+}
+
+/** {@link checkPayment} as a yes or no; the reason for a no goes to the console. */
+export async function verifyPayment(state: ConsolidationState, hash: Hex): Promise<boolean> {
+  const check = await checkPayment(state, hash);
+  if (!check.ok) console.warn(`[execution] ${hash}: ${check.reason}`);
+  return check.ok;
 }

@@ -39,6 +39,7 @@ import {
 } from "./gas-estimation";
 import { flooredDeloraTarget, getGasRefuelQuote } from "./gas-refuel";
 import { getOmnibridgeMinPerTx, type OmnibridgeTokenPair, resolveOmnibridgeTokenPair } from "./omnibridge";
+import { gatheredAmount, PaymentShortfallError } from "./payment";
 import type { OnPlanningProgress } from "./planning-progress";
 import { getPublicClient } from "./public-client";
 import { decodeRailgunAddress, getShieldedAmountAfterFee, isRailgunAddress } from "./railgun";
@@ -55,7 +56,7 @@ import {
   type TokenRace,
 } from "./swap-race";
 import { groupTokensByChainAndWallet } from "./tokens";
-import type { DestinationToken, RouteEnding, RouteStepData, TokenAmount, TransactionStep } from "./types";
+import type { DestinationToken, RouteEnding, RouteStepData, StepResult, TokenAmount, TransactionStep } from "./types";
 import { isUnroutableTokenError } from "./unroutable";
 
 const SUPPORTED_CHAINS = Object.keys(chains).map(Number);
@@ -77,6 +78,30 @@ type NativeBalances = Map<string, bigint>;
 
 function gapKey(chainId: number, walletAddress: Address): string {
   return `${chainId}:${getAddress(walletAddress)}`;
+}
+
+/** Native coin a wallet already holds for something else, such as a paused payment, which a plan must not touch. */
+export type HeldNative = { chainId: number; walletAddress: Address; wei: bigint };
+
+/** The balance cache, with what is held taken off: planning sees only the rest. */
+async function balancesWithout(held: readonly HeldNative[] | undefined): Promise<NativeBalances> {
+  const balances: NativeBalances = new Map();
+  for (const { chainId, walletAddress, wei } of held ?? []) {
+    const balance = await getCachedNativeBalance(balances, chainId, walletAddress);
+    balances.set(gapKey(chainId, walletAddress), balance > wei ? balance - wei : 0n);
+  }
+  return balances;
+}
+
+/** What a top-up source may not spend: its own needs, plus what it holds for something else. */
+function withHeld(firm: Map<string, bigint>, held: readonly HeldNative[] | undefined): Map<string, bigint> {
+  if (!held?.length) return firm;
+  const merged = new Map(firm);
+  for (const { chainId, walletAddress, wei } of held) {
+    const key = gapKey(chainId, walletAddress);
+    merged.set(key, (merged.get(key) ?? 0n) + wei);
+  }
+  return merged;
 }
 
 /**
@@ -108,6 +133,13 @@ async function getCachedNativeBalance(balances: NativeBalances, chainId: number,
   return balance;
 }
 
+/** Each step's planned output as if it had succeeded, for {@link gatheredAmount} while planning. */
+function plannedResults(steps: TransactionStep[]): Record<string, StepResult> {
+  return Object.fromEntries(
+    steps.map((s) => [s.id, { stepId: s.id, status: "success", chainId: s.chainId, actualOutput: s.outputToken }]),
+  );
+}
+
 /**
  * Computes the final gas gaps from the drafted plan's *measured* per-step
  * estimates, superseding the budget-based deficits sketched while drafting.
@@ -126,7 +158,7 @@ async function reconcileGasGaps(
   balances: NativeBalances,
   log: (...args: unknown[]) => void,
   accounts?: AccountsMap,
-): Promise<{ gaps: GasGaps; requirements: Map<string, bigint> }> {
+): Promise<{ gaps: GasGaps; requirements: Map<string, bigint>; gasOnly: Map<string, bigint> }> {
   const gaps: GasGaps = new Map();
   // Gas is charged to whoever SIGNS the step: the wallet itself for EOAs, the
   // owner EOA for Safe steps (execTransaction's msg.sender pays). Native
@@ -156,6 +188,16 @@ async function reconcileGasGaps(
     if (!wallet) continue;
     const gasPayer = stepGasPayer(step, accounts);
     groupFor(step.chainId, gasPayer).gasWei += step.estimatedGas?.gasCostWei ?? 0n;
+    if (step.exactAmount !== undefined) {
+      // A payment spends its exact amount, not its inputs: what arrives in the plan pays first, the wallet's own
+      // balance only the rest.
+      if (isAddressEqual(step.outputToken.token, zeroAddress)) {
+        const inPlace = step.inputTokens.reduce((sum, t) => (t.provenance === undefined ? sum + t.amount : sum), 0n);
+        const arriving = gatheredAmount(step, plannedResults(steps), steps) - inPlace;
+        if (step.exactAmount > arriving) groupFor(step.chainId, wallet).nativeSpendWei += step.exactAmount - arriving;
+      }
+      continue;
+    }
     for (const input of step.inputTokens) {
       if (
         isAddressEqual(input.token, zeroAddress) &&
@@ -189,9 +231,15 @@ async function reconcileGasGaps(
     );
   }
 
+  // `requirements`: everything a wallet needs on a chain. `gasOnly`: its gas alone; in a consolidation the native it
+  // moves can still fund top-ups, because the executor shrinks that at run time.
   const requirements = new Map<string, bigint>();
-  for (const [key, group] of groups) requirements.set(key, group.gasWei + group.nativeSpendWei);
-  return { gaps, requirements };
+  const gasOnly = new Map<string, bigint>();
+  for (const [key, group] of groups) {
+    requirements.set(key, group.gasWei + group.nativeSpendWei);
+    gasOnly.set(key, group.gasWei);
+  }
+  return { gaps, requirements, gasOnly };
 }
 
 /**
@@ -2459,6 +2507,99 @@ async function createFinalTransfer(
   return { steps, tokens: [transferOutput] };
 }
 
+/** What a payment asks of planning: who gets paid and how much. */
+export type PaymentRequest = { recipient: Address; amount: bigint };
+
+/**
+ * Refuses a payment that can't be planned safely: it gathers into a connected wallet of the person's own (never a
+ * Safe, never the recipient) and pays a public address.
+ */
+function assertPaymentUsable(
+  sourceTokens: TokenAmount[],
+  destinationToken: DestinationToken,
+  connectedWallets: readonly Address[],
+  accounts: AccountsMap | undefined,
+  payment: PaymentRequest,
+): void {
+  const holding = destinationToken.walletAddress;
+  if (payment.amount <= 0n) throw new Error("PlanningError: The payment amount must be greater than 0.");
+  if (destinationToken.railgunAddress !== undefined) {
+    throw new Error("PlanningError: A payment can't go to a Railgun (0zk) address.");
+  }
+  if (isAddressEqual(payment.recipient, zeroAddress)) {
+    throw new Error("PlanningError: Choose a recipient for this payment.");
+  }
+  if (isAddressEqual(payment.recipient, holding)) {
+    throw new Error("PlanningError: Choose a different recipient. This is already your wallet.");
+  }
+  if (!connectedWallets.some((w) => isAddressEqual(w, holding))) {
+    throw new Error(`PlanningError: The wallet that gathers the payment (${holding}) is not connected.`);
+  }
+  if (isSafeAccount(accounts, holding) || sourceTokens.some((t) => isSafeAccount(accounts, t.walletAddress))) {
+    throw new Error("PlanningError: Payments can't be made from a Safe. Use the Addresses tab.");
+  }
+}
+
+/**
+ * Appends the payment: one transfer of exactly `payment.amount` from the holding wallet to the recipient. Its inputs
+ * are everything gathered into the holding wallet for that token on that chain, so what's left over stays there.
+ * Throws {@link PaymentShortfallError} when that falls short; the amount is never lowered to fit (native coins with
+ * something gathered: see planConsolidation, after gas estimates). `nativeFee` is what sending a native coin costs.
+ */
+async function createPaymentStep(
+  steps: TransactionStep[],
+  tokens: TokenAmount[],
+  destinationToken: DestinationToken,
+  payment: PaymentRequest,
+  nativeFee: () => Promise<bigint>,
+  log: (...args: unknown[]) => void,
+): Promise<TransactionStep> {
+  const { token, chainId, symbol, decimals, walletAddress: holding } = destinationToken;
+  const gathered = tokens.filter(
+    (t) => t.chainId === chainId && isAddressEqual(t.token, token) && isAddressEqual(t.walletAddress, holding),
+  );
+  const elsewhere = tokens.filter((t) => !gathered.includes(t));
+  if (elsewhere.length > 0) {
+    log("⚠️ [DEBUG] Payment: tokens that didn't reach the holding wallet aren't counted:", elsewhere);
+  }
+  if (gathered.length === 0) {
+    // Nothing arrived: all of it is missing, and for a native coin the fee for sending it too.
+    const fee = isAddressEqual(token, zeroAddress) ? await nativeFee() : 0n;
+    throw new PaymentShortfallError(payment.amount + fee, { symbol, decimals, chainId });
+  }
+
+  const stepId = `step-${steps.length + 1}`;
+  const step: TransactionStep = {
+    id: stepId,
+    type: "transfer",
+    status: "pending",
+    chainId,
+    inputTokens: gathered as [TokenAmount, ...TokenAmount[]],
+    outputToken: {
+      token,
+      chainId,
+      symbol,
+      decimals,
+      ...(destinationToken.name === undefined ? {} : { name: destinationToken.name }),
+      amount: payment.amount,
+      walletAddress: payment.recipient,
+      provenance: stepId,
+    },
+    exactAmount: payment.amount,
+  };
+  const have = gatheredAmount(step, plannedResults(steps), steps);
+  // A native payment also needs the fee for sending it; that's checked once the fee is measured, so the missing
+  // amount is said once and in full.
+  if (!isAddressEqual(token, zeroAddress) && have < payment.amount) {
+    throw new PaymentShortfallError(payment.amount - have, { symbol, decimals, chainId });
+  }
+  steps.push(step);
+  log(
+    `🔍 [DEBUG] Added payment ${stepId}: ${payment.amount.toString()} from ${holding} to ${payment.recipient}, gathered ${have.toString()}`,
+  );
+  return step;
+}
+
 /**
  * Appends the final Railgun shield step: deposits the consolidated ERC20 held
  * by the intermediate wallet into the RailgunSmartWallet, credited to
@@ -2521,8 +2662,10 @@ function createShieldStep(
  * couldn't cover their own gas during pipeline construction.
  *
  * Funding source preference:
- *   1. Destination wallet on the destination chain (if it has enough native).
+ *   1. Destination wallet on the destination chain (if it has enough native beyond its own needs).
  *   2. Otherwise the richest source across ALL supported chains × executor wallets.
+ *   A candidate only spends what `firm` leaves over: its gas in a consolidation (native it moves is shrunk by the
+ *   executor at run time), all it needs on that chain in a payment plan (reconcileGasGaps' requirements).
  *
  * Per gap, we get a refuel quote (Gas.zip, Delora fallback) sized to deliver exactly
  * the deficit (cross-chain),
@@ -2532,6 +2675,7 @@ function createShieldStep(
  */
 async function createGasTopUpSteps(
   gaps: GasGaps,
+  firm: Map<string, bigint>,
   intermediateWallet: Address,
   destinationToken: DestinationToken,
   executorAddresses: Set<Address>,
@@ -2630,8 +2774,9 @@ async function createGasTopUpSteps(
     const sourceChain = chains[candidate.chainId as keyof typeof chains];
     if (!sourceChain) continue;
 
-    const sourceOwnGap = gaps.get(gapKey(candidate.chainId, candidate.address))?.deficitWei ?? 0n;
-    const sourceUsableBalance = candidate.balance > sourceOwnGap ? candidate.balance - sourceOwnGap : 0n;
+    // Only what the candidate doesn't need itself on that chain (see `firm`).
+    const sourceOwnNeed = firm.get(gapKey(candidate.chainId, candidate.address)) ?? 0n;
+    const sourceUsableBalance = candidate.balance > sourceOwnNeed ? candidate.balance - sourceOwnNeed : 0n;
 
     // Cheap lower bound BEFORE any quotes: a cross-chain refuel is never
     // quoted below the destination chain's Delora floor, and the deposit
@@ -2852,7 +2997,7 @@ const SMART_EXEC_BASE_GAS = 100_000n;
  * the send-calls layer regardless of tags — the account signs synchronously,
  * so there's no ceremony to skip.)
  */
-function tagExecutionSteps(steps: TransactionStep[], accounts: AccountsMap | undefined): void {
+export function tagExecutionSteps(steps: TransactionStep[], accounts: AccountsMap | undefined): void {
   if (!accounts) return;
 
   type BatchGroup = { batchId: string; chainId: number; wallet: string; memberIds: Set<string> };
@@ -2877,7 +3022,9 @@ function tagExecutionSteps(steps: TransactionStep[], accounts: AccountsMap | und
     // directly to the destination wallet, so intra-group dependencies simply
     // don't arise between swaps and transfers.)
     const atomicCapable = account.kind === "safe" || atomicOn(account, step.chainId);
-    const canShareGroup = (step.type === "swap" || step.type === "transfer") && atomicCapable;
+    // A payment is always sent on its own.
+    const canShareGroup =
+      (step.type === "swap" || step.type === "transfer") && atomicCapable && step.exactAmount === undefined;
     const current: BatchGroup | null = openGroup;
     const dependsOnOpenGroup =
       current !== null &&
@@ -3004,13 +3151,14 @@ async function planTransferOnly(
   log: (...args: unknown[]) => void,
   accounts?: AccountsMap,
   onProgress?: OnPlanningProgress,
+  held?: readonly HeldNative[],
 ): Promise<TransactionStep[]> {
   const destChainId = destinationToken.chainId;
   const destIsNative = isAddressEqual(destinationToken.token, zeroAddress);
   const transferOp: OperationType = destIsNative ? "transfer-native" : "transfer-erc20";
   onProgress?.("gas-data");
   const gasCtx = await buildGasContext([destChainId]);
-  const balances: NativeBalances = new Map();
+  const balances = await balancesWithout(held);
   const steps: TransactionStep[] = [];
 
   // One transfer step per source row (mirrors createSwapsAndTransfers). Group
@@ -3085,7 +3233,7 @@ async function planTransferOnly(
   onProgress?.("gas-estimation");
   await attachGasEstimates(steps, gasCtx);
   addExecutionGasOverhead(steps);
-  let { gaps, requirements } = await reconcileGasGaps(steps, balances, log, accounts);
+  let { gaps, requirements, gasOnly } = await reconcileGasGaps(steps, balances, log, accounts);
 
   // Same preference as planConsolidation: a funded connected EOA submits the
   // Safe's execTransaction before any refuel is considered.
@@ -3093,7 +3241,7 @@ async function planTransferOnly(
     gaps.size > 0 &&
     (await assignSafeExecutors(steps, gaps, requirements, connectedWallets, accounts, balances, log))
   ) {
-    ({ gaps } = await reconcileGasGaps(steps, balances, log, accounts));
+    ({ gaps, requirements, gasOnly } = await reconcileGasGaps(steps, balances, log, accounts));
   }
 
   let finalSteps = steps;
@@ -3108,6 +3256,7 @@ async function planTransferOnly(
     }
     const gasTopUpSteps = await createGasTopUpSteps(
       gaps,
+      withHeld(gasOnly, held),
       destinationToken.walletAddress,
       destinationToken,
       executorAddresses,
@@ -3176,10 +3325,13 @@ export async function planConsolidation(
   accounts?: AccountsMap,
   warnings?: string[],
   onProgress?: OnPlanningProgress,
+  payment?: PaymentRequest,
+  held?: readonly HeldNative[],
 ): Promise<TransactionStep[]> {
   onProgress?.("gas-data");
 
   // Validate inputs
+  if (payment) assertPaymentUsable(sourceTokens, destinationToken, connectedWallets, accounts, payment);
   validateInputs(sourceTokens, destinationToken, connectedWallets, log);
   await assertAccountsUsable(sourceTokens, destinationToken, connectedWallets, accounts);
 
@@ -3219,7 +3371,9 @@ export async function planConsolidation(
   // step is what aggregates funds to a single final transfer, which is the
   // existing UX. Railgun destinations always need the general pipeline (the
   // plan must end with a shield step, never plain transfers).
+  // A payment always takes the general pipeline: this shortcut plans no step for money already in place.
   const isTransferOnly =
+    !payment &&
     !isRailgun &&
     sourceTokens.every(
       (t) => t.chainId === destinationToken.chainId && isAddressEqual(t.token, destinationToken.token),
@@ -3228,7 +3382,7 @@ export async function planConsolidation(
     const sourceWalletSet = new Set(sourceTokens.map((t) => getAddress(t.walletAddress)));
     const destConnected = connectedWallets.some((w) => isAddressEqual(w, destinationToken.walletAddress));
     if (sourceWalletSet.size === 1 || destConnected) {
-      return planTransferOnly(sourceTokens, destinationToken, connectedWallets, log, accounts, onProgress);
+      return planTransferOnly(sourceTokens, destinationToken, connectedWallets, log, accounts, onProgress, held);
     }
   }
 
@@ -3315,7 +3469,7 @@ export async function planConsolidation(
 
   // Native balances observed while drafting (reused by reconcileGasGaps) and
   // planning-side simulation artifacts (Delora quote calldata per swap step).
-  const balances: NativeBalances = new Map();
+  const balances = await balancesWithout(held);
   const artifacts = emptyPlanArtifacts();
 
   // Find a suitable intermediate wallet using gas estimation
@@ -3452,7 +3606,8 @@ export async function planConsolidation(
     finalTarget,
     gasCtx,
     hasBridges,
-    needsFinalTransfer && !deliversDirectly,
+    // The payment is the holding wallet's final transfer.
+    (needsFinalTransfer && !deliversDirectly) || payment !== undefined,
     isRailgun,
     balances,
     artifacts,
@@ -3469,18 +3624,49 @@ export async function planConsolidation(
   // Tokens no provider could route, or that couldn't be quoted right now, were
   // skipped along the way. Say so: as a note when the rest of the plan stands,
   // as an error when nothing is left (an empty plan would otherwise render as
-  // a blank screen).
+  // a blank screen), or when a payment falls short without them.
   const symbolsOf = (tokens: TokenAmount[]) => [...new Set(tokens.map((t) => t.symbol ?? t.token))].join(", ");
-  if (steps.length === 0 && artifacts.unroutable.length > 0) {
-    throw new Error(
-      `PlanningError: No swap route is available for ${symbolsOf(artifacts.unroutable)} at the selected amount; liquidity is likely too low. ` +
-        "Try a smaller amount or select other tokens.",
-    );
+  const skippedError = (): Error | null => {
+    if (artifacts.unroutable.length > 0) {
+      return new Error(
+        `PlanningError: No swap route is available for ${symbolsOf(artifacts.unroutable)} at the selected amount; liquidity is likely too low. ` +
+          "Try a smaller amount or select other tokens.",
+      );
+    }
+    if (artifacts.unquoted.length > 0) {
+      return new Error(
+        `PlanningError: Couldn't get a swap quote for ${symbolsOf(artifacts.unquoted)} right now. Try again shortly.`,
+      );
+    }
+    return null;
+  };
+  /** A payment that falls short after tokens were left out is short because of them: that is said, with its retry. */
+  const shortfallOrSkipped = (error: unknown): unknown =>
+    error instanceof PaymentShortfallError ? (skippedError() ?? error) : error;
+
+  // Paying in the native coin also costs the fee for sending it.
+  const nativeFee = async () =>
+    (
+      await estimateChainGasCosts(
+        destinationToken.chainId,
+        ["transfer-native"],
+        gasCtx.maxFeePerGas[destinationToken.chainId],
+      )
+    ).totalGasCost;
+
+  // The payment comes last, after everything is gathered; nothing after this may change its amount.
+  let paymentDraft: TransactionStep | undefined;
+  try {
+    paymentDraft = payment
+      ? await createPaymentStep(steps, tokens, destinationToken, payment, nativeFee, log)
+      : undefined;
+  } catch (error) {
+    throw shortfallOrSkipped(error);
   }
-  if (steps.length === 0 && artifacts.unquoted.length > 0) {
-    throw new Error(
-      `PlanningError: Couldn't get a swap quote for ${symbolsOf(artifacts.unquoted)} right now. Try again shortly.`,
-    );
+
+  if (steps.length === 0) {
+    const skipped = skippedError();
+    if (skipped) throw skipped;
   }
   if (artifacts.unroutable.length > 0) {
     warnings?.push(
@@ -3504,7 +3690,19 @@ export async function planConsolidation(
   onProgress?.("gas-estimation");
   await attachGasEstimates(steps, gasCtx, artifacts);
   addExecutionGasOverhead(steps);
-  let { gaps, requirements } = await reconcileGasGaps(steps, balances, log, accounts);
+
+  // Paying in the native coin: what's gathered must also pay for sending it.
+  if (paymentDraft && payment && isAddressEqual(paymentDraft.outputToken.token, zeroAddress)) {
+    const fee = paymentDraft.estimatedGas?.gasCostWei ?? (await nativeFee());
+    const need = payment.amount + fee;
+    const have = gatheredAmount(paymentDraft, plannedResults(steps), steps);
+    if (have < need) {
+      const { symbol, decimals, chainId } = destinationToken;
+      throw shortfallOrSkipped(new PaymentShortfallError(need - have, { symbol, decimals, chainId }));
+    }
+  }
+
+  let { gaps, requirements, gasOnly } = await reconcileGasGaps(steps, balances, log, accounts);
 
   // A Safe gas payer with a gap first tries a separate executor: another
   // connected EOA that already has gas submits execTransaction instead of
@@ -3515,7 +3713,7 @@ export async function planConsolidation(
     gaps.size > 0 &&
     (await assignSafeExecutors(steps, gaps, requirements, connectedWallets, accounts, balances, log))
   ) {
-    ({ gaps } = await reconcileGasGaps(steps, balances, log, accounts));
+    ({ gaps, requirements, gasOnly } = await reconcileGasGaps(steps, balances, log, accounts));
   }
 
   // If any (chain, gas payer) can't cover its own gas, prepend a gas-topup
@@ -3533,6 +3731,8 @@ export async function planConsolidation(
   if (gaps.size > 0) onProgress?.("gas-topups");
   const gasTopUpSteps = await createGasTopUpSteps(
     gaps,
+    // A payment plan never funds top-ups from coin it moves: any of it may be what reaches the payment.
+    withHeld(payment ? requirements : gasOnly, held),
     intermediateWallet,
     destinationToken,
     executorAddresses,

@@ -23,6 +23,8 @@ export interface RunView {
   request: RunRequest | null;
   planningPhase: PlanningPhase | null;
   planError: string;
+  /** Planning found that the payment would get less than its amount: by this much, in its token's units. */
+  planMissing: bigint | null;
   planWarnings: string[];
   attemptCount: number;
   liveProgress: LiveProgress;
@@ -51,6 +53,8 @@ export interface DraftPlan {
   isPlanning: boolean;
   phase: PlanningPhase | null;
   error: string;
+  /** With the error, when it is that a payment falls short: by how much, in its token's units. */
+  missing: bigint | null;
   warnings: string[];
   attemptCount: number;
 }
@@ -83,6 +87,7 @@ export const NO_PLAN: DraftPlan = {
   isPlanning: true,
   phase: null,
   error: "",
+  missing: null,
   warnings: [],
   attemptCount: 0,
 };
@@ -172,6 +177,7 @@ export function viewOf(
     request: own?.request ?? null,
     planningPhase: null,
     planError: "",
+    planMissing: null,
     planWarnings: own?.warnings ?? NO_PLAN.warnings,
     attemptCount: 0,
     liveProgress: EMPTY.liveProgress,
@@ -200,6 +206,7 @@ export function viewOf(
       request: draft.request,
       planningPhase: plan.phase,
       planError: failed ? plan.error : "",
+      planMissing: failed ? plan.missing : null,
       planWarnings: plan.warnings,
       attemptCount: plan.attemptCount,
       missingSigners: state ? missingSigners(state, connected) : [],

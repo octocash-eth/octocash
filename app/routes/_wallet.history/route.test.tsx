@@ -287,6 +287,44 @@ describe("ConsolidationCard component", () => {
     expect(screen.getByText("completed")).toBeInTheDocument();
   });
 
+  test("a payment that ended says Sent, Not sent or Not certain", async () => {
+    const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
+    const recipient = "0x9e21000000000000000000000000000000b7d4aa" as const;
+    const held = makeToken(USDC_ETHEREUM, 2_000_000_000n, 1);
+    const payment = (id: string, status: ConsolidationState["status"], over = {}) =>
+      createMockConsolidation({
+        id,
+        kind: "payment",
+        status,
+        sourceTokens: [held],
+        payment: { recipient, amount: 2_000_000_000n },
+        plan: [
+          makeStep({
+            id: `${id}-pay`,
+            type: "transfer",
+            status: status === "completed" ? "success" : "skipped",
+            inputTokens: [held],
+            outputToken: { ...held, walletAddress: recipient },
+            exactAmount: 2_000_000_000n,
+            ...over,
+          }),
+        ],
+      });
+    const unsure = { code: "PAYMENT_UNCERTAIN", title: "", message: "", recoverable: true, timestamp: 1 };
+    vi.mocked(useConsolidationRecords).mockReturnValue(
+      createMockHookReturn([
+        payment("paid", "completed"),
+        payment("kept", "partial"),
+        payment("closed", "partial", { error: unsure }),
+      ]),
+    );
+
+    render(<History />);
+
+    for (const label of ["Sent", "Not sent", "Not certain"]) expect(screen.getByText(label)).toBeInTheDocument();
+    expect(screen.queryByText("partial")).not.toBeInTheDocument();
+  });
+
   test("displays token and chain counts", async () => {
     const { useConsolidationRecords } = await import("~/hooks/use-consolidation-records");
     const mockConsolidation = createMockConsolidation({

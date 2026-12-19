@@ -20,6 +20,7 @@ import { SETTLER_NATIVE, SETTLER_ROUTE_CHAINS } from "~/data/settler";
 import { chains } from "~/data/supported-chains";
 import { USDC as USDC_ADDRESSES } from "~/data/token-contracts";
 import type { DeloraSwapLeg } from "./delora";
+import { transferAmount } from "./payment";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 import { buildPlannedRouteCalls } from "./routing/route-calls";
 import type { GasEstimateSource, StepGasEstimate, TokenAmount, TransactionStep } from "./types";
@@ -488,7 +489,7 @@ async function simulateOperationGas(
           client.estimateGas({
             account: input.walletAddress,
             to: recipient,
-            value: input.amount,
+            value: transferAmount(step),
           }),
         );
       }
@@ -500,7 +501,7 @@ async function simulateOperationGas(
         const data = encodeFunctionData({
           abi: erc20Abi,
           functionName: "transfer",
-          args: [recipient, input.amount],
+          args: [recipient, transferAmount(step)],
         });
         return await retryOnRateLimit(() =>
           client.estimateGas({
@@ -905,7 +906,7 @@ function buildStepSimOps(step: TransactionStep, artifacts: PlanArtifacts): SimOp
     case "transfer": {
       const first = step.inputTokens[0];
       if (!first) return [];
-      const totalAmount = step.inputTokens.reduce((sum, t) => sum + t.amount, 0n);
+      const totalAmount = transferAmount(step);
       const recipient = step.outputToken.walletAddress;
       if (isAddressEqual(first.token, zeroAddress)) {
         return [{ op: "transfer-native", call: { to: recipient, value: totalAmount } }];

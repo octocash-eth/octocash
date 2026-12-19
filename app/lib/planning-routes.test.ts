@@ -668,6 +668,34 @@ describe("planConsolidation with own Settler routes", () => {
       warn.mockRestore();
     });
 
+    test("a payment short because a token couldn't be quoted says so, with its try-again, not the shortfall", async () => {
+      ownOut.set(TOKEN_A, 2_000_000n).set(TOKEN_B, 3_000_000n);
+      deloraOut.set(TOKEN_B, 2_900_000n);
+      revertWhen((tokens) => tokens.includes(TOKEN_A));
+      vi.mocked(getSwapQuote).mockImplementation(async (input, output) => {
+        const token = (Array.isArray(input) ? input[0] : input).token;
+        if (token === TOKEN_A) throw new Error("ExternalAPIError: Delora API error: 503 Service Unavailable");
+        const amount = deloraOut.get(token.toLowerCase());
+        if (amount === undefined) throw new Error("ExternalAPIError: NO_AVAILABLE_QUOTES: No adapters available");
+        return { ...output, amount };
+      });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      await expect(
+        planConsolidation(
+          [erc20(TOKEN_A, 10n ** 18n, 8453, WALLET, "AAA"), erc20(TOKEN_B, 10n ** 18n, 8453, WALLET, "BBB")],
+          usdcSpec(USDC_ARBITRUM, 42161, WALLET),
+          [WALLET],
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { recipient: "0x9e2100000000000000000000000000000000b7d4", amount: 4_000_000n },
+        ),
+      ).rejects.toThrow(new Error("PlanningError: Couldn't get a swap quote for AAA right now. Try again shortly."));
+      warn.mockRestore();
+    });
+
     test("an atomic step that reverts drops only the legs that revert alone", async () => {
       ownOut.set(TOKEN_A, 1_000_000n).set(TOKEN_B, 2_000_000n).set(TOKEN_C, 3_000_000n);
       deloraOut.set(TOKEN_A, 900_000n).set(TOKEN_B, 1_900_000n).set(TOKEN_C, 2_900_000n);

@@ -1,8 +1,8 @@
 import { flushSync } from "react-dom";
-import type { Address } from "viem";
+import { type Address, type Hex, isAddressEqual } from "viem";
 import type { usePriceMap } from "~/context/token-price-provider";
 import type { useConsolidationExecution } from "~/hooks/use-consolidation-execution";
-import { accountFor } from "~/lib/accounts";
+import { accountFor, toAccountsMap } from "~/lib/accounts";
 import {
   canReadRecords,
   findRecord,
@@ -11,10 +11,31 @@ import {
   storeConsolidation,
 } from "~/lib/consolidation-store";
 import { getErrorMessage, RUNS_UNREADABLE } from "~/lib/errors";
+import { checkPayment } from "~/lib/execution";
+import { formatPaymentAmount, gatheredAmount, paymentNeed, paymentStep } from "~/lib/payment";
+import {
+  firstTryHints,
+  heldForPayment,
+  insertTopUp,
+  missingAfterTopUp,
+  paymentPause,
+  withKeptMoney,
+  withoutOutcome,
+  withPaid,
+  withSendAgain,
+} from "~/lib/payment-topup";
+import { planConsolidation } from "~/lib/planning";
 import { balanceShortfall } from "~/lib/run-balances";
 import { acquireRunLock, currentRunLock } from "~/lib/run-lock";
-import { type DashboardForm, EMPTY_FORM, missingSigners, type RunRequest, snapshotPrices } from "~/lib/run-record";
-import { type ConsolidationState, ERROR_CODES } from "~/lib/types";
+import {
+  type DashboardForm,
+  EMPTY_FORM,
+  missingSigners,
+  priceKey,
+  type RunRequest,
+  snapshotPrices,
+} from "~/lib/run-record";
+import { type ConsolidationState, ERROR_CODES, type TokenAmount, type TransactionStep } from "~/lib/types";
 import { missingToGoOn, NO_PLAN, type RunSnapshot, RunStore, startablePlan } from "./run-store";
 
 const ANOTHER_RUN = "Another consolidation is running";
@@ -27,6 +48,12 @@ const ALREADY_STARTED = "This plan was already started.";
 const FAILED = "Something went wrong. Please try again.";
 const NOT_SAVED = getErrorMessage(ERROR_CODES.RUN_NOT_SAVED).join(". ");
 const UNREADABLE = `${getErrorMessage(ERROR_CODES.RUN_NOT_SAVED)[0]}. ${RUNS_UNREADABLE}`;
+const NOT_SHORT = "This payment isn't waiting for more money.";
+const NOT_UNSURE = "This payment isn't waiting for an answer about whether it was sent.";
+const NOT_PAUSED_AT_PAYMENT = "This run isn't paused at its payment.";
+const MAYBE_SENT =
+  "This payment may already have gone out. Check your wallet's activity, then say whether it was sent.";
+const NOT_CONNECTED = "Money can only be added from a connected wallet, not from a Safe.";
 
 /** How long a connected wallet gets to answer. */
 const WALLET_TIMEOUT_MS = 10_000;
@@ -43,6 +70,26 @@ export interface RunActions {
   skip(id: string): Promise<void>;
   /** Makes the draft's plan again. */
   replan(): void;
+  /**
+   * For a payment that paused because too little arrived: plans `source` (fresh from the balances) into the holding
+   * wallet, puts those steps before the payment, saves the run and goes on with it.
+   */
+  addTopUp(id: string, source: TokenAmount): Promise<void>;
+  /** Ends a payment that hasn't gone out without paying: the money stays, and the run can't be resumed. Sends nothing. */
+  keepMoney(id: string): Promise<void>;
+  /**
+   * For a payment that may or may not have been sent: sends it again at its first try's nonce while that is unused,
+   * so only one of the two can go through. Otherwise it sends nothing and gives "ask-first": the page asks the person
+   * ("If the first payment went through, they will be paid twice.") and calls again with `evenIfPaidTwice`.
+   */
+  sendPaymentAgain(id: string, options?: { evenIfPaidTwice?: boolean }): Promise<"ask-first" | undefined>;
+  /**
+   * Closes a payment nobody can tell was sent, for when nothing else helps (sent again, and then the money was gone).
+   * It sends nothing, can't be resumed, and saves no outcome: neither "paid" nor "not sent".
+   */
+  closeWithoutOutcome(id: string): Promise<void>;
+  /** Checks on chain that `hash` is this payment; true when it is and the run is saved as paid. A wrong one changes nothing. */
+  confirmPaid(id: string, hash: Hex): Promise<boolean>;
   /** Changes what is chosen on the dashboard. */
   /**
    * A change by the person makes the form one for the wallets and Safes of now. One the dashboard makes by itself, like
@@ -248,17 +295,94 @@ function createTabRuns(): TabRuns {
     const missing = missingToGoOn(state, action, connected);
     if (missing === null || missing.length > 0) return null; // shown by useRun
     if (!hasWallet(id)) return null;
-    const { run } = store.get();
-    const own = run?.state.id === id ? run : null;
     const { executeOrResume, retryFailedStep, skipFailedStep } = execution;
     const hasFailed = state.plan.some((step) => step.status === "failed");
     const execute = action === "skip" ? skipFailedStep : hasFailed ? retryFailedStep : executeOrResume;
-    return {
-      isNew: false,
-      run: { state, request: own?.request ?? null, warnings: own?.warnings ?? [] },
-      execution,
-      execute,
-    };
+    return { isNew: false, run: { state, ...ownOf(id) }, execution, execute };
+  };
+
+  /** What this tab knows of the run with this id: the request and warnings it was planned with. */
+  const ownOf = (id: string): Pick<PreparedRun["run"], "request" | "warnings"> => {
+    const { run } = store.get();
+    const own = run?.state.id === id ? run : null;
+    return { request: own?.request ?? null, warnings: own?.warnings ?? [] };
+  };
+
+  /** A change to a stored run, which is saved before anything else happens: then it runs with `execute`. */
+  const changed = (id: string, state: ConsolidationState, execute?: () => Promise<void>): PreparedRun | null => {
+    if (!engine.current) return null;
+    const { execution } = engine.current;
+    return { isNew: true, run: { state, ...ownOf(id) }, execution, execute: execute ?? execution.executeOrResume };
+  };
+
+  const prepareTopUp = async (id: string, source: TokenAmount): Promise<PreparedRun | null> => {
+    await waitForWallet();
+    const state = findRecord(getRecords(), id);
+    const payment = state && paymentStep(state);
+    if (!state || !payment || !engine.current) return null;
+    if (paymentPause(state) !== ERROR_CODES.PAYMENT_SHORTFALL) {
+      fail(id, NOT_SHORT);
+      return null;
+    }
+    const { connected, priceFor } = engine.current;
+    const accounts = toAccountsMap(state.accounts);
+    // A Safe is never connected itself, only its owners are.
+    const isConnected = connected.some((address) => isAddressEqual(address, source.walletAddress));
+    if (!isConnected || accountFor(accounts, source.walletAddress).kind === "safe") {
+      fail(id, NOT_CONNECTED);
+      return null;
+    }
+    if (!hasWallet(id)) return null;
+
+    const holding = payment.inputTokens[0].walletAddress;
+    const inPlace =
+      source.chainId === payment.chainId &&
+      isAddressEqual(source.token, payment.outputToken.token) &&
+      isAddressEqual(source.walletAddress, holding);
+    // Fresh from the chain. In the holding wallet it has to be there on top of what the run gathered.
+    const gathered = inPlace ? gatheredAmount(payment, state.results, state.plan) : 0n;
+    const shortfall = await balanceShortfall([{ ...source, amount: source.amount + gathered }]);
+    if (shortfall) {
+      fail(id, shortfall);
+      return null;
+    }
+
+    let next: ConsolidationState;
+    try {
+      const steps: TransactionStep[] = inPlace
+        ? []
+        : await planConsolidation(
+            [source],
+            state.destinationToken,
+            connected,
+            undefined,
+            accounts,
+            undefined,
+            undefined,
+            undefined,
+            heldForPayment(state),
+          );
+      next = insertTopUp(state, steps, source, priceFor);
+      if (missingAfterTopUp(next) > 0n) {
+        // Nothing was added: what is missing is still all of it.
+        const need = paymentNeed(payment);
+        const have = gatheredAmount(payment, state.results, state.plan);
+        const { decimals, symbol } = state.destinationToken;
+        const price = state.prices?.[priceKey(state.destinationToken)];
+        fail(
+          id,
+          `This isn't enough. You need ${formatPaymentAmount(need - have, decimals, price, "up")} ${symbol} more.`,
+        );
+        return null;
+      }
+    } catch (error) {
+      console.warn("[run] can't add to the payment", error);
+      fail(id, error instanceof Error ? error.message.replace(/^PlanningError:\s*/, "") : FAILED);
+      return null;
+    }
+    const missing = missingToGoOn(next, "continue", engine.current?.connected ?? []);
+    if (missing === null || missing.length > 0) return null; // shown by useRun
+    return changed(id, next);
   };
 
   /** The one way to run anything: guard, lock, check, run, release. */
@@ -355,6 +479,77 @@ function createTabRuns(): TabRuns {
       store.set({ startError: null });
       void engine.replan?.();
     },
+    addTopUp: (id, source) => perform(id, () => prepareTopUp(id, source)),
+    keepMoney: (id) =>
+      perform(id, async () => {
+        const state = findRecord(getRecords(), id);
+        if (!state) return null;
+        const kept = withKeptMoney(state);
+        if (!kept) {
+          fail(id, paymentPause(state) ? MAYBE_SENT : NOT_PAUSED_AT_PAYMENT);
+          return null;
+        }
+        return changed(id, kept, async () => {});
+      }),
+    closeWithoutOutcome: (id) =>
+      perform(id, async () => {
+        const state = findRecord(getRecords(), id);
+        if (!state) return null;
+        const closed = withoutOutcome(state);
+        if (!closed) {
+          fail(id, paymentPause(state) ? NOT_UNSURE : NOT_PAUSED_AT_PAYMENT);
+          return null;
+        }
+        return changed(id, closed, async () => {});
+      }),
+    sendPaymentAgain: async (id, { evenIfPaidTwice = false } = {}) => {
+      let askFirst = false;
+      await perform(id, async () => {
+        await waitForWallet();
+        const state = findRecord(getRecords(), id);
+        if (!state || !engine.current) return null;
+        if (paymentPause(state) !== ERROR_CODES.PAYMENT_UNCERTAIN) {
+          fail(id, NOT_UNSURE);
+          return null;
+        }
+        const missing = missingToGoOn(state, "continue", engine.current.connected);
+        if (missing === null || missing.length > 0) return null; // shown by useRun
+        if (!hasWallet(id)) return null;
+        // Read under the lock, right before it is sent: a nonce used meanwhile makes the new one fail, never pay twice.
+        const hints = await firstTryHints(state);
+        if (!hints && !evenIfPaidTwice) {
+          askFirst = true;
+          return null;
+        }
+        const next = withSendAgain(state, hints);
+        return next && changed(id, next);
+      });
+      return askFirst ? "ask-first" : undefined;
+    },
+    confirmPaid: async (id, hash) => {
+      let isPaid = false;
+      await perform(id, async () => {
+        const state = findRecord(getRecords(), id);
+        if (!state) return null;
+        if (!paymentPause(state)) {
+          fail(id, NOT_PAUSED_AT_PAYMENT);
+          return null;
+        }
+        const check = await checkPayment(state, hash);
+        if (!check.ok) {
+          fail(id, check.reason);
+          return null;
+        }
+        const next = withPaid(state, hash);
+        return (
+          next &&
+          changed(id, next, async () => {
+            isPaid = true;
+          })
+        );
+      });
+      return isPaid;
+    },
     updateForm: (update, { isAutomatic = false } = {}) => {
       const form = store.get().form;
       const next = update(form ?? EMPTY_FORM);
@@ -395,7 +590,7 @@ export function forgetTabRuns() {
 }
 
 interface PreparedRun {
-  /** It still has to be stored. */
+  /** It still has to be stored: a new run, or a change to a stored one. */
   isNew: boolean;
   run: NonNullable<RunSnapshot["run"]>;
   execution: Engine["execution"];

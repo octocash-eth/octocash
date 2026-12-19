@@ -5,6 +5,8 @@ import { Button } from "~/components/ui/button";
 import type { LiveProgress } from "~/hooks/use-consolidation-execution";
 import { canReadRecords } from "~/lib/consolidation-store";
 import { getErrorMessage, RUNS_UNREADABLE } from "~/lib/errors";
+import { paymentStep } from "~/lib/payment";
+import { paymentMayBeOut } from "~/lib/payment-topup";
 import { moneyPlace, runOutcome, unsureAbout } from "~/lib/run-outcome";
 import { stepPhase, tokenText } from "~/lib/run-totals";
 import { getChainName } from "~/lib/tokens";
@@ -12,6 +14,7 @@ import { type ConsolidationState, ERROR_CODES, type TransactionError } from "~/l
 import { formatAddress } from "~/lib/utils";
 import { RunAmounts } from "./run-amounts";
 import { InfoCard, Obstacles, RunLayout, withHistoryLink } from "./run-layout";
+import { type PaymentActions, paymentPauseOf, paymentPauseText, ShortChoices, UnsureChoices } from "./run-payment";
 import { RunSteps } from "./run-steps";
 import { RunSummary } from "./run-summary";
 
@@ -124,7 +127,7 @@ function placeText(state: ConsolidationState): string | null {
   const [first] = place.tokens;
   if (!first) return null;
   const isSafe = state.plan.some((step) => step.status === "failed" && step.execution?.via === "safe");
-  const amounts = new Intl.ListFormat("en").format(place.tokens.map(tokenText));
+  const amounts = new Intl.ListFormat("en").format(place.tokens.map((token) => tokenText(token)));
   return `The money is in your ${isSafe ? "Safe" : "wallet"}: ${amounts} on ${getChainName(first.chainId)} in ${formatAddress(first.walletAddress)}.`;
 }
 
@@ -143,7 +146,17 @@ interface RunPausedProps {
   onResume: () => void;
   onRetry: () => void;
   onSkip: () => void;
+  /** The ways out of a payment that paused: without them only Retry is offered. */
+  payment?: PaymentActions;
 }
+
+const NO_PAYMENT_ACTIONS: PaymentActions = {
+  addTopUp: () => {},
+  keepMoney: () => {},
+  sendAgain: async () => undefined,
+  confirmPaid: async () => false,
+  closeWithoutOutcome: () => {},
+};
 
 export function RunPaused({
   state,
@@ -157,6 +170,7 @@ export function RunPaused({
   onResume,
   onRetry,
   onSkip,
+  payment = NO_PAYMENT_ACTIONS,
 }: RunPausedProps) {
   const [isConfirmed, setIsConfirmed] = useState(false);
   const mustConfirm = mayRunInOlderTab && !isConfirmed;
@@ -172,12 +186,34 @@ export function RunPaused({
   const missing = isConnecting ? [] : missingSigners;
   const isSkipShown = failed !== undefined && (canSkip || isConnecting);
   const isDisabled = isConnecting || otherRun !== null;
+  // The payment itself never goes on by Retry alone: it is short, it may be out, or Retry only looks for it.
+  const pause = paymentPauseOf(state, failed);
+  const isPaymentAnswer = pause === "short" || pause === "unsure";
+  // A payment that stopped on its own after a try that may have gone out: its money may be with the recipient.
+  const pay = paymentStep(state);
+  const isEarlierPaymentOut = !pause && failed !== undefined && failed.id === pay?.id && paymentMayBeOut(state);
+  // A newer question (another try, or one from another tab) gets fresh answers.
+  const unsureKey = `${state.payment?.earlierTries?.length ?? 0}:${pay?.attempt?.nonce ?? ""}:${pay?.attempt?.startedAt ?? ""}`;
+  const error = pause
+    ? paymentPauseText(state, pause)
+    : failed
+      ? failed.error && errorHere(failed.error, mayBeSent)
+      : INTERRUPTED;
+  const choices = {
+    state,
+    actions: payment,
+    isDisabled,
+    isStarting,
+    otherRun,
+    missingSigners: missing,
+    startError,
+  };
 
   return (
     <div className="space-y-6">
       <ExecutionStatusAlert
         status="paused"
-        error={failed ? failed.error && errorHere(failed.error, mayBeSent) : INTERRUPTED}
+        error={error}
         className="rounded-xl border-yellow-600 bg-yellow-50 px-5 py-4 text-violet-500 dark:border-yellow-700 dark:bg-yellow-500/10 dark:text-foreground max-md:px-4 [&_[data-slot=alert-description]]:text-inherit [&_[data-slot=alert-title]]:line-clamp-none [&_[data-slot=alert-title]]:text-base [&_[data-slot=alert-title]]:font-semibold [&>svg]:translate-y-1 [&>svg]:text-yellow-900 dark:[&>svg]:text-yellow-500"
       >
         {mayRunInOlderTab && (
@@ -186,11 +222,16 @@ export function RunPaused({
             resume.
           </p>
         )}
-        {place && <p>{place}</p>}
-        {mayBeSent && !SAYS_MAYBE_SENT.has(failed.error?.code ?? "") && (
+        {place && !pause && !isEarlierPaymentOut && <p>{place}</p>}
+        {isEarlierPaymentOut && (
+          <p>An earlier try of this payment may have gone out, so check your wallet's activity first.</p>
+        )}
+        {mayBeSent && !pause && !SAYS_MAYBE_SENT.has(failed.error?.code ?? "") && (
           <p>We can't tell if {UNSURE_ABOUT[unsureAbout(failed)]} was sent, so check your wallet's activity first.</p>
         )}
-        {isUncertain && missing.length === 0 ? (
+        {pause === "short" && <ShortChoices {...choices} />}
+        {pause === "unsure" && <UnsureChoices key={unsureKey} {...choices} />}
+        {isPaymentAnswer ? null : isUncertain && missing.length === 0 ? (
           <p>
             Retry sends this step again. If it keeps pausing here, choose Skip and continue, which leaves out this step
             and every step that needs it.
@@ -198,44 +239,55 @@ export function RunPaused({
         ) : (
           isSkipShown && <p>Skip and continue leaves this step out, and every step that needs it.</p>
         )}
-        <div className="mt-2 w-full space-y-3">
-          <Obstacles
-            otherRun={otherRun}
-            missingSigners={missing}
-            neededTo={isSkipShown ? "retry this step" : "continue"}
-            startError={startError}
-          />
-          {(missing.length === 0 || isSkipShown) && (
-            <div className="flex flex-wrap gap-3 max-sm:flex-col max-sm:pr-[3px]">
-              {missing.length === 0 && (
-                <Button
-                  onClick={confirmFirst(failed ? onRetry : onResume)}
-                  isLoading={isStarting}
-                  disabled={isDisabled}
-                  className="h-11 px-6 max-sm:h-12"
-                >
-                  {isStarting ? "Starting…" : `${failed ? "Retry" : "Resume"}${anyway}`}
-                </Button>
-              )}
-              {isSkipShown && (
-                <Button
-                  variant="outline"
-                  onClick={confirmFirst(onSkip)}
-                  disabled={isDisabled || isStarting}
-                  className="h-11 px-6 max-sm:h-12"
-                >
-                  {`Skip and continue${anyway}`}
-                </Button>
-              )}
-            </div>
-          )}
-        </div>
+        {!isPaymentAnswer && (
+          <div className="mt-2 w-full space-y-3">
+            <Obstacles
+              otherRun={otherRun}
+              missingSigners={missing}
+              neededTo={isSkipShown ? "retry this step" : "continue"}
+              startError={startError}
+            />
+            {(missing.length === 0 || isSkipShown) && (
+              <div className="flex flex-wrap gap-3 max-sm:flex-col max-sm:pr-[3px]">
+                {missing.length === 0 && (
+                  <Button
+                    onClick={confirmFirst(failed ? onRetry : onResume)}
+                    isLoading={isStarting}
+                    disabled={isDisabled}
+                    className="h-11 px-6 max-sm:h-12"
+                  >
+                    {isStarting
+                      ? "Starting…"
+                      : isEarlierPaymentOut
+                        ? // An earlier try may have gone out (said above), so going on may pay twice.
+                          "Send again anyway"
+                        : `${pause === "maybe-out" ? "Check again" : failed ? "Retry" : "Resume"}${anyway}`}
+                  </Button>
+                )}
+                {isSkipShown && (
+                  <Button
+                    variant="outline"
+                    onClick={confirmFirst(onSkip)}
+                    disabled={isDisabled || isStarting}
+                    className="h-11 px-6 max-sm:h-12"
+                  >
+                    {`Skip and continue${anyway}`}
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </ExecutionStatusAlert>
       <RunLayout
         aside={
           <>
             <RunSummary state={state} tense="will" />
-            <InfoCard>You can also finish this later from History.</InfoCard>
+            <InfoCard>
+              {state.payment
+                ? "You can also finish this payment later from History."
+                : "You can also finish this later from History."}
+            </InfoCard>
           </>
         }
       >

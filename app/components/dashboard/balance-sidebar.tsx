@@ -18,6 +18,10 @@ interface BalanceSidebarProps extends TokenPricing {
   action: ReactNode;
   /** Replaces the pies, in the same card as the selection, which then only shows how many and Clear. */
   children?: ReactNode;
+  /** Under the total: Consolidate or Send exact amount. */
+  modeSwitch?: ReactNode;
+  /** Replaces the selection and the pies: the form of the other mode. */
+  panel?: ReactNode;
 }
 
 export function BalanceSidebar({
@@ -31,6 +35,8 @@ export function BalanceSidebar({
   onClear,
   action,
   children,
+  modeSwitch,
+  panel,
 }: BalanceSidebarProps) {
   const total = sumTokens(tokens, { usdOf, isPricePending });
 
@@ -38,19 +44,24 @@ export function BalanceSidebar({
     <aside aria-label="Summary" className="flex min-w-0 flex-col gap-4">
       <div className="rounded-xl border bg-card px-5 pt-[18px] pb-[22px] text-card-foreground">
         <TotalBalance total={total} isLoading={isLoading} isRefreshing={isRefreshing} onRefresh={onRefresh} />
-        <div className="mt-4 border-t border-border/60 pt-3.5">
-          <SelectionCard
-            selected={selected}
-            sum={sumTokens(selected, { usdOf, isPricePending })}
-            totalUsd={isLoading ? undefined : total.usd}
-            onClear={onClear}
-            action={action}
-            isCompact={children !== undefined}
-          />
-          {children}
-        </div>
+        {modeSwitch && <div className="mt-4">{modeSwitch}</div>}
+        {panel !== undefined ? (
+          <div className="mt-4">{panel}</div>
+        ) : (
+          <div className="mt-4 border-t border-border/60 pt-3.5">
+            <SelectionCard
+              selected={selected}
+              sum={sumTokens(selected, { usdOf, isPricePending })}
+              totalUsd={isLoading ? undefined : total.usd}
+              onClear={onClear}
+              action={action}
+              isCompact={children !== undefined}
+            />
+            {children}
+          </div>
+        )}
       </div>
-      {children === undefined && (isLoading || total.usd > 0) && (
+      {children === undefined && panel === undefined && (isLoading || total.usd > 0) && (
         <div className="rounded-xl border bg-card px-5 pt-3.5 pb-1.5 text-card-foreground">
           <h2 className="mb-3 font-semibold">Breakdown</h2>
           <Breakdown tokens={tokens} usdOf={usdOf} isLoading={isLoading} />

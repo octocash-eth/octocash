@@ -44,6 +44,8 @@ interface DataTableProps {
   renderField?: (token: TokenAmount) => React.ReactNode;
   /** Whether that content needs fixing. */
   isInvalid?: (token: TokenAmount) => boolean;
+  /** Offers "Select page"; true when not given. */
+  canSelectPage?: boolean;
 }
 
 function RenderedAddressCell({ address }: { address: string }) {
@@ -84,6 +86,7 @@ export function DataTable({
   toolbarStart,
   renderField,
   isInvalid,
+  canSelectPage = true,
 }: DataTableProps) {
   const isMobile = useIsMobile();
   const [order, setOrder] = React.useState<TokenOrder>("value-desc");
@@ -237,7 +240,7 @@ export function DataTable({
                   : `${data.length} ${tokensText}, ${ORDER_PHRASES[order]}`}
               </p>
               {hasActiveFilter && shownCount > 0 && <ClearFiltersLink onClick={clearFiltersAndFocus} />}
-              {!isMobile && shownCount > 0 && (
+              {!isMobile && canSelectPage && shownCount > 0 && (
                 // biome-ignore lint/a11y/noLabelWithoutControl: the Radix checkbox renders a labelable <button>
                 <label className="ml-auto flex items-center gap-2">
                   <Checkbox

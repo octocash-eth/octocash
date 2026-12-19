@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { type AccountsMap, toAccountsRecord } from "~/lib/accounts";
 import { planConsolidation } from "~/lib/planning";
 import type { PlanningPhase } from "~/lib/planning-progress";
-import type { ConsolidationState, DestinationToken, SourceToken } from "~/lib/types";
+import type { ConsolidationState, DestinationToken, PaymentRecord, SourceToken } from "~/lib/types";
 import { useConnectedAddresses } from "./use-connected-addresses";
 
 /** Stable empty array so consumers' deps don't churn between renders. */
@@ -20,6 +20,8 @@ interface UseConsolidationPlanningOptions {
   revision?: number;
   /** Runs first; what it throws is the planning error. Must be stable. */
   beforePlanning?: () => Promise<void>;
+  /** Only for a payment: the plan then ends with a transfer of exactly this amount from `destinationToken.walletAddress`. */
+  payment?: PaymentRecord;
 }
 
 /**
@@ -34,6 +36,7 @@ export function useConsolidationPlanning({
   accounts,
   revision,
   beforePlanning,
+  payment,
 }: UseConsolidationPlanningOptions) {
   const connectedWallets = useConnectedAddresses();
 
@@ -83,12 +86,19 @@ export function useConsolidationPlanning({
   const [planningPhase, setPlanningPhase] = useState<PlanningPhase | null>(null);
 
   const { data, isLoading, isFetching, error, refetch } = useQuery({
-    queryKey: ["consolidation-plan", planId, walletKey, ...(revision === undefined ? [] : [revision])],
+    queryKey: [
+      "consolidation-plan",
+      planId,
+      walletKey,
+      ...(revision === undefined ? [] : [revision]),
+      // Query keys are hashed as JSON, which has no bigint.
+      ...(payment ? [`pay:${payment.recipient.toLowerCase()}:${payment.amount.toString()}`] : []),
+    ],
     queryFn: async () => {
       setPlanningPhase(null);
       await beforePlanning?.();
       const warnings: string[] = [];
-      const steps = await planConsolidation(
+      const args = [
         sourceTokens,
         destinationToken,
         allWallets,
@@ -96,7 +106,10 @@ export function useConsolidationPlanning({
         accounts,
         warnings,
         setPlanningPhase,
-      );
+      ] as const;
+      const steps = payment
+        ? await planConsolidation(...args, { recipient: payment.recipient, amount: payment.amount })
+        : await planConsolidation(...args);
       return { steps, warnings };
     },
     enabled: enabled && sourceTokens.length > 0,
@@ -126,10 +139,11 @@ export function useConsolidationPlanning({
       // Snapshot account kinds so a resumed execution (possibly days later)
       // doesn't depend on live Safe discovery.
       ...(accounts && accounts.size > 0 ? { accounts: toAccountsRecord(accounts) } : {}),
+      ...(payment ? { payment } : {}),
       createdAt: timestamp,
       updatedAt: timestamp,
     };
-  }, [plan, planId, sourceTokens, destinationToken, accounts]);
+  }, [plan, planId, sourceTokens, destinationToken, accounts, payment]);
 
   const generatePlan = useCallback(() => refetch(), [refetch]);
 
@@ -152,6 +166,8 @@ export function useConsolidationPlanning({
     /** Live planning phase while `isPlanning`; null otherwise. */
     planningPhase,
     planError: error instanceof Error ? error.message : "",
+    /** The error itself, e.g. a PaymentShortfallError with the missing amount; null when planning didn't fail. */
+    planFailure: error instanceof Error ? error : null,
     /** Non-fatal planning notes, e.g. Gnosis tokens dropped below the hop value floor. */
     planWarnings,
     generatePlan,

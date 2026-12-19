@@ -16,6 +16,7 @@ import { Pagination } from "~/components/ui/pagination";
 import { Skeleton } from "~/components/ui/skeleton";
 import { useActiveRun } from "~/context/run-provider";
 import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
+import { runOutcome } from "~/lib/run-outcome";
 import type { ConsolidationState } from "~/lib/types";
 import { generateMeta } from "~/utils/meta";
 
@@ -189,6 +190,13 @@ interface ConsolidationCardProps {
   getStatusColor: (status: ConsolidationState["status"]) => string;
 }
 
+/** A payment that ended says what became of it; everything else says its status. */
+function statusLabel(run: ConsolidationState): string {
+  if (!run.payment || (run.status !== "completed" && run.status !== "partial")) return run.status;
+  const fate = runOutcome(run).payment?.fate;
+  return fate === "done" ? "Sent" : fate === "unsure" ? "Not certain" : "Not sent";
+}
+
 function ConsolidationCard({ consolidation, expanded, onToggle, onDelete, getStatusColor }: ConsolidationCardProps) {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const date = new Date(consolidation.updatedAt);
@@ -216,7 +224,7 @@ function ConsolidationCard({ consolidation, expanded, onToggle, onDelete, getSta
               {date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
             </CardTitle>
             <span className={`px-2.5 py-1 rounded-md text-xs font-medium ${getStatusColor(consolidation.status)}`}>
-              {consolidation.status}
+              {statusLabel(consolidation)}
             </span>
           </div>
           <div className="flex items-center gap-3 text-sm text-muted-foreground">

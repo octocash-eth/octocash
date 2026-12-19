@@ -629,3 +629,140 @@ describe("every step that isn't one that moves money, when it may have been sent
     expect(sources[0]).toMatchObject({ used: 50_000_000n, unsure: 0n });
   });
 });
+
+describe("payments", () => {
+  const RECIPIENT = EXTERNAL;
+  const pay = (over: Partial<TransactionStep> = {}) =>
+    step("pay", {
+      type: "transfer",
+      status: "pending",
+      chainId: BASE,
+      inputTokens: [usdc(BASE, 300), usdc(BASE, 203.5, { provenance: "swap" })],
+      outputToken: usdc(BASE, 500, { walletAddress: RECIPIENT, provenance: "pay" }),
+      exactAmount: 500_000_000n,
+      ...over,
+    });
+  const swap = (over: Partial<TransactionStep> = {}) =>
+    step("swap", {
+      status: "pending",
+      chainId: BASE,
+      inputTokens: [weth(0.102, BASE)],
+      outputToken: usdc(BASE, 203.5, { provenance: "swap" }),
+      ...over,
+    });
+  /** Pays 500 USDC on Base to someone else: 300 are in the holding wallet already, a swap of $204 of WETH brings 203.5. */
+  const payment = (plan: TransactionStep[], over: Partial<ConsolidationState> = {}) =>
+    makeState({
+      kind: "payment",
+      status: "ready",
+      sourceTokens: [weth(0.102, BASE), usdc(BASE, 300)],
+      destinationToken: usdc(BASE, 0),
+      payment: { recipient: RECIPIENT, amount: 500_000_000n },
+      plan,
+      prices: ALL_PRICES,
+      ...over,
+    });
+
+  test("the recipient gets exactly the amount, and what is over stays in the holding wallet", () => {
+    const planned = payment([swap(), pay()]);
+    expect(runOutcome(planned).received).toEqual({ amount: 500_000_000n, certainty: "exact" });
+    expect(runOutcome(planned).payment).toMatchObject({ fate: "open", stays: 3_500_000n, isEstimate: true });
+    expect(leftovers(planned)).toEqual([]);
+    const totals = runTotals(planned);
+    expect(totals.receivedUsd).toBeCloseTo(500);
+    expect(totals.staysUsd).toBeCloseTo(3.5);
+    expect(totals.feesAndPriceUsd).toBeCloseTo(0.5);
+
+    // What really arrived, once it is done.
+    const arrived = usdc(BASE, 203.6, { provenance: "swap" });
+    const done = payment(
+      [
+        swap({ status: "success", outputToken: arrived }),
+        pay({ status: "success", inputTokens: [usdc(BASE, 300), arrived] }),
+      ],
+      { status: "completed" },
+    );
+    expect(runOutcome(done).payment).toMatchObject({ fate: "done", stays: 3_600_000n, isEstimate: false });
+    expect(runTotals(done).feesAndPriceUsd).toBeCloseTo(0.4);
+  });
+
+  test("a payment that wasn't sent: nothing was received, and the money gathered for it is with the person", () => {
+    const kept = payment([swap({ status: "success" }), pay({ status: "skipped" })], {
+      status: "partial",
+      payment: { recipient: RECIPIENT, amount: 500_000_000n, outcome: "not-sent" },
+    });
+    expect(runOutcome(kept).received).toEqual({ amount: 0n, certainty: "exact" });
+    expect(runOutcome(kept).payment?.stays).toBeUndefined();
+    expect(leftovers(kept)).toEqual([
+      expect.objectContaining({ kind: "kept", token: usdc(BASE, 300) }),
+      expect.objectContaining({ kind: "halfway", token: usdc(BASE, 203.5, { provenance: "swap" }) }),
+    ]);
+    const totals = runTotals(kept);
+    expect(totals.receivedUsd).toBe(0);
+    expect(totals.notMovedUsd).toBeCloseTo(503.5);
+    expect(totals.feesAndPriceUsd).toBeCloseTo(0.5);
+  });
+
+  test("a payment that may have been sent isn't called received or not sent", () => {
+    const [title, message] = ["We can't tell if this payment was sent", ""];
+    const error = { code: "PAYMENT_UNCERTAIN", title, message, recoverable: true, timestamp: 1 };
+    const closed = payment([swap({ status: "success" }), pay({ status: "skipped", error })], { status: "partial" });
+    expect(runOutcome(closed).payment?.fate).toBe("unsure");
+    expect(runOutcome(closed).received.certainty).toBe("unknown");
+    expect(runTotals(closed).feesAndPriceUsd).toBeUndefined();
+  });
+
+  test("a native payment's fee is counted once, in the network fees", () => {
+    const eth = (amount: number, over: Partial<TokenAmount> = {}) => ({
+      ...makeToken(zeroAddress, BigInt(Math.round(amount * 1e18)), BASE, { symbol: "ETH", decimals: 18 }),
+      ...over,
+    });
+    // 0.26 ETH gathered for 0.25, with a planned fee of 0.001 ETH ($2).
+    const pay = step("pay", {
+      type: "transfer",
+      status: "pending",
+      chainId: BASE,
+      estimatedGas: gas(1_000_000_000_000_000n),
+      inputTokens: [eth(0.26)],
+      outputToken: eth(0.25, { walletAddress: RECIPIENT, provenance: "pay" }),
+      exactAmount: 250_000_000_000_000_000n,
+    });
+    const state = makeState({
+      kind: "payment",
+      status: "ready",
+      sourceTokens: [eth(0.26)],
+      destinationToken: eth(0),
+      payment: { recipient: RECIPIENT, amount: 250_000_000_000_000_000n },
+      plan: [pay],
+      prices: ALL_PRICES,
+    });
+    const totals = runTotals(state);
+    expect(runOutcome(state).payment?.stays).toBe(9_000_000_000_000_000n);
+    expect(totals.networkFeesUsd).toBeCloseTo(2);
+    // used 520 − received 500 − stays 18 − the fee 2: nothing else was lost.
+    expect(totals.feesAndPriceUsd).toBeCloseTo(0);
+  });
+
+  test("a token added in place is the same source: what is used adds them up", () => {
+    const state = payment(
+      [swap(), pay({ inputTokens: [usdc(BASE, 300), usdc(BASE, 203.5, { provenance: "swap" }), usdc(BASE, 5)] })],
+      {
+        sourceTokens: [weth(0.102, BASE), usdc(BASE, 300), usdc(BASE, 5)],
+      },
+    );
+    const { sources } = runOutcome(state);
+    expect(sources).toHaveLength(2);
+    expect(sources[1]).toMatchObject({ token: usdc(BASE, 305), used: 305_000_000n });
+    expect(runTotals(state).usedUsd).toBeCloseTo(509);
+  });
+
+  test("the payment step says the exact amount it sends, not what it takes in", () => {
+    const outcome = runOutcome(payment([swap(), pay()])).steps.get("pay");
+    expect(outcome && stepWords(outcome, "will").what).toEqual([
+      "Send",
+      { token: usdc(BASE, 500, { walletAddress: RECIPIENT, provenance: "pay" }), exact: true },
+      "to",
+      { address: RECIPIENT },
+    ]);
+  });
+});

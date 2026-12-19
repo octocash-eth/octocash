@@ -1,10 +1,12 @@
 import type { ReactNode } from "react";
 import { formatUnits } from "viem";
 import { useFormatFiat } from "~/context/currency-provider";
+import { formatExactAmount } from "~/lib/payment";
 import { runOutcome } from "~/lib/run-outcome";
 import { receiverTitle, runTotals } from "~/lib/run-totals";
 import { formatAdaptiveAmount } from "~/lib/tokens";
 import type { ConsolidationState } from "~/lib/types";
+import { formatAddress } from "~/lib/utils";
 
 /** A fee of less than a cent isn't free. */
 export function feeText(usd: number, formatFiat: (usd: number) => string): string {
@@ -17,14 +19,32 @@ function changeText(usd: number, formatFiat: (usd: number) => string): string {
   return `${usd > 0 ? "+" : ""}${formatFiat(usd)}`;
 }
 
-/** "5,269.75 USDC", or how much of that is certain. */
+/** "5,269.75 USDC", or how much of that is certain. A payment's amount is exact, to the last decimal. */
 export function receivedText(state: ConsolidationState, tense: "will" | "did"): string {
   const { amount, certainty } = runOutcome(state).received;
   const { decimals, symbol } = state.destinationToken;
+  if (state.payment) {
+    if (certainty !== "exact") return "Not certain";
+    return amount === 0n ? "Nothing" : `${formatExactAmount(amount, decimals)} ${symbol}`;
+  }
   if (certainty === "less-than-planned") return "Less than planned";
   if (certainty === "unknown" || (certainty === "at-least" && amount === 0n)) return "Not certain";
   const text = `${tense === "will" ? "~" : ""}${formatAdaptiveAmount(Number(formatUnits(amount, decimals)))} ${symbol}`;
   return certainty === "at-least" ? `At least ${text}` : text;
+}
+
+/** "Stays in 0x7A3f..C8E2 ~6.75 USDC": what a payment gathered beyond its amount. */
+function staysLine(
+  state: ConsolidationState,
+  payment: ReturnType<typeof runOutcome>["payment"],
+  tense: "will" | "did",
+): [string, string][] {
+  if (!payment?.stays || (payment.fate !== "done" && payment.fate !== "open")) return [];
+  const { decimals, symbol } = state.destinationToken;
+  const wallet = formatAddress(state.destinationToken.walletAddress);
+  const approximately = tense === "will" || payment.isEstimate ? "~" : "";
+  const amount = formatAdaptiveAmount(Number(formatUnits(payment.stays, decimals)));
+  return [[`${tense === "will" ? "Stays" : "Stayed"} in ${wallet}`, `${approximately}${amount} ${symbol}`]];
 }
 
 interface RunSummaryProps {
@@ -40,7 +60,8 @@ interface RunSummaryProps {
 export function RunSummary({ state, tense, heading, children }: RunSummaryProps) {
   const formatFiat = useFormatFiat();
   const { usedUsd, notMovedUsd, feesAndPriceUsd, networkFeesUsd } = runTotals(state);
-  const leftovers = runOutcome(state).leftovers.filter(({ kind }) => kind !== "unsure" && kind !== "short");
+  const outcome = runOutcome(state);
+  const leftovers = outcome.leftovers.filter(({ kind }) => kind !== "unsure" && kind !== "short");
   const networkFee = !networkFeesUsd ? undefined : feeText(networkFeesUsd, formatFiat);
   const lines: [label: string, value: string | false | undefined][] = [
     [tense === "will" ? "You use" : "You used", usedUsd !== undefined && formatFiat(usedUsd)],
@@ -48,14 +69,20 @@ export function RunSummary({ state, tense, heading, children }: RunSummaryProps)
     [
       leftovers.every(({ kind }) => kind === "kept")
         ? "Not moved"
-        : leftovers.every(({ kind }) => kind === "arriving")
-          ? "Arrives by itself"
-          : "Not arrived",
+        : // What was gathered for a payment that wasn't sent is in the person's wallet.
+          state.payment && leftovers.every(({ kind }) => kind === "kept" || kind === "halfway")
+          ? tense === "will"
+            ? "Stays with you"
+            : "Stayed with you"
+          : leftovers.every(({ kind }) => kind === "arriving")
+            ? "Arrives by itself"
+            : "Not arrived",
       notMovedUsd !== undefined && notMovedUsd >= 0.005 && formatFiat(notMovedUsd),
     ],
     ["Fees and price changes", feesAndPriceUsd !== undefined && `${changeText(-feesAndPriceUsd, formatFiat)}`],
     // Always an estimate: what the wallet really paid isn't saved.
     ["Network fees", networkFee && (networkFee.startsWith("<") ? networkFee : `~${networkFee}`)],
+    ...staysLine(state, outcome.payment, tense),
   ];
   const shown = lines.filter(([, value]) => value);
 

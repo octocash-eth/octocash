@@ -33,6 +33,14 @@ export const ERROR_MESSAGES: Record<ErrorCode, [string, string]> = {
     "We couldn't save this run",
     "Your browser's storage is full, so nothing was sent. Delete old runs in History, then try again.",
   ],
+  [ERROR_CODES.PAYMENT_SHORTFALL]: [
+    "Payment paused",
+    "Less arrived than the payment needs. Nothing has been sent, and the money is in your wallet.",
+  ],
+  [ERROR_CODES.PAYMENT_UNCERTAIN]: [
+    "We can't tell if this payment was sent",
+    "Check your wallet's activity before sending again.",
+  ],
   [ERROR_CODES.ATTESTATION_TIMEOUT]: [
     "Bridge attestation not received within 20 minutes",
     "The money may be stuck in CCTPv2, use Resume from History to continue the transaction.",
@@ -90,6 +98,14 @@ export const ERROR_MESSAGES: Record<ErrorCode, [string, string]> = {
  */
 export class SendUncertainError extends Error {
   override name = "SendUncertainError";
+}
+
+/**
+ * The payment may already have gone out, so it isn't sent again by itself: the person checks and decides.
+ * A {@link SendUncertainError}, so everything that keeps an uncertain send from repeating applies to it too.
+ */
+export class PaymentUncertainError extends SendUncertainError {
+  override name = "PaymentUncertainError";
 }
 
 /**
@@ -160,6 +176,11 @@ export function createTransactionError(
     // re-searches into the same cycle; planning again splits the legs into separate steps.
     code = ERROR_CODES.PLAN_OUTDATED;
     recoverable = false;
+  } else if (errName === "PaymentShortfallError") {
+    // Before "PlanningError", which its message also contains.
+    code = ERROR_CODES.PAYMENT_SHORTFALL;
+  } else if (errName === "PaymentUncertainError") {
+    code = ERROR_CODES.PAYMENT_UNCERTAIN;
   } else if (errName === "InsufficientInputBalanceError") {
     code = ERROR_CODES.INSUFFICIENT_INPUT_BALANCE;
   } else if (errName === "SendUncertainError" || error instanceof SendUncertainError) {
@@ -237,6 +258,7 @@ export function createTransactionError(
   }
 
   const [title, message] = getErrorMessage(code);
+  const missing = code === ERROR_CODES.PAYMENT_SHORTFALL ? (error as { missing?: unknown }).missing : undefined;
 
   return {
     code,
@@ -245,5 +267,6 @@ export function createTransactionError(
     details: error,
     recoverable,
     timestamp: Date.now(),
+    ...(typeof missing === "bigint" ? { missing } : {}),
   };
 }

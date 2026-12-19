@@ -8,8 +8,14 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { RunView } from "~/context/run-provider";
 import { getErrorMessage } from "~/lib/errors";
 import type { RunRequest } from "~/lib/run-record";
-import { priceKey } from "~/lib/run-record";
-import { type ConsolidationState, ERROR_CODES, type ErrorCode, type TransactionStep } from "~/lib/types";
+import { EMPTY_FORM, priceKey } from "~/lib/run-record";
+import {
+  type ConsolidationState,
+  ERROR_CODES,
+  type ErrorCode,
+  type TokenAmount,
+  type TransactionStep,
+} from "~/lib/types";
 import RunPage from "./route";
 
 const run = vi.hoisted(() => ({
@@ -24,6 +30,12 @@ const run = vi.hoisted(() => ({
     skip: vi.fn(),
     replan: vi.fn(),
     forgetForm: vi.fn(),
+    updateForm: vi.fn(),
+    addTopUp: vi.fn(),
+    keepMoney: vi.fn(),
+    sendPaymentAgain: vi.fn(),
+    confirmPaid: vi.fn(),
+    closeWithoutOutcome: vi.fn(),
   },
 }));
 vi.mock("~/context/run-provider", () => ({
@@ -34,11 +46,13 @@ vi.mock("~/context/run-provider", () => ({
   useRunActions: () => run.actions,
   useActiveRun: () => run.active,
 }));
-const live = vi.hoisted(() => ({ prices: {} as Record<string, number> }));
+const live = vi.hoisted(() => ({ prices: {} as Record<string, number>, pending: false }));
 vi.mock("~/context/token-price-provider", () => ({
   TokenPriceProvider: () => null, // for test-helpers
   usePriceMap: () => ({
     priceFor: (t: { chainId: number; token: string }) => live.prices[`${t.chainId}:${t.token.toLowerCase()}`],
+    isPending: (t: { chainId: number; token: string }) =>
+      live.pending && live.prices[`${t.chainId}:${t.token.toLowerCase()}`] === undefined,
   }),
   useRegisterPrices: () => {},
 }));
@@ -55,6 +69,27 @@ vi.mock("wagmi", async (importOriginal) => ({
   useEnsAvatar: () => ({ data: undefined, isLoading: false }),
 }));
 vi.mock("~/hooks/use-token", () => ({ useToken: () => ({ data: undefined }) }));
+// The balances of now, for a token to add to a payment that is short.
+const balances = vi.hoisted(() => ({ tokens: [] as TokenAmount[], isTotalReady: true, refresh: vi.fn() }));
+vi.mock("~/hooks/use-wallet-tokens", () => ({
+  useWalletTokens: () => ({
+    tokens: balances.tokens,
+    usdOf: (t: TokenAmount) => {
+      const price = live.prices[`${t.chainId}:${t.token.toLowerCase()}`];
+      return price === undefined ? undefined : (Number(t.amount) / 10 ** t.decimals) * price;
+    },
+    isPricePending: () => false,
+    isLoading: false,
+    isTotalReady: balances.isTotalReady,
+    isRefreshing: false,
+    error: null,
+    refresh: balances.refresh,
+  }),
+}));
+vi.mock("~/lib/payment-picker", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/lib/payment-picker")>()),
+  feeReserve: vi.fn(async () => 1_000_000_000_000_000n),
+}));
 vi.mock("~/components/site", () => ({ SiteHeader: () => <header /> }));
 
 const ARB = 42161;
@@ -139,6 +174,7 @@ const NOTHING: RunView = {
   planningPhase: null,
   planError: "",
   planWarnings: [],
+  planMissing: null,
   attemptCount: 0,
   liveProgress: {},
   missingSigners: [],
@@ -198,6 +234,9 @@ beforeEach(() => {
   run.active = null;
   run.askedFor = [];
   live.prices = PRICES;
+  live.pending = false;
+  balances.tokens = [];
+  balances.isTotalReady = true;
   wallet.connected = [WALLET];
   wallet.status = "connected";
 });
@@ -763,5 +802,475 @@ describe("what isn't there", () => {
   test("focus goes to the heading when the page opens", async () => {
     show(draft());
     await waitFor(() => expect(heading()).toHaveFocus());
+  });
+});
+
+describe("payments", () => {
+  const OP = 10;
+  const USDT_OP = "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58" as Address;
+  const PAID = 2_000_000_000n;
+  const TO = "0x9E21..D4aa"; // EXTERNAL, as the page shortens it
+  /** $756.38 */
+  const ethArb = makeToken(zeroAddress, 158_200_000_000_000_000n, ARB, { symbol: "ETH", decimals: 18 });
+  const held = usdcBase(1250.42);
+  const claimed = (amount: number) => usdcBase(amount, { provenance: "claim" });
+  const usdt = (amount: number) =>
+    makeToken(USDT_OP, BigInt(Math.round(amount * 1e6)), OP, { symbol: "USDT", decimals: 6 });
+  const error = (code: ErrorCode, missing?: bigint) => {
+    const [title, message] = getErrorMessage(code);
+    return { code, title, message, recoverable: true, timestamp: 1, ...(missing === undefined ? {} : { missing }) };
+  };
+  const sentOnce = {
+    nonce: 5,
+    startedAt: 1,
+    sent: [{ hash: HASH as `0x${string}`, isFinalCall: true }],
+    reported: true,
+  };
+
+  /** Pays 2,000 USDC on Base to EXTERNAL from WALLET: 1,250.42 are there already, 0.1582 ETH on Arbitrum brings the rest. */
+  function payPlan(arrived = 756.33, pay: Partial<TransactionStep> = {}, isGathered = false): TransactionStep[] {
+    const done = isGathered ? ({ status: "success" } as const) : {};
+    return [
+      {
+        ...makeStep({
+          id: "burn",
+          type: "route",
+          status: "pending",
+          estimatedGas: gas,
+          inputTokens: [ethArb],
+          outputToken: usdcBase(756.33, { provenance: "burn" }),
+          ...done,
+        }),
+        route: {
+          mode: "allowance-holder",
+          legs: [],
+          ending: { kind: "burn", destinationChainId: BASE, mintRecipient: WALLET },
+        },
+      } as unknown as TransactionStep,
+      makeStep({
+        id: "wait",
+        type: "attestation",
+        status: "pending",
+        chainId: BASE,
+        inputTokens: [usdcBase(756.33, { provenance: "burn" })],
+        outputToken: usdcBase(756.33, { provenance: "wait" }),
+        ...done,
+      }),
+      makeStep({
+        id: "claim",
+        type: "claim",
+        status: "pending",
+        chainId: BASE,
+        estimatedGas: gas,
+        inputTokens: [usdcBase(756.33, { provenance: "burn" })],
+        outputToken: claimed(arrived),
+        ...done,
+      }),
+      makeStep({
+        id: "pay",
+        type: "transfer",
+        status: "pending",
+        chainId: BASE,
+        estimatedGas: gas,
+        inputTokens: [held, claimed(arrived)],
+        outputToken: usdcBase(2000, { walletAddress: EXTERNAL, provenance: "pay" }),
+        exactAmount: PAID,
+        ...pay,
+      }),
+    ];
+  }
+  const payRun = (over: Partial<ConsolidationState> = {}) =>
+    makeRun({
+      kind: "payment",
+      sourceTokens: [ethArb, held],
+      destinationToken: usdcBase(0),
+      payment: { recipient: EXTERNAL, amount: PAID },
+      plan: payPlan(),
+      ...over,
+    });
+  function payDraft(view: Partial<RunView> = {}) {
+    const state = payRun({ status: "ready" });
+    delete state.prices;
+    delete state.destinationIsOwn;
+    const payRequest: RunRequest = {
+      ...request(state),
+      kind: "payment",
+      payment: { recipient: EXTERNAL, amount: PAID },
+    };
+    return { ...NOTHING, phase: "review" as const, state, request: payRequest, ...view };
+  }
+  /** Paused at the payment: 746.38 came in instead of 756.33, so it is 3.20 short. */
+  const short = (over: Partial<ConsolidationState> = {}) =>
+    payRun({
+      status: "paused",
+      currentStepIndex: 3,
+      plan: payPlan(746.38, { status: "failed", error: error(ERROR_CODES.PAYMENT_SHORTFALL, 3_200_000n) }, true),
+      ...over,
+    });
+  const unsure = (pay: Partial<TransactionStep> = {}, over: Partial<ConsolidationState> = {}) =>
+    payRun({
+      status: "paused",
+      currentStepIndex: 3,
+      plan: payPlan(
+        756.33,
+        { status: "failed", error: error(ERROR_CODES.PAYMENT_UNCERTAIN), attempt: sentOnce, ...pay },
+        true,
+      ),
+      ...over,
+    });
+  const alert = () => screen.getByRole("alert");
+  const alertButtons = () =>
+    within(alert())
+      .queryAllByRole("button")
+      .map((b) => b.textContent);
+
+  beforeEach(() => {
+    live.prices = { ...PRICES, [priceKey(ethArb)]: 4781.18, [priceKey(usdt(0))]: 1 };
+  });
+
+  test("review: 'Review payment', 'They receive exactly', 'Stays in', button 'Send 2,000.00 USDC'", async () => {
+    show(payDraft());
+    expect(heading()).toHaveTextContent("Review payment");
+
+    const receives = region("They receive exactly");
+    expect(text(receives)).toContain("2,000.00 USDC");
+    expect(within(receives).getByText("External")).toBeInTheDocument();
+    expect(within(receives).getByText(EXTERNAL)).toBeInTheDocument();
+    expect(text(region("You keep"))).toMatch(/~6\.75 USDC.*Base.*0x1234\.\.7890/);
+
+    expect(line("You use")).toBe("$2,006.80");
+    expect(line("Fees and price changes")).toBe("-$0.05");
+    expect(line("Stays in 0x1234..7890")).toBe("~6.75 USDC");
+    expect(line("They receive exactly")).toBe("2,000.00 USDC");
+    expect(text(steps().at(-1) ?? null)).toContain(`Send 2,000.00 USDC to ${TO} on Base`);
+    expect(
+      screen.getByText(
+        "If prices move and there isn't enough, nothing is sent to them. The money stays in your wallet.",
+      ),
+    ).toBeInTheDocument();
+
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+    await userEvent.click(button("Send 2,000.00 USDC"));
+    expect(run.actions.start).toHaveBeenCalledTimes(1);
+  });
+
+  test("once it started: the short recipient, and the full address after a tap", async () => {
+    show({ phase: "paused", state: short(), canSkip: false });
+    const receives = region("They receive exactly");
+    expect(within(receives).getByText("External")).toBeInTheDocument();
+    expect(within(receives).queryByText(EXTERNAL)).toBeNull();
+
+    const toggle = within(receives).getByRole("button", { name: `${TO}, full address`, expanded: false });
+    await userEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(within(receives).getByText(EXTERNAL)).toBeInTheDocument();
+    await userEvent.click(toggle);
+    expect(within(receives).queryByText(EXTERNAL)).toBeNull();
+  });
+
+  test("planned too little: the missing amount and 'Go back and add it', which raises the target by it", async () => {
+    const { state: _state, ...view } = payDraft();
+    show({
+      ...view,
+      phase: "plan-error",
+      planError: "PlanningError: You need 3.2 USDC more for this payment.",
+      planMissing: 3_200_000n,
+      attemptCount: 1,
+    });
+    expect(heading()).toHaveTextContent("Review payment");
+    expect(screen.getByText("You need 3.20 USDC more")).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("3.2 USDC more for");
+    noButton("Retry now");
+
+    const back = screen.getByRole("link", { name: "Go back and add it" });
+    expect(back).toHaveAttribute("href", "/dashboard");
+    await userEvent.click(back);
+    expect(run.actions.updateForm).toHaveBeenCalledTimes(1);
+    const raise = run.actions.updateForm.mock.calls[0][0] as (form: typeof EMPTY_FORM) => typeof EMPTY_FORM;
+    expect(raise(EMPTY_FORM)).toMatchObject({ mode: "payment", payment: { extra: "3200000" } });
+  });
+
+  test("short: 'Nothing has been sent', 'Add 3.24 USDT from OP Mainnet' and 'Keep the money instead'", async () => {
+    balances.tokens = [usdt(439.01)];
+    show({ phase: "paused", state: short(), canSkip: false });
+    expect(heading()).toHaveTextContent("Payment paused");
+    expect(alert()).toHaveTextContent("You need 3.20 USDC more");
+    expect(alert()).toHaveTextContent(
+      `Prices moved while your tokens were on the way. Nothing has been sent to ${TO}, and your 1,996.80 USDC is in your wallet on Base.`,
+    );
+    expect(alert()).not.toHaveTextContent("Less arrived");
+
+    await userEvent.click(await screen.findByRole("button", { name: "Add 3.24 USDT from OP Mainnet" }));
+    expect(run.actions.addTopUp).toHaveBeenCalledWith("run-1", { ...usdt(439.01), amount: 3_232_000n });
+    await userEvent.click(button("Keep the money instead"));
+    expect(run.actions.keepMoney).toHaveBeenCalledWith("run-1");
+    expect(alertButtons()).toEqual(["Add 3.24 USDT from OP Mainnet", "Keep the money instead"]);
+    expect(screen.getByText("You can also finish this payment later from History.")).toBeInTheDocument();
+    expect(line("They receive exactly")).toBe("2,000.00 USDC");
+  });
+
+  test("no single token is enough: only 'Keep the money instead'", async () => {
+    balances.tokens = [usdt(2)];
+    const { update } = show({ phase: "paused", state: short(), canSkip: false });
+    expect(
+      await screen.findByText(
+        "None of your tokens is enough on its own. Add funds to one of your wallets, then open this page again.",
+      ),
+    ).toBeInTheDocument();
+    expect(alertButtons()).toEqual(["Keep the money instead"]);
+
+    // Until the balances of now are in, nothing is offered or called missing.
+    balances.isTotalReady = false;
+    balances.tokens = [usdt(439.01)];
+    update({ phase: "paused", state: short(), canSkip: false });
+    expect(screen.queryByText(/None of your tokens/)).not.toBeInTheDocument();
+    noButton(/Add 3.24/);
+  });
+
+  test("uncertain: 'Send again' and 'It was sent'; no button sends on its own", async () => {
+    run.actions.sendPaymentAgain.mockResolvedValue("ask-first");
+    run.actions.confirmPaid.mockResolvedValue(false);
+    const { update } = show({ phase: "paused", state: unsure(), canSkip: false });
+    expect(heading()).toHaveTextContent("Payment paused");
+    expect(alert()).toHaveTextContent("We can't tell if this payment was sent");
+    expect(alert()).toHaveTextContent("Check your wallet's activity before sending again.");
+    expect(alertButtons()).toEqual(["Send again", "It was sent"]);
+    for (const action of Object.values(run.actions)) expect(action).not.toHaveBeenCalled();
+
+    // The first try's nonce is used or unknown: it asks a second time, and only that answer sends.
+    await userEvent.click(button("Send again"));
+    expect(run.actions.sendPaymentAgain).toHaveBeenCalledTimes(1);
+    expect(run.actions.sendPaymentAgain).toHaveBeenCalledWith("run-1");
+    expect(await screen.findByText("If the first payment went through, they will be paid twice.")).toBeInTheDocument();
+    expect(run.actions.sendPaymentAgain).toHaveBeenCalledTimes(1);
+    await userEvent.click(button("Cancel"));
+    expect(screen.queryByText(/paid twice/)).not.toBeInTheDocument();
+    await userEvent.click(button("Send again"));
+    await userEvent.click(await screen.findByRole("button", { name: "Send again anyway" }));
+    expect(run.actions.sendPaymentAgain).toHaveBeenCalledTimes(3);
+    expect(run.actions.sendPaymentAgain).toHaveBeenLastCalledWith("run-1", { evenIfPaidTwice: true });
+
+    // "It was sent" asks for the hash and has it checked.
+    await userEvent.click(button("It was sent"));
+    const field = screen.getByRole("textbox", { name: "Transaction hash" });
+    await userEvent.click(button("Check"));
+    expect(run.actions.confirmPaid).not.toHaveBeenCalled();
+    expect(screen.getByText(/Enter the transaction hash/)).toBeInTheDocument();
+    await userEvent.type(field, HASH);
+    await userEvent.click(button("Check"));
+    expect(run.actions.confirmPaid).toHaveBeenCalledWith("run-1", HASH);
+    update({ phase: "paused", state: unsure(), canSkip: false, startError: "We couldn't check this transaction." });
+    expect(screen.getByText("We couldn't check this transaction.")).toBeInTheDocument();
+    expect(run.actions.retry).not.toHaveBeenCalled();
+    noButton("Close this payment");
+  });
+
+  test("done: 'Sent 2,000.00 USDC' and Copy transaction link", async () => {
+    const state = payRun({
+      status: "completed",
+      plan: payPlan(756.33, { status: "success" }, true),
+      payment: { recipient: EXTERNAL, amount: PAID, outcome: "paid" },
+    });
+    state.results.pay = { ...state.results.pay, transactionHash: HASH };
+    show({ phase: "done", state });
+    expect(heading()).toHaveTextContent("Sent 2,000.00 USDC");
+    expect(screen.getByText("Payment complete")).toBeInTheDocument();
+    expect(line("You used")).toBe("$2,006.80");
+    expect(line("Stayed in 0x1234..7890")).toBe("6.75 USDC");
+    expect(line("They received")).toBe("2,000.00 USDC");
+    expect(text(region("They received"))).toContain("2,000.00 USDC");
+    expect(text(region("You kept"))).toContain("6.75 USDC");
+    expect(text(steps().at(-1) ?? null)).toContain(`Sent 2,000.00 USDC to ${TO}`);
+
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+    await user.click(button("Copy transaction link"));
+    expect(writeText).toHaveBeenCalledWith(`https://basescan.org/tx/${HASH}`);
+    expect(await screen.findByRole("button", { name: "Copied" })).toBeInTheDocument();
+  });
+
+  test("a payment that timed out may still go out: Retry only checks, and nothing says 'override'", async () => {
+    const timedOut = unsure({ error: error(ERROR_CODES.TIMEOUT) });
+    show({ phase: "paused", state: timedOut, canSkip: false });
+    expect(alert()).not.toHaveTextContent(/override/i);
+    expect(alert()).toHaveTextContent("We can't tell yet if this payment was sent");
+    expect(alert()).toHaveTextContent("Check again looks for it first, and never sends it a second time by itself.");
+    expect(alertButtons()).toEqual(["Check again"]);
+    await userEvent.click(button("Check again"));
+    expect(run.actions.retry).toHaveBeenCalledWith("run-1");
+  });
+
+  test("enough arrived but the wallet holds less: not 'Less arrived than the payment needs'", () => {
+    const state = payRun({
+      status: "paused",
+      currentStepIndex: 3,
+      plan: payPlan(756.33, { status: "failed", error: error(ERROR_CODES.PAYMENT_SHORTFALL, 500_000n) }, true),
+    });
+    show({ phase: "paused", state, canSkip: false });
+    expect(alert()).toHaveTextContent("You need 0.50 USDC more");
+    expect(alert()).toHaveTextContent(
+      `Enough arrived for this payment, but 0x1234..7890 now holds less on Base, for example after paying network fees. Nothing has been sent to ${TO}.`,
+    );
+    expect(alert()).not.toHaveTextContent(/Less arrived|Prices moved/);
+  });
+
+  test("keep the money: 'Not sent', and where the money is", () => {
+    const plan = payPlan(746.38, { status: "skipped" }, true);
+    const kept = payRun({
+      status: "partial",
+      plan,
+      payment: { recipient: EXTERNAL, amount: PAID, outcome: "not-sent" },
+    });
+    show({ phase: "done", state: kept });
+    expect(heading()).toHaveTextContent("Not sent");
+    expect(
+      screen.getByText(
+        `Nothing was sent to ${TO}. The money is in your wallet: 1,996.80 USDC on Base in 0x1234..7890.`,
+      ),
+    ).toBeInTheDocument();
+    expect(line("They received")).toBe("Nothing");
+    expect(screen.queryByText("Payment complete")).not.toBeInTheDocument();
+    noButton("Copy transaction link");
+  });
+
+  test("a token added in place is listed once in 'You used', added up", () => {
+    const topUp = usdcBase(3.2);
+    const plan = payPlan(746.38, { status: "success", inputTokens: [held, claimed(746.38), topUp] }, true);
+    const state = payRun({ status: "completed", plan, sourceTokens: [ethArb, held, topUp] });
+    show({ phase: "done", state });
+    const used = within(region("You used")).getAllByRole("listitem").map(text);
+    expect(used).toHaveLength(2);
+    expect(used[1]).toMatch(/1,253\.62 USDC/);
+  });
+
+  test("sent again, and then the money was gone: the run can be closed without saying it was paid or not", async () => {
+    const deadEnd = unsure(
+      { attempt: undefined },
+      {
+        payment: {
+          recipient: EXTERNAL,
+          amount: PAID,
+          earlierTries: [{ at: 1, hashes: [HASH as `0x${string}`], sameNonce: false }],
+        },
+      },
+    );
+    const { update } = show({ phase: "paused", state: deadEnd, canSkip: false });
+    expect(alert()).toHaveTextContent("If you can't find it, close this payment");
+    await userEvent.click(button("Close this payment"));
+    expect(run.actions.closeWithoutOutcome).toHaveBeenCalledWith("run-1");
+
+    const pay = { ...deadEnd.plan[3], status: "skipped" as const };
+    update({ phase: "done", state: { ...deadEnd, status: "partial", plan: [...deadEnd.plan.slice(0, 3), pay] } });
+    expect(heading()).toHaveTextContent("We can't tell if this payment was sent");
+    expect(line("They received")).toBe("Not certain");
+    expect(screen.getByText(/Check your wallet's activity before you pay again/)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/Not sent|Payment complete/);
+  });
+
+  test("after a live shortfall nothing says what stays: not paused, not after keeping the money or adding a token", () => {
+    const liveShort = { status: "failed" as const, error: error(ERROR_CODES.PAYMENT_SHORTFALL, 3_200_000n) };
+    const paused = payRun({ status: "paused", currentStepIndex: 3, plan: payPlan(756.33, liveShort, true) });
+    const { update } = show({ phase: "paused", state: paused, canSkip: false });
+    expect(screen.queryByRole("region", { name: "You keep" })).not.toBeInTheDocument();
+    expect(text(region("Summary"))).not.toMatch(/Stays in|6\.75/);
+
+    // Kept: the pause's error stays on the step.
+    const kept = payRun({
+      status: "partial",
+      plan: payPlan(756.33, { ...liveShort, status: "skipped" }, true),
+      payment: { recipient: EXTERNAL, amount: PAID, outcome: "not-sent", heldLess: true },
+    });
+    update({ phase: "done", state: kept });
+    expect(
+      screen.getByText(`Nothing was sent to ${TO}. What is left of it is in your wallet on Base in 0x1234..7890.`),
+    ).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/2,006\.75|Stayed with you/);
+
+    // A token was added and it was paid: what stayed isn't known either.
+    const paid = payRun({
+      status: "completed",
+      plan: payPlan(756.33, { status: "success" }, true),
+      payment: { recipient: EXTERNAL, amount: PAID, outcome: "paid", heldLess: true },
+    });
+    update({ phase: "done", state: paid });
+    expect(heading()).toHaveTextContent("Sent 2,000.00 USDC");
+    expect(screen.queryByRole("region", { name: "You kept" })).not.toBeInTheDocument();
+    expect(text(region("Summary"))).not.toMatch(/Stayed in|6\.75/);
+  });
+
+  test("a payment that stopped after it was sent again doesn't say where the money is", () => {
+    const tries = [{ at: 1, hashes: [HASH as `0x${string}`], sameNonce: false }];
+    const rejected = payRun({
+      status: "paused",
+      currentStepIndex: 3,
+      plan: payPlan(756.33, { status: "failed", error: error(ERROR_CODES.USER_REJECTED) }, true),
+      payment: { recipient: EXTERNAL, amount: PAID, earlierTries: tries },
+    });
+    show({ phase: "paused", state: rejected, canSkip: false });
+    expect(alert()).not.toHaveTextContent("The money is in your wallet");
+    expect(alert()).toHaveTextContent("An earlier try of this payment may have gone out");
+    // Going on may send it a second time: the button says so.
+    expect(button("Send again anyway")).toBeInTheDocument();
+    noButton("Retry");
+  });
+
+  test("an error from before the hash was checked isn't shown as the hash's", async () => {
+    const view = {
+      phase: "paused" as const,
+      state: unsure(),
+      canSkip: false,
+      startError: "Connect your wallet to continue.",
+    };
+    run.actions.confirmPaid.mockResolvedValue(false);
+    const { update } = show(view);
+    await userEvent.click(button("It was sent"));
+    expect(screen.queryByText("Connect your wallet to continue.")).not.toBeInTheDocument();
+    await userEvent.type(screen.getByRole("textbox", { name: "Transaction hash" }), HASH);
+    await userEvent.click(button("Check"));
+    update({ ...view, startError: "We couldn't check this transaction." });
+    expect(screen.getByRole("textbox", { name: "Transaction hash" })).toHaveAccessibleDescription(
+      "We couldn't check this transaction.",
+    );
+  });
+
+  test("while the payment token's price is looked up, it doesn't say there is none", async () => {
+    balances.tokens = [usdt(439.01)];
+    live.prices = { [priceKey(usdt(0))]: 1 };
+    live.pending = true;
+    const { update } = show({ phase: "paused", state: short(), canSkip: false });
+    await act(async () => {});
+    expect(screen.queryByText(/There's no price for/)).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Looking for a token to add…");
+
+    live.pending = false;
+    update({ phase: "paused", state: short(), canSkip: false });
+    expect(await screen.findByText(/There's no price for USDC right now/)).toBeInTheDocument();
+  });
+
+  test("without a price for the payment's token it says so, not that no token is enough", async () => {
+    balances.tokens = [usdt(439.01)];
+    live.prices = { [priceKey(usdt(0))]: 1 };
+    show({ phase: "paused", state: short(), canSkip: false });
+    expect(
+      await screen.findByText(
+        "There's no price for USDC right now, so we can't tell which token would cover it. Open this page again later.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/None of your tokens/)).not.toBeInTheDocument();
+  });
+
+  test("a newer try or tab asks afresh: an old 'Send again anyway' can't answer it", async () => {
+    run.actions.sendPaymentAgain.mockResolvedValue("ask-first");
+    const { update } = show({ phase: "paused", state: unsure(), canSkip: false });
+    await userEvent.click(button("Send again"));
+    expect(await screen.findByRole("button", { name: "Send again anyway" })).toBeInTheDocument();
+    const tries = [{ at: 2, hashes: [HASH as `0x${string}`], sameNonce: true }];
+    update({
+      phase: "paused",
+      state: unsure({}, { payment: { recipient: EXTERNAL, amount: PAID, earlierTries: tries } }),
+      canSkip: false,
+    });
+    noButton("Send again anyway");
+    expect(button("Send again")).toBeInTheDocument();
   });
 });

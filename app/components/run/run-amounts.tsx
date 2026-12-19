@@ -1,13 +1,17 @@
-import type { ReactNode } from "react";
+import { ChevronDown } from "lucide-react";
+import { type ReactNode, useId, useState } from "react";
 import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
 import { ChainIcon } from "~/components/chain/chain-icon";
 import { TokenDisplayAmount, TokenDisplayIcon, TokenDisplayRoot, TokenDisplaySymbol } from "~/components/token";
 import { Skeleton } from "~/components/ui/skeleton";
 import { useFormatFiat } from "~/context/currency-provider";
-import { type Received, runOutcome, type SourceOutcome } from "~/lib/run-outcome";
+import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
+import { formatExactAmount } from "~/lib/payment";
+import { type PaymentOutcome, type Received, runOutcome, type SourceOutcome } from "~/lib/run-outcome";
 import { receiverTitle, runTotals, tokenText, usdValue } from "~/lib/run-totals";
 import { getChainName, getTokenId } from "~/lib/tokens";
 import type { ConsolidationState, TokenAmount } from "~/lib/types";
+import { cn } from "~/lib/utils";
 
 interface RunAmountsProps {
   /** With prices: the saved ones, or for a draft the ones of now. */
@@ -16,6 +20,8 @@ interface RunAmountsProps {
   tense: "will" | "did";
   /** There is no plan yet, so nobody knows what will arrive. */
   isPlanning?: boolean;
+  /** Nothing has been sent yet, so the recipient of a payment can still be checked. */
+  isReview?: boolean;
 }
 
 /** What became of a source, next to its wallet when it is about all of it, and below it when it is about a part. */
@@ -50,10 +56,10 @@ function sourceRemarks(source: SourceOutcome, tense: "will" | "did"): { label?: 
 }
 
 /** What goes in and what comes out, side by side when there is room. */
-export function RunAmounts({ state, tense, isPlanning = false }: RunAmountsProps) {
+export function RunAmounts({ state, tense, isPlanning = false, isReview = false }: RunAmountsProps) {
   const formatFiat = useFormatFiat();
   const { usedUsd } = runTotals(state);
-  const { sources, received } = runOutcome(state);
+  const { sources, received, payment } = runOutcome(state);
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-6 md:grid-cols-2">
@@ -74,10 +80,87 @@ export function RunAmounts({ state, tense, isPlanning = false }: RunAmountsProps
         })}
       </AmountSection>
 
-      <AmountSection title={receiverTitle(state, tense)}>
-        <ReceivedCard state={state} tense={tense} received={isPlanning ? null : received} />
-      </AmountSection>
+      <div className="space-y-6">
+        <AmountSection title={receiverTitle(state, tense)}>
+          {state.payment ? (
+            <PaidCard state={state} received={isPlanning ? null : received} isReview={isReview} />
+          ) : (
+            <ReceivedCard state={state} tense={tense} received={isPlanning ? null : received} />
+          )}
+        </AmountSection>
+        {!isPlanning && payment && <KeptSection state={state} payment={payment} tense={tense} />}
+      </div>
     </div>
+  );
+}
+
+/** The recipient of a payment and the exact amount: nothing is approximate about it. */
+function PaidCard({
+  state,
+  received,
+  isReview,
+}: {
+  state: ConsolidationState;
+  received: Received | null;
+  isReview: boolean;
+}) {
+  const formatFiat = useFormatFiat();
+  const connected = useConnectedAddresses();
+  const { destinationToken, payment } = state;
+  if (!payment) return null;
+  const isOwn = connected.some((address) => address.toLowerCase() === payment.recipient.toLowerCase());
+  const amount = received?.certainty === "exact" ? received.amount : 0n;
+  const value = amount > 0n ? usdValue(state, { ...destinationToken, amount }) : undefined;
+  return (
+    <AmountCard
+      token={{ ...destinationToken, amount, walletAddress: payment.recipient }}
+      amount={
+        !received ? (
+          <span>{formatExactAmount(payment.amount, destinationToken.decimals)}</span>
+        ) : received.certainty !== "exact" ? (
+          <span>Not certain:</span>
+        ) : amount === 0n ? (
+          <span>Not sent:</span>
+        ) : (
+          <span>{formatExactAmount(amount, destinationToken.decimals)}</span>
+        )
+      }
+      value={value !== undefined && formatFiat(value)}
+      label={!isOwn && "External"}
+      // Whoever sends money away has to be able to check every character. Once it started, that is one tap away.
+      fullAddress={isReview ? "shown" : "on-tap"}
+    />
+  );
+}
+
+/** What a payment gathered beyond its amount, in the wallet that gathered it. */
+function KeptSection({
+  state,
+  payment,
+  tense,
+}: {
+  state: ConsolidationState;
+  payment: PaymentOutcome;
+  tense: "will" | "did";
+}) {
+  const formatFiat = useFormatFiat();
+  if (!payment.stays || (payment.fate !== "done" && payment.fate !== "open")) return null;
+  const kept = { ...state.destinationToken, amount: payment.stays };
+  const approximately = tense === "will" || payment.isEstimate ? "~" : "";
+  const value = usdValue(state, kept);
+  return (
+    <AmountSection title={tense === "will" ? "You keep" : "You kept"}>
+      <AmountCard
+        token={kept}
+        amount={
+          <span>
+            {approximately}
+            <TokenDisplayAmount amount={kept.amount} />
+          </span>
+        }
+        value={value !== undefined && `${approximately}${formatFiat(value)}`}
+      />
+    </AmountSection>
   );
 }
 
@@ -120,7 +203,7 @@ function ReceivedCard({ state, tense, received }: ReceivedCardProps) {
       value={value !== undefined && `${approximately}${formatFiat(value)}`}
       label={isExternal && "External"}
       // Whoever sends money away has to be able to check every character.
-      showFullAddress={isExternal || destinationToken.railgunAddress !== undefined}
+      fullAddress={isExternal || destinationToken.railgunAddress !== undefined ? "shown" : undefined}
     />
   );
 }
@@ -145,10 +228,14 @@ interface AmountCardProps {
   /** A word about this card next to the wallet. */
   label?: string | false;
   notes?: string[];
-  showFullAddress?: boolean;
+  /** The whole address below the chain, always or after a tap. Without it only the short one shows. */
+  fullAddress?: "shown" | "on-tap";
 }
 
-function AmountCard({ token, amount, value, label, notes, showFullAddress = false }: AmountCardProps) {
+function AmountCard({ token, amount, value, label, notes, fullAddress }: AmountCardProps) {
+  const [isOpen, setIsOpen] = useState(false);
+  const fullAddressId = useId();
+  const showFullAddress = fullAddress === "shown" || (fullAddress === "on-tap" && isOpen);
   const chainName = getChainName(token.chainId);
   const pill = label && (
     <span className="rounded-md bg-violet-50 px-1.5 py-px text-xs font-semibold whitespace-nowrap text-violet-500 dark:bg-violet-400 dark:text-white">
@@ -175,22 +262,36 @@ function AmountCard({ token, amount, value, label, notes, showFullAddress = fals
           </div>
           <div className="flex flex-wrap items-center gap-x-1.5 text-[13px] leading-[18px] text-muted-foreground">
             <span>{chainName}</span> <span aria-hidden>·</span>{" "}
-            {showFullAddress ? (
-              pill
-            ) : (
-              <>
-                <AddressDisplayRoot address={token.walletAddress} className="gap-1.5">
-                  <AddressDisplayAvatar className="size-3.5" />
+            {fullAddress !== "shown" && (
+              <AddressDisplayRoot address={token.walletAddress} className="gap-1.5">
+                <AddressDisplayAvatar className="size-3.5" />
+                {fullAddress === "on-tap" ? (
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    aria-controls={isOpen ? fullAddressId : undefined}
+                    onClick={() => setIsOpen(!isOpen)}
+                    // A finger needs more room than the line has.
+                    className="relative flex min-w-0 cursor-pointer items-center gap-0.5 rounded-sm outline-none after:absolute after:-inset-x-2 after:-inset-y-3 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <AddressDisplayText />
+                    <span className="sr-only">, full address</span>
+                    <ChevronDown aria-hidden className={cn("size-3.5 shrink-0", isOpen && "rotate-180")} />
+                  </button>
+                ) : (
                   <AddressDisplayText />
-                </AddressDisplayRoot>
-                {pill}
-              </>
+                )}
+              </AddressDisplayRoot>
             )}
+            {pill}
           </div>
           {showFullAddress && (
             <AddressDisplayRoot address={token.walletAddress} className="mt-1 items-start gap-1.5">
-              <AddressDisplayAvatar className="mt-0.5 size-3.5 shrink-0" />
-              <span className="min-w-0 font-mono text-xs break-all text-foreground">{token.walletAddress}</span>
+              {/* After a tap the icon is already next to the short one. */}
+              {fullAddress === "shown" && <AddressDisplayAvatar className="mt-0.5 size-3.5 shrink-0" />}
+              <span id={fullAddressId} className="min-w-0 font-mono text-xs break-all text-foreground">
+                {token.walletAddress}
+              </span>
             </AddressDisplayRoot>
           )}
           {notes?.map((note) => (

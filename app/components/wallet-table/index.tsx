@@ -5,6 +5,8 @@ import { AmountField } from "~/components/dashboard/amount-field";
 import { BalanceSidebar } from "~/components/dashboard/balance-sidebar";
 import { ACTION_BUTTON_CLASS, ConsolidatePanel, DestinationStep } from "~/components/dashboard/consolidate-panel";
 import { MobileTotal } from "~/components/dashboard/mobile-total";
+import { ModeSwitch } from "~/components/dashboard/mode-switch";
+import { PaymentPanel } from "~/components/dashboard/payment-panel";
 import { SelectionBar } from "~/components/dashboard/selection-bar";
 import { selectionText } from "~/components/dashboard/selection-card";
 import { sumTokens } from "~/components/dashboard/token-sum";
@@ -12,6 +14,7 @@ import { Button } from "~/components/ui/button";
 import { useDashboardForm, useOnRunEnd } from "~/context/run-provider";
 import { type SafesStatus, useConsolidationForm, withSelection } from "~/hooks/use-consolidation-form";
 import { useIsMobile } from "~/hooks/use-is-mobile";
+import { usePaymentForm, usePaymentMode } from "~/hooks/use-payment-form";
 import { useWalletTokens } from "~/hooks/use-wallet-tokens";
 import { type AccountsMap, accountFor } from "~/lib/accounts";
 import { getTokenId } from "~/lib/tokens";
@@ -80,8 +83,14 @@ export function WalletTable({
       }),
     [updateForm],
   );
-  // Part of the form too, so that it is right after "Back", also when the Safes turn up after the page.
-  const activeTab: WalletTab = showSafesTab && form.isFromSafes ? "safes" : "addresses";
+  // Consolidate or send an exact amount; both forms are kept when switching.
+  const [mode, setMode] = usePaymentMode();
+  // Part of the form too, so that it is right after "Back", also when the Safes turn up after the page. A payment only
+  // comes from the person's own wallets, never from a Safe.
+  const activeTab: WalletTab = showSafesTab && form.isFromSafes && mode !== "payment" ? "safes" : "addresses";
+  const isPayment = mode === "payment";
+  // On mobile, the list is out of the way of the payment form until a token is to be added.
+  const [isPaymentListOpen, setIsPaymentListOpen] = React.useState(false);
   // On mobile, the destination comes after the tokens, on the same page.
   const [step, setStep] = React.useState<"tokens" | "destination">("tokens");
   const tokensScroll = React.useRef(0);
@@ -132,8 +141,23 @@ export function WalletTable({
   const changeSelection: OnChangeFn<RowSelectionState> = (updater) =>
     setStoredSelection((stored) => functionalUpdate(updater, selectionWithin(tokens, stored)));
   const consolidation = useConsolidationForm({ tokens, rowSelection, accounts, safesStatus, usdOf });
+  const payment = usePaymentForm({ tokens: walletTokens, connected: addresses, accounts, usdOf, isActive: isPayment });
+  // In a payment, the ticked cards are the tokens it uses. Ticking one adds it in place of the most expensive one the
+  // app picked; unticking takes it out.
+  const paymentSelection = React.useMemo(
+    () => toRowSelection([...payment.pick.amounts.entries()].filter(([, amount]) => amount > 0n).map(([id]) => id)),
+    [payment.pick],
+  );
+  const changePaymentSelection: OnChangeFn<RowSelectionState> = (updater) => {
+    const next = functionalUpdate(updater, paymentSelection);
+    for (const token of tokens) {
+      const id = getTokenId(token);
+      if (!!next[id] !== !!paymentSelection[id]) payment.toggle(id);
+    }
+  };
   const renderField = (token: TokenAmount) => {
     const id = getTokenId(token);
+    if (isPayment) return null;
     if (!rowSelection[id]) return null;
     return (
       <AmountField
@@ -145,8 +169,30 @@ export function WalletTable({
     );
   };
   const isInvalid = (token: TokenAmount) =>
-    !!rowSelection[getTokenId(token)] && !!consolidation.amountError(getTokenId(token));
-  const showsDestination = isMobile && step === "destination" && selected.length > 0;
+    !isPayment && !!rowSelection[getTokenId(token)] && !!consolidation.amountError(getTokenId(token));
+  const showsDestination = isMobile && !isPayment && step === "destination" && selected.length > 0;
+  const isListHidden = showsDestination || (isMobile && isPayment && !isPaymentListOpen && !payment.isShort);
+  const modeSwitch = (
+    <ModeSwitch
+      mode={mode}
+      onChange={(next) => {
+        setStep("tokens");
+        setMode(next);
+      }}
+      isPaymentDisabled={activeTab === "safes"}
+    />
+  );
+  const paymentPanel = (
+    <PaymentPanel
+      form={payment}
+      tokens={tokens}
+      isMobile={isMobile}
+      onAddToken={() => {
+        setIsPaymentListOpen(true);
+        requestAnimationFrame(() => listRef.current?.focus());
+      }}
+    />
+  );
   const toDestination = () => {
     tokensScroll.current = window.scrollY;
     setStep("destination");
@@ -174,35 +220,36 @@ export function WalletTable({
 
   const zerionApiKeyMissing = !import.meta.env.VITE_ZERION_API_KEY;
 
-  const walletTabs = showTabs ? (
-    <div
-      role="tablist"
-      aria-label="Wallet kind"
-      className="inline-flex rounded-md border border-border p-0.5 bg-muted/40"
-    >
-      {(
-        [
-          ["addresses", "Addresses"],
-          ["safes", "Safes"],
-        ] as const
-      ).map(([tab, label]) => (
-        <button
-          key={tab}
-          type="button"
-          role="tab"
-          aria-selected={activeTab === tab}
-          onClick={() => switchTab(tab)}
-          className={
-            activeTab === tab
-              ? "rounded px-3 py-1 text-sm font-medium bg-background shadow-sm"
-              : "rounded px-3 py-1 text-sm text-muted-foreground hover:text-foreground"
-          }
-        >
-          {label}
-        </button>
-      ))}
-    </div>
-  ) : null;
+  const walletTabs =
+    showTabs && !isPayment ? (
+      <div
+        role="tablist"
+        aria-label="Wallet kind"
+        className="inline-flex rounded-md border border-border p-0.5 bg-muted/40"
+      >
+        {(
+          [
+            ["addresses", "Addresses"],
+            ["safes", "Safes"],
+          ] as const
+        ).map(([tab, label]) => (
+          <button
+            key={tab}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab}
+            onClick={() => switchTab(tab)}
+            className={
+              activeTab === tab
+                ? "rounded px-3 py-1 text-sm font-medium bg-background shadow-sm"
+                : "rounded px-3 py-1 text-sm text-muted-foreground hover:text-foreground"
+            }
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    ) : null;
 
   const balanceProps = {
     tokens,
@@ -235,33 +282,49 @@ export function WalletTable({
       {tokens.length > 0 || isLoading ? (
         // Below the sidebar, room for the support button.
         <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-6 max-md:gap-2 md:pb-14 lg:grid-cols-[minmax(0,1fr)_368px]">
+          {isMobile && isPayment && (
+            <div className="min-w-0 space-y-4">
+              <MobileTotal {...balanceProps} />
+              {modeSwitch}
+              {paymentPanel}
+            </div>
+          )}
           {/* Hidden, not gone, during the destination step: search, filters and the list are as they were. */}
-          <div hidden={showsDestination} className="min-w-0 space-y-2">
-            {isMobile && <MobileTotal {...balanceProps} />}
+          <div hidden={isListHidden} className="min-w-0 space-y-2">
+            {isMobile && !isPayment && (
+              <>
+                <MobileTotal {...balanceProps} />
+                <div className="pb-2">{modeSwitch}</div>
+              </>
+            )}
             <DataTable
               ref={listRef}
               filterScope={activeTab}
               data={tokens}
               usdOf={usdOf}
               isPricePending={isPricePending}
-              rowSelection={rowSelection}
-              onRowSelectionChange={changeSelection}
+              rowSelection={isPayment ? paymentSelection : rowSelection}
+              onRowSelectionChange={isPayment ? changePaymentSelection : changeSelection}
               toolbarStart={walletTabs}
+              // In a payment, a card is ticked to replace one token: a whole page at once makes no sense.
+              canSelectPage={!isPayment}
               renderField={renderField}
               isInvalid={isInvalid}
             />
           </div>
           {!isMobile && (
             // Beside the list it stays in place below the site header. On a low screen it scrolls by itself, with the
-            // scrollbar in the page margin, so that the cards keep their width. The room below them is for the support
-            // button.
-            <div className="max-lg:order-first lg:sticky lg:top-[89px] lg:-mr-4 lg:max-h-[calc(100dvh-105px)] lg:overflow-y-auto lg:[scrollbar-width:thin]">
-              <div className="lg:w-[368px] lg:pb-14">
+            // scrollbar in the page margin, so that the cards keep their width. It ends 56 px above the bottom of the
+            // screen: that room is for the support button, and nothing scrolls under it below the sticky Review bar.
+            <div className="max-lg:order-first lg:sticky lg:top-[89px] lg:-mr-4 lg:max-h-[calc(100dvh-161px)] lg:overflow-y-auto lg:[scrollbar-width:thin]">
+              <div className="lg:w-[368px]">
                 <BalanceSidebar
                   {...balanceProps}
                   selected={selected}
                   onClear={clearSelection}
                   action={selected.length === 0 && nothingSelected}
+                  modeSwitch={modeSwitch}
+                  panel={isPayment ? paymentPanel : undefined}
                 >
                   {selected.length > 0 ? <ConsolidatePanel form={consolidation} accounts={accounts} /> : undefined}
                 </BalanceSidebar>
@@ -269,7 +332,7 @@ export function WalletTable({
             </div>
           )}
           {showsDestination && <DestinationStep form={consolidation} accounts={accounts} onBack={toTokens} />}
-          {isMobile && !showsDestination && selected.length > 0 && (
+          {isMobile && !isPayment && !showsDestination && selected.length > 0 && (
             <SelectionBar
               count={selected.length}
               sum={sumTokens(consolidation.planned, { usdOf, isPricePending })}
