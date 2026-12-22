@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { Alert, AlertTitle } from "~/components/ui/alert";
 import { useActiveRun } from "~/context/run-provider";
+import { SAFES_ENABLED } from "~/data/features";
 import { runScope } from "~/lib/run-scope";
 import type { ConsolidationState } from "~/lib/types";
 import { cn, formatAddress } from "~/lib/utils";
@@ -52,7 +53,8 @@ export const safeHistory = (safe: string) => `${safePage(safe)}&tab=history`;
 /** Where a run was made, where the person goes back to, and the History it is in. */
 export function homeOf(state: ConsolidationState | null): { to: string; name: string; back: string; history: string } {
   const scope = state && runScope(state);
-  if (scope?.kind === "safe") {
+  // With Safes off, a Safe has no page of its own.
+  if (SAFES_ENABLED && scope?.kind === "safe") {
     return { to: safePage(scope.safe), name: "This Safe", back: "Back to this Safe", history: safeHistory(scope.safe) };
   }
   return { to: "/dashboard", name: "Dashboard", back: "Back to dashboard", history: "/history" };

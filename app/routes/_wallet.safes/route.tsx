@@ -3,6 +3,7 @@ import { useMemo, useRef, useState } from "react";
 import { CheckAgain } from "~/components/safes/check-again";
 import { FoundSafes } from "~/components/safes/found-safes";
 import { SafeCard } from "~/components/safes/safe-card";
+import { SafesOnly } from "~/components/safes/safes-only";
 import { ConnectWallet } from "~/components/site/connect-wallet";
 import { SeaMain, SeaPage, seaTitle } from "~/components/site/sea-page";
 import { Button } from "~/components/ui/button";
@@ -29,6 +30,14 @@ export function meta() {
 const INCOMPLETE = "Some networks didn't answer.";
 
 export default function Safes() {
+  return (
+    <SafesOnly>
+      <SafesPage />
+    </SafesOnly>
+  );
+}
+
+function SafesPage() {
   const connected = useConnectedAddresses();
   if (connected.length === 0) {
     return (

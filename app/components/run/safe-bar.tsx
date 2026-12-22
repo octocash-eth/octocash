@@ -2,6 +2,7 @@ import { ChevronLeft, ShieldCheck } from "lucide-react";
 import { Link } from "react-router";
 import { AddressDisplayAvatar, AddressDisplayRoot } from "~/components/address";
 import { ChainIcons } from "~/components/chain/chain-icons";
+import { SAFES_ENABLED } from "~/data/features";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { accountFor, type SafeChainDeployment, toAccountsMap } from "~/lib/accounts";
 import { runScope } from "~/lib/run-scope";
@@ -44,13 +45,15 @@ export function SafeBar({ address, networks, tab, isPageTitle = false }: SafeBar
       className="border-b border-safe-strong bg-safe px-4 pt-2.5 pb-4 text-violet-500 max-md:pt-1 max-md:pb-3.5 [--ring:var(--color-violet-500)]"
     >
       <div className="mx-auto w-full max-w-7xl">
-        <Link
-          to="/safes"
-          className="-ml-1 inline-flex h-8 items-center max-md:h-11 gap-1 text-sm font-medium hover:underline"
-        >
-          <ChevronLeft aria-hidden className="size-[18px]" />
-          All Safes
-        </Link>
+        {SAFES_ENABLED && (
+          <Link
+            to="/safes"
+            className="-ml-1 inline-flex h-8 items-center max-md:h-11 gap-1 text-sm font-medium hover:underline"
+          >
+            <ChevronLeft aria-hidden className="size-[18px]" />
+            All Safes
+          </Link>
+        )}
         <div className="flex flex-wrap items-center gap-x-5 gap-y-3.5">
           <div className="flex min-w-0 flex-[1_1_260px] items-center gap-5 max-md:gap-3.5">
             <AddressDisplayRoot address={address} className="shrink-0">
@@ -71,14 +74,16 @@ export function SafeBar({ address, networks, tab, isPageTitle = false }: SafeBar
               </div>
             </div>
           </div>
-          <nav aria-label="In this Safe" className="flex gap-1 rounded-full bg-safe-strong p-1 max-md:w-full">
-            <Tab to={page} isActive={tab === "tokens"}>
-              Tokens
-            </Tab>
-            <Tab to={`${page}&tab=history`} isActive={tab === "history"}>
-              History
-            </Tab>
-          </nav>
+          {SAFES_ENABLED && (
+            <nav aria-label="In this Safe" className="flex gap-1 rounded-full bg-safe-strong p-1 max-md:w-full">
+              <Tab to={page} isActive={tab === "tokens"}>
+                Tokens
+              </Tab>
+              <Tab to={`${page}&tab=history`} isActive={tab === "history"}>
+                History
+              </Tab>
+            </nav>
+          )}
         </div>
       </div>
     </section>

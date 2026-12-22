@@ -58,6 +58,16 @@ vi.mock("~/utils/meta", () => ({
   ]),
 }));
 
+const flags = vi.hoisted(() => ({ safes: true }));
+vi.mock("~/data/features", () => ({
+  get SAFES_ENABLED() {
+    return flags.safes;
+  },
+}));
+beforeEach(() => {
+  flags.safes = true;
+});
+
 const KEY = "octocash:consolidations";
 
 /** Viewport: `matchMedia` answers for the app's only query, "at least 768 px wide". */
@@ -804,4 +814,15 @@ describe("runs that wait in a Safe", () => {
     expect(readSafeInfo).not.toHaveBeenCalled();
     expect(getSafeTx).not.toHaveBeenCalled();
   });
+});
+
+test("with Safes off, the runs of a Safe are in the main History, so that they can be finished", async () => {
+  flags.safes = false;
+  const { user } = show({ ...waitingRun(), id: "of-safe" }, consolidation({ id: "of-wallets" }));
+  expect(cards()).toHaveLength(2);
+  const dialog = await askToClear(user);
+  expect(dialog).not.toHaveTextContent("The runs of your Safes stay.");
+  expect(dialog).toHaveTextContent("wait in a Safe.");
+  await user.click(within(dialog).getByRole("button", { name: "Clear all" }));
+  await waitFor(() => expect(storedIds()).toEqual([]));
 });

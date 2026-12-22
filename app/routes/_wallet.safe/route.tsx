@@ -6,6 +6,7 @@ import { RunsHistory } from "~/components/history/runs-history";
 import { SafeBar, type SafeOnChain } from "~/components/run/safe-bar";
 import { CheckAgain } from "~/components/safes/check-again";
 import { CANT_SIGN, CHECKING, COULDNT_CHECK } from "~/components/safes/safe-text";
+import { SafesOnly } from "~/components/safes/safes-only";
 import { ConnectWallet } from "~/components/site/connect-wallet";
 import { SeaMain, SeaPage } from "~/components/site/sea-page";
 import { useIsHydrated } from "~/hooks/use-is-hydrated";
@@ -34,6 +35,14 @@ function useAddedSafe(param: string | null, enabledSafes: readonly Address[]): A
 }
 
 export default function SafePage() {
+  return (
+    <SafesOnly>
+      <PageOfSafe />
+    </SafesOnly>
+  );
+}
+
+function PageOfSafe() {
   const [searchParams] = useSearchParams();
   const isHydrated = useIsHydrated();
   const spendable = useSpendableAccounts();

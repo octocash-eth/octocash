@@ -3,6 +3,16 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { SiteHeader } from "./site-header";
 
+const flags = vi.hoisted(() => ({ safes: true }));
+vi.mock("~/data/features", () => ({
+  get SAFES_ENABLED() {
+    return flags.safes;
+  },
+}));
+beforeEach(() => {
+  flags.safes = true;
+});
+
 // Mock react-router
 const mockUseLocation = vi.fn();
 const mockLink = vi.fn(
@@ -274,6 +284,19 @@ describe("SiteHeader", () => {
       mockUseLocation.mockReturnValue({ pathname });
       render(<SiteHeader />);
       expect(current()).toEqual(active);
+    });
+
+    test("with Safes off the menu doesn't have them", async () => {
+      flags.safes = false;
+      mockUseLocation.mockReturnValue({ pathname: "/dashboard" });
+      render(<SiteHeader />);
+      await userEvent.setup().click(screen.getByLabelText("Toggle menu"));
+      const items = [
+        ["Dashboard", "/dashboard"],
+        ["History", "/history"],
+      ];
+      expect(itemsIn("Main navigation")).toEqual(items);
+      expect(itemsIn("Mobile navigation")).toEqual(items);
     });
 
     test("on the run page of a Safe's run it is Safes", () => {

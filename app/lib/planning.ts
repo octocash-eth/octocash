@@ -1,5 +1,6 @@
 import { type Address, formatUnits, getAddress, isAddressEqual, zeroAddress } from "viem";
 import { gnosis, mainnet } from "viem/chains";
+import { SAFES_ENABLED } from "~/data/features";
 import { RAILGUN_SUPPORTED_CHAINS } from "~/data/railgun";
 import { SETTLER_ROUTE_CHAINS } from "~/data/settler";
 import { chains, transports } from "~/data/supported-chains";
@@ -59,6 +60,7 @@ import {
 import { groupTokensByChainAndWallet } from "./tokens";
 import type { DestinationToken, RouteEnding, RouteStepData, TokenAmount, TransactionStep } from "./types";
 import { isUnroutableTokenError } from "./unroutable";
+import { formatAddress } from "./utils";
 
 const SUPPORTED_CHAINS = Object.keys(chains).map(Number);
 
@@ -552,9 +554,9 @@ async function assertAccountUsableOnChain(
   const is7702 = hasCode && code.toLowerCase().startsWith(EIP7702_DELEGATION_PREFIX);
   if (hasCode && !is7702) {
     throw new Error(
-      `PlanningError: Smart-account wallets must be detected before use. ${address} is a contract on ${chainName}. ` +
-        `If this is a Gnosis Safe, connect one of its owners and enable it from the Safe accounts panel; ` +
-        `if it's a smart wallet, reconnect it so it can be detected.`,
+      `PlanningError: We don't know the wallet ${formatAddress(address)} on ${chainName}. ` +
+        (SAFES_ENABLED ? "If it's a Safe you can sign for, add it on the Safes page. " : "") +
+        "If it's a smart wallet, connect it again.",
     );
   }
 }

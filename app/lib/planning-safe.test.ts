@@ -380,7 +380,7 @@ describe("planConsolidation with a Safe source", () => {
 
     await expect(
       planConsolidation(sourceTokens, destinationToken, [WALLET, CONTRACT], undefined, undefined),
-    ).rejects.toThrow(/Smart-account wallets must be detected before use.*Safe accounts panel/s);
+    ).rejects.toThrow(/We don't know the wallet.*Safes page/s);
   });
 });
 

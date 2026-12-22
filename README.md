@@ -33,6 +33,12 @@ Octocash is a simple app that gathers your crypto scattered across multiple chai
 bun run dev
 ```
 
+Safes are hidden by default. To show them, set this for `dev` and for `build`:
+
+```bash
+VITE_SAFES=true
+```
+
 ## Production
 
 ```bash

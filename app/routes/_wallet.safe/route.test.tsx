@@ -120,6 +120,16 @@ beforeEach(() => {
 });
 afterEach(() => onlineManager.setOnline(true));
 
+const flags = vi.hoisted(() => ({ safes: true }));
+vi.mock("~/data/features", () => ({
+  get SAFES_ENABLED() {
+    return flags.safes;
+  },
+}));
+beforeEach(() => {
+  flags.safes = true;
+});
+
 const save = (...safes: string[]) => localStorage.setItem(KEY, JSON.stringify(safes.map((safe) => safe.toLowerCase())));
 
 function show(path: string, extra?: React.ReactNode) {
@@ -297,4 +307,18 @@ test("'This Safe' can be found by typing it", async () => {
   await user.click(summary().getByRole("button", { name: /^Send to/ }));
   await user.type(await screen.findByPlaceholderText("Another address, ENS or 0zk"), "this safe");
   expect(within(screen.getByRole("listbox")).getByText("This Safe")).toBeInTheDocument();
+});
+
+test("with Safes off, the page of a Safe leads to the dashboard, which doesn't offer it; it stays saved", async () => {
+  flags.safes = false;
+  save(SAFE);
+  const user = show(`/safe?address=${SAFE}`);
+  expect(await screen.findByRole("heading", { name: "Dashboard" })).toBeInTheDocument();
+  await waitFor(() => expect(boxes()).toHaveLength(1));
+  await user.click(screen.getByRole("checkbox", { name: /^Select USDC on Base/ }));
+  await user.click(summary().getByRole("button", { name: /^Send to/ }));
+  expect(await screen.findAllByRole("option")).not.toHaveLength(0);
+  expect(document.body.textContent).not.toMatch(/Safe/);
+  expect(getSafeInfo).not.toHaveBeenCalled();
+  expect(JSON.parse(localStorage.getItem(KEY) ?? "")).toEqual([SAFE.toLowerCase()]);
 });

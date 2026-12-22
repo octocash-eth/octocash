@@ -3,6 +3,7 @@ import { lazy, Suspense, useId, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { ThemeToggle } from "~/components/theme";
 import { Button, buttonVariants } from "~/components/ui/button";
+import { SAFES_ENABLED } from "~/data/features";
 import { SITE_NAME } from "~/data/site";
 import { cn } from "~/lib/utils";
 import { NavAnchor } from "./nav-anchor";
@@ -118,7 +119,7 @@ function Links({
 export function SiteHeader({ isInSafe = false }: { isInSafe?: boolean }) {
   const location = useLocation();
   const isAppPage = APP_PAGES.test(location.pathname);
-  const NAV = isAppPage ? APP_NAV : HOME_NAV;
+  const NAV = isAppPage ? APP_NAV.filter(({ to }) => SAFES_ENABLED || to !== "/safes") : HOME_NAV;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const mobileMenuId = useId();
 

@@ -20,6 +20,7 @@ import {
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { useActiveRun } from "~/context/run-provider";
+import { SAFES_ENABLED } from "~/data/features";
 import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
 import { useHistoryEntries } from "~/hooks/use-history-entries";
 import { useLookedUpEntries } from "~/hooks/use-looked-up";
@@ -39,6 +40,11 @@ function scopeKeyOf(state: ConsolidationState): string {
   }
 }
 
+/** With Safes off, a run of a Safe has no other place where it can be found and finished. */
+function isOwn(state: ConsolidationState, scope: RunScope): boolean {
+  return (!SAFES_ENABLED && scope.kind === "accounts") || scopeKeyOf(state) === scopeKey(scope);
+}
+
 interface RunsHistoryProps {
   /** The main History has the runs of the accounts; a Safe only its own. */
   scope: RunScope;
@@ -52,8 +58,7 @@ export function RunsHistory({ scope, headingLevel: Heading }: RunsHistoryProps) 
   const activeId = useActiveRun()?.id;
   const title = useRef<HTMLHeadingElement>(null);
   const all = useHistoryEntries();
-  const key = scopeKey(scope);
-  const own = useMemo(() => all.filter((entry) => scopeKeyOf(entry.state) === key), [all, key]);
+  const own = useMemo(() => all.filter((entry) => isOwn(entry.state, scope)), [all, scope]);
   const entries = useLookedUpEntries(own);
   // Only what this list shows is deleted. A record that can't be read at all is the main History's.
   const otherIds = useMemo(
@@ -66,7 +71,9 @@ export function RunsHistory({ scope, headingLevel: Heading }: RunsHistoryProps) 
         .map(({ id }) => id),
     [consolidations, entries, scope.kind],
   );
-  const request = scope.kind === "safe" ? (safeTodos(entries).get(key)?.request ?? null) : null;
+  // Runs of Safes are only in the main History with Safes off.
+  const requests = [...safeTodos(entries).values()].map(({ request }) => request);
+  const request = requests.includes("waits") ? "waits" : requests.includes("maybe") ? "maybe" : null;
   const isSafe = scope.kind === "safe";
 
   return (
@@ -200,7 +207,7 @@ function HistoryMenu({ entries, isSafe, request, activeId, clearAll, title }: Hi
             <DialogDescription>
               {isSafe
                 ? "This will permanently delete the runs of this Safe saved in this browser. This can't be undone."
-                : "This will permanently delete the runs of your wallets saved in this browser. The runs of your Safes stay. This can't be undone."}
+                : `This will permanently delete the runs of your wallets saved in this browser. ${SAFES_ENABLED ? "The runs of your Safes stay. " : ""}This can't be undone.`}
             </DialogDescription>
           </DialogHeader>
           {unfinished > 0 && !refusal && (
@@ -213,7 +220,7 @@ function HistoryMenu({ entries, isSafe, request, activeId, clearAll, title }: Hi
           {isRunning && <p className="text-sm">The run in progress stays.</p>}
           {request && !refusal && (
             <p className="text-sm">
-              {request === "waits" ? "A request still waits in this Safe." : "A request may still wait in this Safe."}{" "}
+              {`A request ${request === "waits" ? "still waits" : "may still wait"} in ${isSafe ? "this" : "a"} Safe.`}{" "}
               Deleting the run doesn't take it out of the Safe. Reject it there if it shouldn't go through.
             </p>
           )}

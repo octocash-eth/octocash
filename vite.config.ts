@@ -23,6 +23,8 @@ export default defineConfig({
       {
         test: {
           name: "unit",
+          // Off by default in the app. The tests of what is hidden then turn it off themselves.
+          env: { VITE_SAFES: "true" },
           environment: "jsdom",
           globals: true,
           setupFiles: ["./test/setup.ts"],

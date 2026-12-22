@@ -1,4 +1,5 @@
 import useLocalStorageState from "use-local-storage-state";
+import { SAFES_ENABLED } from "~/data/features";
 
 const STORAGE_KEY = "octocash:enabled-safes";
 
@@ -12,7 +13,13 @@ export function storedSafesNow(): string[] | null {
   }
 }
 
-/** The Safes the person turned on, lowercase, as stored. Every user of it sees a change at once. */
+const NONE: string[] = [];
+
+/**
+ * The Safes the person turned on, lowercase, as stored. Every user of it sees a change at once. With Safes off there
+ * are none, and what is stored stays for when they are on again.
+ */
 export function useEnabledSafes() {
-  return useLocalStorageState<string[]>(STORAGE_KEY, { defaultValue: [] });
+  const [stored, ...rest] = useLocalStorageState<string[]>(STORAGE_KEY, { defaultValue: [] });
+  return [SAFES_ENABLED ? stored : NONE, ...rest] as const;
 }
