@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router";
@@ -263,9 +263,23 @@ function text(element: Element | null) {
 const heading = () => screen.getByRole("heading", { level: 1 });
 const button = (name: string | RegExp) => screen.getByRole("button", { name });
 const noButton = (name: string | RegExp) => expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+/** What an (i) says. It is closed again after that. */
+const about = (subject: string) => {
+  const icon = button(`About ${subject}`);
+  fireEvent.click(icon);
+  const said = text(screen.getByRole("dialog", { name: `About ${subject}` }));
+  fireEvent.click(icon);
+  return said;
+};
+/** All but those that open the fees and what they are. */
+const buttons = () =>
+  screen.queryAllByRole("button").filter(({ textContent }) => textContent && textContent !== "Fees and price changes");
 const region = (name: string | RegExp) => screen.getByRole("region", { name });
-/** The value next to a label in the summary. */
-const line = (label: string) => text(within(region("Summary")).getByText(label).nextElementSibling);
+/** The value next to a label or a heading in the summary. */
+const line = (label: string) => {
+  const labels = within(region("Summary")).getAllByText(label);
+  return text(labels.map((label) => label.closest("dt, h2")).find((label) => label)?.nextElementSibling ?? null);
+};
 const steps = () => within(screen.getByRole("list", { name: "Steps" })).getAllByRole("listitem");
 
 beforeEach(() => {
@@ -308,7 +322,16 @@ describe("review", () => {
     ]);
     expect(screen.getByText("Your wallet will ask you to confirm each transaction.")).toBeInTheDocument();
 
-    expect(screen.getAllByRole("button")).toHaveLength(1);
+    // Where the difference comes from is open at once, and can be closed.
+    expect(text(region("Summary"))).toMatch(/Swap ETH and bridge from Arbitrum One · 0\.2%.*-\$6\.67/);
+    expect(screen.queryByText(/Compared with market/)).not.toBeInTheDocument();
+    await userEvent.click(button("About fees and price changes"));
+    expect(screen.getByText(/Compared with market/)).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await userEvent.click(button("Fees and price changes"));
+    expect(screen.queryByText(/Swap ETH and bridge from Arbitrum One ·/)).not.toBeInTheDocument();
+
+    expect(buttons()).toHaveLength(1);
     await userEvent.click(button("Consolidate tokens"));
     expect(run.actions.start).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/dashboard");
@@ -339,11 +362,38 @@ describe("review", () => {
     expect(within(region("The external wallet receives")).getByText(EXTERNAL)).toBeInTheDocument();
   });
 
+  test("of many tokens the first four show, and those with something to say, until the person asks for all", async () => {
+    const tokens = Array.from({ length: 9 }, (_, i) =>
+      usdcBase(i + 1, { token: `0x${String(i + 1).padStart(40, "0")}`, symbol: `T${i + 1}` }),
+    );
+    // The plan takes in all but the eighth.
+    const plan = [
+      makeStep({
+        id: "s",
+        type: "swap",
+        status: "pending",
+        inputTokens: tokens.filter((_, i) => i !== 7) as [TokenAmount, ...TokenAmount[]],
+        outputToken: usdcBase(37),
+      }),
+    ];
+    show(draft({ sourceTokens: tokens, plan }));
+    const symbols = () =>
+      within(region("You use"))
+        .getAllByRole("listitem")
+        .map((item) => text(item).match(/T\d/)?.[0]);
+    expect(symbols()).toEqual(["T1", "T2", "T3", "T4", "T8"]);
+    await userEvent.click(button("Show all 9 tokens"));
+    expect(symbols()).toHaveLength(9);
+    await userEvent.click(button("Show fewer"));
+    expect(symbols()).toHaveLength(5);
+  });
+
   test("a price that isn't known leaves out the lines that need it", () => {
     live.prices = { [priceKey(eth)]: 4781.18 };
     show(draft());
     const summary = within(region("Summary"));
-    for (const label of ["You use", "Fees and price changes", "Network fees"])
+    expect(line("You use")).toBe("");
+    for (const label of ["Fees and price changes", "Network fees"])
       expect(summary.queryByText(label)).not.toBeInTheDocument();
     expect(line("You receive")).toBe("~5,269.75 USDC");
     expect(document.body.textContent).not.toMatch(/NaN|undefined/);
@@ -411,11 +461,11 @@ describe("review", () => {
     const { update } = show(draft({ plan }));
     const card = () => text(within(region(/^You use/)).getAllByRole("listitem")[0]);
     expect(card()).toContain("0.80 ETH");
-    expect(card()).toContain("0.0421 ETH kept for network fees");
+    expect(about("network fees in ETH")).toBe("0.0421 ETH kept for network fees");
     expect(card()).toContain("$3,824.94");
     expect(line("You use")).toBe("$5,075.13");
     update({ phase: "done", state: makeRun({ status: "completed", plan: plan.map(succeeded) }) });
-    expect(card()).toContain("0.0421 ETH kept for network fees");
+    expect(about("network fees in ETH")).toBe("0.0421 ETH kept for network fees");
     expect(screen.queryByText(/stayed in this wallet/)).not.toBeInTheDocument();
     expect(screen.queryByText("Not moved")).not.toBeInTheDocument();
     expect(screen.getByText("Everything arrived")).toBeInTheDocument();
@@ -449,11 +499,12 @@ describe("review", () => {
       "Maximum deposit 0.000025 ETH",
       "Shortfall 0.000019 ETH",
       "Expected 0.00002 ETH",
-      "minimum deposit",
       "Estimated provider cost",
       "Estimated network fee 0.000004 ETH",
     ])
       expect(details).toContain(field);
+    fireEvent.click(button("About the deposit"));
+    expect(screen.getByText(/minimum deposit/)).toBeInTheDocument();
   });
   test("a gas top-up paid from a selected coin says which chain it was for", () => {
     const plan = [
@@ -469,9 +520,7 @@ describe("review", () => {
       ...PLAN,
     ];
     show(draft({ plan }));
-    const card = text(within(region(/^You use/)).getAllByRole("listitem")[1]);
-    expect(card).toContain("5 USDC used for network fees on Arbitrum One");
-    expect(card).not.toContain("kept for network fees");
+    expect(about("network fees in USDC")).toBe("5 USDC used for network fees on Arbitrum One");
   });
 
   test("another run that is going on is linked, and nothing can be started", () => {
@@ -514,7 +563,7 @@ describe("running", () => {
     expect(heading()).toHaveTextContent("Consolidating $5,276.42");
     expect(screen.getByText("Octo is carrying your tokens across.")).toBeInTheDocument();
     expect(screen.getByText("You can leave this page. Keep Octocash open until it's done.")).toBeInTheDocument();
-    expect(within(region("Summary")).getByRole("heading")).toHaveTextContent("Waiting for attestation");
+    expect(within(region("Summary")).getAllByRole("heading")[0]).toHaveTextContent("Waiting for attestation");
     // Where the summary is far down, it is on top as well. Read aloud it is only once more, in the announcement.
     const onTop = screen.getByTestId("run-phase");
     expect(onTop).toHaveTextContent("Waiting for attestation");
@@ -531,7 +580,7 @@ describe("running", () => {
     expect(text(wait)).toContain("Waiting for Circle attestation…");
     expect(wait).toHaveAttribute("aria-current", "step");
     expect(text(claim)).toContain("Claim 4,019.56 USDC on Base");
-    expect(screen.queryAllByRole("button")).toHaveLength(0);
+    expect(buttons()).toHaveLength(0);
   });
 
   test("uses the prices from the start, not the ones of now", () => {
@@ -552,7 +601,7 @@ describe("running", () => {
     expect(heading()).toHaveTextContent("Consolidating $5,276.42");
     expect(screen.getByText(/This is running in another tab/)).toBeInTheDocument();
     expect(text(steps()[0])).toContain("Swapped");
-    expect(screen.queryAllByRole("button")).toHaveLength(0);
+    expect(buttons()).toHaveLength(0);
     expect(screen.queryByText(/You can leave this page/)).not.toBeInTheDocument();
   });
 
@@ -1320,7 +1369,6 @@ describe("payments", () => {
     expect(text(receives)).toContain("2,000.00 USDC");
     expect(within(receives).getByText("External")).toBeInTheDocument();
     expect(within(receives).getByText(EXTERNAL)).toBeInTheDocument();
-    expect(text(region("You keep"))).toMatch(/~6\.75 USDC.*Base.*0x1234\.\.7890/);
 
     expect(line("You use")).toBe("$2,006.80");
     expect(line("Fees and price changes")).toBe("-$0.05");
@@ -1333,7 +1381,7 @@ describe("payments", () => {
       ),
     ).toBeInTheDocument();
 
-    expect(screen.getAllByRole("button")).toHaveLength(1);
+    expect(buttons()).toHaveLength(1);
     await userEvent.click(button("Send 2,000.00 USDC"));
     expect(run.actions.start).toHaveBeenCalledTimes(1);
   });
@@ -1506,7 +1554,6 @@ describe("payments", () => {
     expect(line("Stayed in 0x1234..7890")).toBe("6.75 USDC");
     expect(line("They received")).toBe("2,000.00 USDC");
     expect(text(region("They received"))).toContain("2,000.00 USDC");
-    expect(text(region("You kept"))).toContain("6.75 USDC");
     expect(text(steps().at(-1) ?? null)).toContain(`Sent 2,000.00 USDC to ${TO}`);
 
     const user = userEvent.setup();
@@ -1808,7 +1855,6 @@ describe("a run from a Safe", () => {
       show(safeDraft(safePayment(null, null)));
       expect(screen.getByRole("heading", { name: "2 of 3 owners must sign, once" })).toBeInTheDocument();
       expect(screen.getByText("You sign first, then you get a link to send to the others.")).toBeInTheDocument();
-      expect(region("Stays in this Safe")).toBeInTheDocument();
       expect(line("Stays in this Safe")).toBe("~8.00 USDC");
       expect(
         screen.getByText(

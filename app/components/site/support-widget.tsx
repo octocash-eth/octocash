@@ -321,6 +321,8 @@ export function SupportWidget() {
         data-support-trigger
         className={cn(
           "pointer-events-auto fixed bottom-(--support-bottom) right-4 z-[100] shadow-lg max-md:size-12 max-md:rounded-full max-md:p-0",
+          // The main button of a run is on the right.
+          "lg:[body:has([data-slot=run-layout])_&]:right-auto lg:[body:has([data-slot=run-layout])_&]:left-4",
           "max-md:[body:has([data-slot=selection-bar])_&]:shadow-none",
           // Hide the floating trigger while the manual-claim modal is open so
           // it doesn't sit on top of the dialog's dimmed overlay.
@@ -346,7 +348,7 @@ export function SupportWidget() {
           aria-modal="false"
           aria-labelledby={headingId}
           id={panelId}
-          className="pointer-events-auto fixed bottom-[calc(var(--support-bottom)+4rem)] right-4 z-[101] w-[22rem] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-border bg-popover text-popover-foreground shadow-2xl"
+          className="pointer-events-auto fixed bottom-[calc(var(--support-bottom)+4rem)] right-4 z-[101] w-[22rem] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-border bg-popover text-popover-foreground shadow-2xl lg:[body:has([data-slot=run-layout])_&]:right-auto lg:[body:has([data-slot=run-layout])_&]:left-4"
         >
           <div className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2.5">
             <div className="flex min-w-0 flex-1 items-center gap-1.5">

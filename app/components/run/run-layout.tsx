@@ -8,27 +8,35 @@ import type { ConsolidationState } from "~/lib/types";
 import { cn, formatAddress } from "~/lib/utils";
 
 /**
- * The amounts and steps, with the summary beside them, or below them when there is no room. On mobile the support
- * button floats on the right, so the values keep clear of it, unless a bar at the bottom holds that button.
+ * What needs attention and the steps, with the summary beside them. When there is no room the summary goes between
+ * them. On mobile the support button floats on the right, so the values keep clear of it, unless a bar at the bottom
+ * holds that button.
  */
 export function RunLayout({
   children,
+  steps,
   aside,
   hasBottomBar = false,
 }: {
-  children: ReactNode;
+  /** What needs attention, above everything else. */
+  children?: ReactNode;
+  steps?: ReactNode;
   aside: ReactNode;
   hasBottomBar?: boolean;
 }) {
   return (
     <div
+      data-slot="run-layout"
       className={cn(
         "grid grid-cols-[minmax(0,1fr)] items-start gap-6 lg:grid-cols-[minmax(0,1fr)_368px]",
         !hasBottomBar && "max-md:pr-10",
       )}
     >
-      <div className="space-y-6">{children}</div>
-      <aside aria-label="Summary and next step" className="space-y-4">
+      <div className="contents lg:block lg:min-w-0 lg:space-y-6">
+        {children}
+        {steps && <div className="min-w-0 max-lg:order-2">{steps}</div>}
+      </div>
+      <aside aria-label="Summary and next step" className="space-y-4 max-lg:order-1">
         {aside}
       </aside>
     </div>

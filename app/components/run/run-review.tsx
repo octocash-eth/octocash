@@ -10,7 +10,6 @@ import { runScope } from "~/lib/run-scope";
 import { receiverTitle } from "~/lib/run-totals";
 import { signatureNeeds } from "~/lib/safe-rounds";
 import { type ConsolidationState, ERROR_CODES } from "~/lib/types";
-import { RunAmounts } from "./run-amounts";
 import { homeOf, Obstacles, RunLayout } from "./run-layout";
 import { PlannedTooLittle, paymentText } from "./run-payment";
 import { feePayersText, SignaturesNeeded } from "./run-signatures";
@@ -52,9 +51,10 @@ export function RunReview({ view, state, otherRun, onStart, onReplan, onRaise = 
   return (
     <RunLayout
       hasBottomBar={hasPlan}
+      steps={hasPlan && <RunSteps state={state} />}
       aside={
         hasPlan ? (
-          <RunSummary state={state} tense="will">
+          <RunSummary state={state} tense="will" isReview>
             {needs.length > 0 && <SignaturesNeeded state={state} needs={needs} />}
             <ActionBar>
               {/* Below, the summary itself is off the screen. */}
@@ -92,27 +92,7 @@ export function RunReview({ view, state, otherRun, onStart, onReplan, onRaise = 
             {needs.length > 0 && <p className="mt-2 text-[13px] text-muted-foreground">{feePayersText(state)}</p>}
           </RunSummary>
         ) : (
-          <div className="space-y-3 rounded-xl border border-border bg-card px-5 py-4 text-card-foreground">
-            <Obstacles
-              history={homeOf(state).history}
-              otherRun={otherRun}
-              missingSigners={[]}
-              startError={startError}
-            />
-            {view.phase === "plan-error" && isPayment && planMissing ? (
-              <PlannedTooLittle state={state} missing={planMissing} onRaise={onRaise} />
-            ) : view.phase === "plan-error" ? (
-              <PlanError
-                error={planError}
-                onRetry={onReplan}
-                // Only what an outside service caused can pass by itself.
-                autoRetry={createTransactionError(new Error(planError)).code === ERROR_CODES.EXTERNAL_API_ERROR}
-                attemptNumber={view.attemptCount}
-              />
-            ) : (
-              <PlanningLoader phase={view.planningPhase} />
-            )}
-          </div>
+          <RunSummary state={state} tense="will" isPlanning isReview />
         )
       }
     >
@@ -127,8 +107,24 @@ export function RunReview({ view, state, otherRun, onStart, onReplan, onRaise = 
           </AlertDescription>
         </Alert>
       )}
-      <RunAmounts state={state} tense="will" isPlanning={!hasPlan} isReview />
-      {hasPlan && <RunSteps state={state} />}
+      {!hasPlan && (
+        <div className="space-y-3 rounded-xl border border-border bg-card px-5 py-4 text-card-foreground">
+          <Obstacles history={homeOf(state).history} otherRun={otherRun} missingSigners={[]} startError={startError} />
+          {view.phase === "plan-error" && isPayment && planMissing ? (
+            <PlannedTooLittle state={state} missing={planMissing} onRaise={onRaise} />
+          ) : view.phase === "plan-error" ? (
+            <PlanError
+              error={planError}
+              onRetry={onReplan}
+              // Only what an outside service caused can pass by itself.
+              autoRetry={createTransactionError(new Error(planError)).code === ERROR_CODES.EXTERNAL_API_ERROR}
+              attemptNumber={view.attemptCount}
+            />
+          ) : (
+            <PlanningLoader phase={view.planningPhase} />
+          )}
+        </div>
+      )}
     </RunLayout>
   );
 }

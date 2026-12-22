@@ -5,7 +5,7 @@ import { type Address, zeroAddress } from "viem";
 import { describe, expect, test } from "vitest";
 import { moneyPlace, runOutcome } from "./run-outcome";
 import { priceKey } from "./run-record";
-import { runTotals, type StepWord, stepWords, tokenText, usdValue } from "./run-totals";
+import { costLabel, runTotals, type StepWord, stepCosts, stepWords, tokenText, usdValue } from "./run-totals";
 import { approvedHashSignature } from "./safe";
 import { chainNameOf } from "./step-progress";
 import {
@@ -902,4 +902,53 @@ test("an already funded wallet charges no top-up deposit or network fee", () => 
   const row = runOutcome(state).steps.get("gas");
   expect(row?.paysGas).toBe(false);
   expect(row?.step.inputTokens[0].amount).toBe(0n);
+});
+
+describe("what each step costs", () => {
+  const costs = (state: ConsolidationState) =>
+    stepCosts(state).map(({ step, usd, share }) => [
+      step?.id,
+      Number(usd.toFixed(4)),
+      share && Number(share.toFixed(4)),
+    ]);
+  const plan = [
+    step("swap", { inputTokens: [weth(1)], outputToken: usdc(ARB, 1980) }),
+    step("bridge", {
+      type: "bridge",
+      inputTokens: [usdc(ARB, 1980, { provenance: "swap" })],
+      outputToken: usdc(BASE, 1979.8),
+    }),
+    step("claim", {
+      type: "claim",
+      inputTokens: [usdc(BASE, 1979.8, { provenance: "bridge" })],
+      outputToken: usdc(BASE, 1979.8),
+    }),
+  ];
+  const run = (over: Partial<ConsolidationState> = {}) =>
+    makeState({ sourceTokens: [weth(1)], destinationToken: usdc(BASE, 0), plan, prices: ALL_PRICES, ...over });
+
+  test("adds up to the fees and price changes, without the steps that cost nothing", () => {
+    expect(costs(run())).toEqual([
+      ["swap", 20, 0.01],
+      ["bridge", 0.2, 0.0001],
+    ]);
+    expect(runTotals(run()).feesAndPriceUsd).toBeCloseTo(20.2, 6);
+    expect(plan.map(costLabel)).toEqual([
+      "Swap WETH on Arbitrum One",
+      "Bridge from Arbitrum One to Base",
+      "Claim on Base",
+    ]);
+  });
+
+  test("what can't be told per step is one line, and without any price there is none", () => {
+    // Half the claim is lost, and what the bridge takes in has no price: only the claim can be told.
+    const { [priceKey({ chainId: ARB, token: USDC_ARB })]: _, ...withoutArb } = ALL_PRICES;
+    const cut = [...plan.slice(0, 2), { ...plan[2], outputToken: usdc(BASE, 1970) }];
+    expect(costs(run({ plan: cut, prices: withoutArb }))).toEqual([
+      ["claim", 9.8, 0.0049],
+      [undefined, 20.2, undefined],
+    ]);
+    expect(costs(run({ prices: withoutArb }))).toEqual([]);
+    expect(costs(run({ prices: {} }))).toEqual([]);
+  });
 });

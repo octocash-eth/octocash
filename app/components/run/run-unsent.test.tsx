@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { parse, stringify } from "superjson";
 import { makeToken, WALLET } from "test/test-helpers";
@@ -679,6 +679,7 @@ describe("native coin that is kept back", () => {
     expect(totals.feesAndPriceUsd).toBeCloseTo(0);
     const text = showResult(done);
     expect(text).not.toMatch(/network fees/i);
+    expect(screen.queryByRole("button", { name: /About network fees/ })).not.toBeInTheDocument();
   });
 
   test("its only step reverted and was skipped: that did spend gas", async () => {
@@ -687,7 +688,9 @@ describe("native coin that is kept back", () => {
     const done = await execute(withSkip(await execute(native())));
     expect(runTotals(done).notMovedUsd).toBeCloseTo(1800);
     expect(runTotals(done).networkFeesUsd).toBeCloseTo(0.02);
-    expect(showResult(done)).toContain("0.1 ETH kept for network fees");
+    showResult(done);
+    fireEvent.click(screen.getByRole("button", { name: "About network fees in ETH" }));
+    expect(screen.getByText("0.1 ETH kept for network fees")).toBeInTheDocument();
   });
 });
 
@@ -749,7 +752,7 @@ describe("an unsure gas top-up", () => {
     const text = showResult(done);
     expect(text).toContain("At least 95.00 USDC");
     expect(text).not.toContain("Fees and price changes");
-    expect(text).not.toContain("used for network fees");
+    expect(screen.queryByRole("button", { name: /About network fees/ })).not.toBeInTheDocument();
     expect(text).toContain("We can't tell if 5 USDC was sent");
   });
 });

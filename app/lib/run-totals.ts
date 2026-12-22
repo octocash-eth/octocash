@@ -2,7 +2,7 @@ import { formatUnits, zeroAddress } from "viem";
 import { runOutcome, type StepOutcome } from "./run-outcome";
 import { priceKey, WAIT_STEPS } from "./run-record";
 import { runScope } from "./run-scope";
-import { consolidateTokenAmounts, formatAdaptiveAmount } from "./tokens";
+import { consolidateTokenAmounts, formatAdaptiveAmount, getChainName } from "./tokens";
 import type { ConsolidationState, TokenAmount, TransactionStep } from "./types";
 
 /** In USD, with the prices saved in the state. Undefined when a needed price is missing, or when it isn't certain. */
@@ -122,6 +122,35 @@ export function runTotals(state: ConsolidationState): RunTotals {
   };
 }
 
+/** What one step gives less than it takes in, at market prices. */
+export interface StepCost {
+  /** Null for what no step explains, such as a step whose tokens have no price. */
+  step: TransactionStep | null;
+  usd: number;
+  /** Of what went into the step. */
+  share?: number;
+}
+
+/** {@link RunTotals.feesAndPriceUsd}, divided over the steps. Less than a cent is left out. Empty when it can't be told. */
+export function stepCosts(state: ConsolidationState): StepCost[] {
+  const { feesAndPriceUsd } = runTotals(state);
+  if (feesAndPriceUsd === undefined) return [];
+  const costs: StepCost[] = [];
+  let rest = feesAndPriceUsd;
+  for (const { fate, step, areInputsKnown, isOutputKnown } of runOutcome(state).steps.values()) {
+    if ((fate !== "done" && fate !== "open") || !areInputsKnown || !isOutputKnown) continue;
+    if (WAIT_STEPS.has(step.type) || step.type === "transfer" || step.type === "gas-topup") continue;
+    const takes = sum(step.inputTokens.map((token) => usdValue(state, token)));
+    const gives = usdValue(state, step.outputToken);
+    if (takes === undefined || gives === undefined || takes <= 0) continue;
+    const usd = takes - gives;
+    rest -= usd;
+    if (Math.abs(usd) >= 0.005) costs.push({ step, usd, share: usd / takes });
+  }
+  if (costs.length === 0) return [];
+  return Math.abs(rest) >= 0.005 ? [...costs, { step: null, usd: rest }] : costs;
+}
+
 // ---------------------------------------------------------------------------
 // What a step does, in words
 // ---------------------------------------------------------------------------
@@ -231,6 +260,20 @@ export function stepWords(
     default:
       return { what: [verb], where: here };
   }
+}
+
+/** A step as a line of a sum: "Swap GNO on Gnosis". */
+export function costLabel(step: TransactionStep): string {
+  const from = getChainName(step.chainId);
+  const symbols = [...new Set(step.inputTokens.map(({ symbol }) => symbol ?? "tokens"))];
+  const tokens = symbols.length > 3 ? `${symbols.length} tokens` : symbols.join(" + ");
+  if (step.type === "swap" || step.type === "route") {
+    return step.route?.ending?.kind === "burn" ? `Swap ${tokens} and bridge from ${from}` : `Swap ${tokens} on ${from}`;
+  }
+  if (step.type === "bridge" || step.type === "gnosis-bridge")
+    return `Bridge from ${from} to ${getChainName(step.outputToken.chainId)}`;
+  if (step.type === "shield") return "Shield into Railgun";
+  return `${VERBS[step.type]?.[0] ?? "Transaction"} on ${from}`;
 }
 
 /** What is going on now, in a few words: the step that executes, else the next one is being prepared. */

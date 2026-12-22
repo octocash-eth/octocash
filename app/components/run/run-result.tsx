@@ -8,7 +8,6 @@ import { tokenText } from "~/lib/run-totals";
 import { consolidateTokenAmounts, getChainName } from "~/lib/tokens";
 import type { ConsolidationState } from "~/lib/types";
 import { formatAddress } from "~/lib/utils";
-import { RunAmounts } from "./run-amounts";
 import { homeOf, RunLayout } from "./run-layout";
 import { CopyTransactionLink, paidBeforeText, paymentLink, paymentResultTitle } from "./run-payment";
 import { RunSteps } from "./run-steps";
@@ -78,7 +77,7 @@ function noticeOf(state: ConsolidationState, leftover: Leftover): { about: keyof
       const from = getChainName(leftover.fromChainId);
       return {
         about: "stopped",
-        text: `${amount} left ${from} but wasn't claimed on ${chain}. To claim it, open support at the bottom right and choose "Claim a stuck cross-chain transfer".`,
+        text: `${amount} left ${from} but wasn't claimed on ${chain}. To claim it, open support at the bottom of the screen and choose "Claim a stuck cross-chain transfer".`,
       };
     }
     case "arriving":
@@ -174,6 +173,7 @@ export function RunResult({ state }: { state: ConsolidationState }) {
 
   return (
     <RunLayout
+      steps={<RunSteps state={state} />}
       aside={
         <RunSummary
           state={state}
@@ -251,8 +251,6 @@ export function RunResult({ state }: { state: ConsolidationState }) {
           </AlertDescription>
         </Alert>
       )}
-      <RunAmounts state={state} tense="did" />
-      <RunSteps state={state} />
     </RunLayout>
   );
 }

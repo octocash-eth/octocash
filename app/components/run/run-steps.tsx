@@ -13,6 +13,7 @@ import {
 import { type ComponentType, Fragment, type ReactNode, useEffect, useState } from "react";
 import { ChainIcon } from "~/components/chain/chain-icon";
 import { TokenIcon } from "~/components/token";
+import { InfoTip } from "~/components/ui/info-tip";
 import { useFormatFiat } from "~/context/currency-provider";
 import { safeAppQueueUrl } from "~/data/safe-contracts";
 import { supportedChains } from "~/data/supported-chains";
@@ -78,14 +79,28 @@ export function RunSteps({ state, liveProgress, isStopped = false, wait = null, 
   const { steps } = runOutcome(state);
   const hasStarted = state.status !== "ready" || state.plan.some((step) => step.status !== "pending");
   return (
-    <section aria-label="Steps" className="min-w-0">
-      <Heading className="mb-2 text-sm font-semibold">Steps</Heading>
+    <section
+      aria-label="Steps"
+      className={cn(
+        "min-w-0",
+        !isInCard && "overflow-hidden rounded-xl border border-border bg-card pt-4 pb-1 text-card-foreground",
+      )}
+    >
+      <Heading className={cn("text-sm font-semibold", isInCard ? "mb-2" : "mb-1 px-3.5")}>Steps</Heading>
       {state.plan.length === 0 ? (
-        <p className="rounded-lg border border-border bg-card px-3.5 py-3 text-sm text-muted-foreground">
+        <p
+          className={cn(
+            "px-3.5 py-3 text-sm text-muted-foreground",
+            isInCard && "rounded-lg border border-border bg-card",
+          )}
+        >
           Nothing to do: your tokens are already there.
         </p>
       ) : (
-        <ol aria-label="Steps" className="overflow-hidden rounded-lg border border-border bg-card py-1 text-sm">
+        <ol
+          aria-label="Steps"
+          className={cn("text-sm", isInCard && "overflow-hidden rounded-lg border border-border bg-card py-1")}
+        >
           {[...steps.values()].map((outcome, index) => (
             <StepRow
               key={outcome.step.id}
@@ -369,12 +384,16 @@ export function GasDepositDetails({ step }: { step: TransactionStep }) {
       <p>
         Maximum deposit {sent(funding.maxDepositWei)} from {formatAddress(source.walletAddress)} on{" "}
         {getChainName(step.chainId)}
+        {funding.minimumApplied && (
+          <InfoTip about="the deposit" className="ml-1.5 align-[-2px]">
+            The service has a minimum deposit. The extra gas stays in the receiving wallet.
+          </InfoTip>
+        )}
       </p>
       <p>
         Shortfall {amount(dest.amountWei)} · Expected {amount(funding.expectedWei)} at {formatAddress(dest.address)} on{" "}
         {getChainName(dest.chainId)}
       </p>
-      {funding.minimumApplied && <p>The service has a minimum deposit. The extra gas stays in the receiving wallet.</p>}
       <p>
         {step.estimatedGas && <>Estimated network fee {sent(step.estimatedGas.gasCostWei)}</>}
         {!local && <> · Estimated provider cost {fiat(funding.estimatedProviderCostUsd, 4)} (included)</>}

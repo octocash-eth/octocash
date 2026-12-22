@@ -17,7 +17,6 @@ import { mayOutliveNumber } from "~/lib/settle-proposal";
 import { getChainName } from "~/lib/tokens";
 import { type ConsolidationState, ERROR_CODES, type TransactionError } from "~/lib/types";
 import { formatAddress } from "~/lib/utils";
-import { RunAmounts } from "./run-amounts";
 import { homeOf, InfoCard, Obstacles, RunLayout, withHistoryLink } from "./run-layout";
 import {
   PaidBeforeChoices,
@@ -48,6 +47,7 @@ export function RunProgress({ state, liveProgress, isElsewhere = false }: RunPro
   );
   return (
     <RunLayout
+      steps={<RunSteps state={state} liveProgress={liveProgress} />}
       aside={
         <>
           <RunSummary
@@ -63,7 +63,7 @@ export function RunProgress({ state, liveProgress, isElsewhere = false }: RunPro
         </>
       }
     >
-      {/* Below the desktop layout the summary is at the bottom. Screen readers get the phase from the announcement. */}
+      {/* Without room for the sidebar, the phase is on top. Screen readers get the phase from the announcement. */}
       <p
         aria-hidden="true"
         data-testid="run-phase"
@@ -71,8 +71,6 @@ export function RunProgress({ state, liveProgress, isElsewhere = false }: RunPro
       >
         {phase}
       </p>
-      <RunAmounts state={state} tense="will" />
-      <RunSteps state={state} liveProgress={liveProgress} />
     </RunLayout>
   );
 }
@@ -239,6 +237,7 @@ export function RunPaused({
     const own = error && said === "own-text" ? errorHere(error, true, false, homeOf(state).history) : null;
     return (
       <RunLayout
+        steps={<RunSteps state={state} isStopped wait={wait} />}
         aside={
           <>
             <RunSummary state={state} tense="will" heading={<WaitPhase wait={wait} />} />
@@ -270,8 +269,6 @@ export function RunPaused({
           onSkip={onSkip}
           payment={payment}
         />
-        <RunAmounts state={state} tense="will" />
-        <RunSteps state={state} isStopped wait={wait} />
       </RunLayout>
     );
   }
@@ -471,10 +468,8 @@ export function RunPaused({
             </InfoCard>
           </>
         }
-      >
-        <RunAmounts state={state} tense="will" />
-        <RunSteps state={state} isStopped />
-      </RunLayout>
+        steps={<RunSteps state={state} isStopped />}
+      />
     </div>
   );
 }
