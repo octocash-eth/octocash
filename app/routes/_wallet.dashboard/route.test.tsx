@@ -22,6 +22,8 @@ vi.mock("react-router", () => ({
 // Mock components
 vi.mock("~/components/site", () => ({
   SiteHeader: () => <header data-testid="site-header">Site Header</header>,
+}));
+vi.mock("~/components/site/gated-connect-button", () => ({
   GatedConnectButton: () => (
     <button data-testid="gated-connect-button" type="button">
       Connect Wallet

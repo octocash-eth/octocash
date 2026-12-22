@@ -1,5 +1,5 @@
 import { ChainIcon } from "~/components/chain/chain-icon";
-import { GatedConnectButton } from "~/components/site";
+import { GatedConnectButton } from "~/components/site/gated-connect-button";
 import { supportedChains } from "~/data/supported-chains";
 
 interface ConnectWalletProps {

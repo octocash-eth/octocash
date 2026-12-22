@@ -88,8 +88,8 @@ vi.mock("~/lib/safe", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/lib/safe")>()),
   readSafeInfo: vi.fn(),
 }));
-vi.mock("~/components/site", () => ({
-  SiteHeader: () => <header />,
+vi.mock("~/components/site", () => ({ SiteHeader: () => <header /> }));
+vi.mock("~/components/site/gated-connect-button", () => ({
   GatedConnectButton: () => <button type="button">Connect Wallet</button>,
 }));
 

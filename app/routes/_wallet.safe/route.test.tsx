@@ -52,7 +52,8 @@ vi.mock("wagmi", async (importOriginal) => ({
 }));
 vi.mock("~/hooks/use-token", () => ({ useToken: () => ({ data: undefined }) }));
 vi.mock("~/hooks/use-consolidation-records", async (importOriginal) => importOriginal());
-vi.mock("~/components/site", () => ({ SiteHeader: () => <header />, GatedConnectButton: () => null }));
+vi.mock("~/components/site", () => ({ SiteHeader: () => <header /> }));
+vi.mock("~/components/site/gated-connect-button", () => ({ GatedConnectButton: () => null }));
 
 const KEY = "octocash:enabled-safes";
 const SAFE = getAddress(RECORD_SAFE.toLowerCase());
