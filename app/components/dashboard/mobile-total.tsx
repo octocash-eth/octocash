@@ -13,6 +13,8 @@ interface MobileTotalProps extends TokenPricing {
   isRefreshing: boolean;
   onRefresh: () => void;
   isSafe?: boolean;
+  /** Only one wallet is shown, so there is nothing to compare by wallet. */
+  isOneWallet?: boolean;
 }
 
 /** The total on mobile, with the pies one tap away. */
@@ -24,6 +26,7 @@ export function MobileTotal({
   isRefreshing,
   onRefresh,
   isSafe,
+  isOneWallet = isSafe,
 }: MobileTotalProps) {
   const [isOpen, setIsOpen] = useState(false);
   const breakdownId = useId();
@@ -53,7 +56,7 @@ export function MobileTotal({
       )}
       {hasBreakdown && isOpen && (
         <div id={breakdownId} className="mt-1.5 rounded-xl border bg-card px-4 [&_section:first-child]:border-t-0">
-          <Breakdown tokens={tokens} usdOf={usdOf} isLoading={isLoading} isOneWallet={isSafe} />
+          <Breakdown tokens={tokens} usdOf={usdOf} isLoading={isLoading} isOneWallet={isOneWallet} />
         </div>
       )}
     </div>

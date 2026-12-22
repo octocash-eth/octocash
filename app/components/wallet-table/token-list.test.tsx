@@ -173,6 +173,29 @@ describe("token list", () => {
   });
 
   describe("card", () => {
+    test("a click on a selected card keeps it selected; only the checkbox deselects", async () => {
+      hold("AAA");
+      const { user } = await renderTable();
+      const checkbox = () => card("AAA").querySelector("[role=checkbox]") as HTMLElement;
+      await user.click(card("AAA"));
+      expect(checkbox()).toBeChecked();
+      await user.click(card("AAA"));
+      expect(checkbox()).toBeChecked();
+      await user.click(checkbox());
+      expect(checkbox()).not.toBeChecked();
+    });
+
+    test("a click on the wallet opens it on the explorer of its network, and doesn't select the card", async () => {
+      hold("USDC", { price: 1 });
+      const { user } = await renderTable();
+      const link = within(card("USDC")).getByRole("link");
+      expect(link).toHaveAttribute("href", `https://etherscan.io/address/${W1}`);
+      expect(link).toHaveAttribute("target", "_blank");
+      link.addEventListener("click", (event) => event.preventDefault());
+      await user.click(link);
+      expect(isSelected("USDC")).toBe(false);
+    });
+
     test("a click on the card selects it, a click on the menu doesn't", async () => {
       hold("USDC", { price: 1 });
       const { user } = await renderTable();
@@ -188,7 +211,7 @@ describe("token list", () => {
       expect(isSelected("USDC")).toBe(true);
       // The symbol, not the one in the amount field that the selected card shows now.
       await user.click(screen.getAllByText("USDC")[0]);
-      expect(isSelected("USDC")).toBe(false);
+      expect(isSelected("USDC")).toBe(true);
     });
 
     test("the checkbox toggles the card once", async () => {
@@ -212,7 +235,9 @@ describe("token list", () => {
       await user.keyboard(" ");
       expect(isSelected("USDC")).toBe(false);
 
-      // The checkbox and the menu are the card's only tab stops.
+      // The checkbox, the link to the wallet and the menu are the card's only tab stops.
+      await user.tab();
+      expect(screen.getByRole("link", { name: /^0x1111\.\.1111 on the block explorer/ })).toHaveFocus();
       await user.tab();
       expect(screen.getByRole("button", { name: /^Actions for USDC/ })).toHaveFocus();
       await user.keyboard("{Enter}");

@@ -1,5 +1,5 @@
 import type { OnChangeFn, RowSelectionState } from "@tanstack/react-table";
-import { useTable } from "@tanstack/react-table";
+import { functionalUpdate, useTable } from "@tanstack/react-table";
 import { Coins, Link, Wallet } from "lucide-react";
 import * as React from "react";
 import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
@@ -131,8 +131,11 @@ export function DataTable({
 
   // A card that is unticked can go to a place that is not shown yet. Focus that was in it stays with the list.
   const hadFocus = React.useRef(false);
+  const [picked, setPicked] = React.useState<ReadonlySet<string>>(new Set());
   const changeSelection: OnChangeFn<RowSelectionState> = (updater) => {
     hadFocus.current = ref.current?.contains(document.activeElement) ?? false;
+    const next = functionalUpdate(updater, rowSelection);
+    setPicked(new Set(Object.keys(next).filter((id) => next[id] && !rowSelection[id])));
     onRowSelectionChange(updater);
   };
   React.useEffect(() => {
@@ -214,6 +217,7 @@ export function DataTable({
           {(shownCount > 0 || ticked.length > 0) && (
             <TokenList
               ticked={ticked}
+              picked={picked}
               others={others}
               listKey={JSON.stringify([table.state.columnFilters, order])}
               usdOf={usdOf}

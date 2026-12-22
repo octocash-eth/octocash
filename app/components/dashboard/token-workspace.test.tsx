@@ -161,7 +161,7 @@ function setViewport(kind: "desktop" | "mobile") {
   });
 }
 
-function renderTable(props: { accounts?: AccountsMap } = {}) {
+function renderTable(props: { accounts?: AccountsMap; addresses?: readonly Address[] } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } });
   render(
     <QueryClientProvider client={client}>
@@ -569,4 +569,27 @@ describe("filters, focus and announcements", () => {
     for (let i = 0; i < 50; i++) fireEvent.click(screen.getAllByRole("checkbox", { name: /^Select / })[i]);
     expect(announced()).toEqual(["50 tokens selected (maximum)"]);
   }, 20_000);
+});
+
+describe("By wallet", () => {
+  const titles = () => screen.getAllByRole("heading", { name: /^By / }).map((title) => title.textContent);
+
+  test.each(["desktop", "mobile"] as const)("on %s, only with more than one wallet", async (viewport) => {
+    setViewport(viewport);
+    hold("USDC", { amount: 300 });
+    const open = async () => {
+      if (viewport === "mobile") await userEvent.click(await screen.findByRole("button", { name: "Show breakdown" }));
+      await screen.findByRole("img", { name: /^By token: USD-like/ });
+    };
+    renderTable({ addresses: [W1] });
+    await open();
+    expect(titles()).toEqual(["By token", "By chain"]);
+    cleanup();
+    forgetTabRuns();
+
+    // Also when only one of them has tokens.
+    renderTable();
+    await open();
+    expect(titles()).toEqual(["By token", "By wallet", "By chain"]);
+  });
 });

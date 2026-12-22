@@ -152,6 +152,27 @@ export function formatFiat(amount: number, currency = "USD", decimals?: number):
   }
 }
 
+/** How a field shows this currency: the sign to put before the number, if it has one, and its decimals. */
+export function fiatFormat(currency: string): { sign: string | null; decimals: number } {
+  const code = currency.toUpperCase();
+  const cryptoDecimals = CRYPTO_ASSET_DECIMALS[code];
+  if (cryptoDecimals !== undefined) return { sign: null, decimals: cryptoDecimals };
+  try {
+    const format = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: code,
+      currencyDisplay: "narrowSymbol",
+    });
+    const sign = format.formatToParts(0).find(({ type }) => type === "currency")?.value;
+    return {
+      sign: sign && sign !== code ? sign : null,
+      decimals: format.resolvedOptions().maximumFractionDigits ?? 2,
+    };
+  } catch {
+    return { sign: null, decimals: 2 };
+  }
+}
+
 /**
  * Backwards-compatible USD-only wrapper around {@link formatFiat}. New code
  * should prefer `formatFiat` (or the React-side `useFormatFiat()` hook), but

@@ -28,6 +28,15 @@ test("sorts by value and shares add up to 1", () => {
   expect(slices.reduce((a, s) => a + s.share, 0)).toBeCloseTo(1);
 });
 
+test("tokens of other types go last, whatever they are worth", () => {
+  const slices = buildBreakdown(
+    [tok({ symbol: "GNO", usd: 90 }), tok({ symbol: "USDC", usd: 5 }), tok({ symbol: "ETH", usd: 20 })],
+    usdOf,
+    "type",
+  );
+  expect(slices.map((s) => s.key)).toEqual(["ETH-like", "USD-like", "Other"]);
+});
+
 test("chain slices are keyed by chain id", () => {
   const slices = buildBreakdown([tok({ chainId: 10, usd: 5 }), tok({ chainId: 999999, usd: 1 })], usdOf, "chain");
   expect(slices.map((s) => s.key)).toEqual(["10", "999999"]);

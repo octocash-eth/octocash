@@ -24,6 +24,8 @@ interface BalanceSidebarProps extends TokenPricing {
   panel?: ReactNode;
   /** It is the money of one Safe. */
   isSafe?: boolean;
+  /** Only one wallet is shown, so there is nothing to compare by wallet. */
+  isOneWallet?: boolean;
 }
 
 export function BalanceSidebar({
@@ -40,6 +42,7 @@ export function BalanceSidebar({
   modeSwitch,
   panel,
   isSafe,
+  isOneWallet = isSafe,
 }: BalanceSidebarProps) {
   const total = sumTokens(tokens, { usdOf, isPricePending });
 
@@ -73,7 +76,7 @@ export function BalanceSidebar({
       {children === undefined && panel === undefined && (isLoading || total.usd > 0) && (
         <div className="rounded-xl border bg-card px-5 pt-3.5 pb-1.5 text-card-foreground">
           <h2 className="mb-3 font-semibold">Breakdown</h2>
-          <Breakdown tokens={tokens} usdOf={usdOf} isLoading={isLoading} isOneWallet={isSafe} />
+          <Breakdown tokens={tokens} usdOf={usdOf} isLoading={isLoading} isOneWallet={isOneWallet} />
         </div>
       )}
     </aside>

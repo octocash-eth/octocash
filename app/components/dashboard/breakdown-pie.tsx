@@ -10,7 +10,7 @@ import { type BreakdownBy, type BreakdownSlice, formatShare } from "~/lib/breakd
 import { getChainName, getTokenIconUrl } from "~/lib/tokens";
 import { formatAddress } from "~/lib/utils";
 
-export const PIE_TITLES: Record<BreakdownBy, string> = { type: "By type", wallet: "By wallet", chain: "By chain" };
+export const PIE_TITLES: Record<BreakdownBy, string> = { type: "By token", wallet: "By wallet", chain: "By chain" };
 
 /** A well-known token stands for each type. "Other" has no icon. */
 const TYPE_ICONS: Record<string, string> = {

@@ -1,6 +1,6 @@
 import { MoreHorizontal } from "lucide-react";
 import type { ReactNode } from "react";
-import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
+import { AddressLink } from "~/components/address/address-link";
 import { TokenDisplayAmount, TokenDisplayIcon, TokenDisplayRoot, TokenDisplaySymbol } from "~/components/token";
 import { Checkbox } from "~/components/ui/checkbox";
 import { Skeleton } from "~/components/ui/skeleton";
@@ -19,7 +19,7 @@ interface TokenRowCardProps {
   pricePending: boolean;
   /** False once the selection limit is reached; the card can then only be deselected. */
   canSelectMore: boolean;
-  /** On the page of a Safe: the card says the token's name instead of its wallet, which is the same for all. */
+  /** On the page of a Safe: the card leaves out its wallet, which is the same for all. */
   isSafe?: boolean;
   /** Shown under the card's main line, and in it from md on, before the value. Clicks in it don't select the card. */
   children?: ReactNode;
@@ -29,7 +29,8 @@ interface TokenRowCardProps {
 
 /**
  * One token in one wallet. The checkbox is the control for keyboards and screen readers; for the mouse, a click
- * anywhere on the card outside its other controls does the same.
+ * anywhere on the card outside its other controls selects it too. Only the checkbox deselects: a click beside the amount
+ * field would lose what was entered.
  */
 export function TokenRowCard({
   row,
@@ -63,10 +64,11 @@ export function TokenRowCard({
         // Ignore the checkbox and the menu. The open menu is in a portal: outside the card in the page, but its
         // clicks still bubble here through React.
         if (!event.currentTarget.contains(target) || target.closest("[data-row-action]")) return;
-        toggle();
+        if (!isSelected) toggle();
       }}
       className={cn(
-        "w-full cursor-pointer rounded-lg border border-border bg-card p-3 text-left text-card-foreground transition-colors hover:border-ring md:py-2.5",
+        "w-full rounded-lg border border-border bg-card p-3 text-left text-card-foreground transition-colors md:py-2.5",
+        !isSelected && "cursor-pointer hover:border-ring",
         "data-[state=selected]:border-primary data-[state=selected]:bg-card-selected",
         "data-[invalid]:border-destructive! data-[invalid]:hover:border-destructive!",
         // From md on, the content under the main line moves into it: the wrappers step aside and the card lines up
@@ -98,42 +100,54 @@ export function TokenRowCard({
             <ChainIcon chain={chainName} className="absolute -right-0.5 -bottom-0.5 size-4 ring-2 ring-card" />
           </div>
 
-          <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-baseline gap-1.5">
-              <TokenDisplaySymbol data-slot="token-symbol" className="font-semibold" />
-              <span className="shrink-[999] truncate text-xs text-muted-foreground">{chainName}</span>
+          {/* On a phone the network and wallet go on under the value, up to the amount. */}
+          <div className="min-w-0 flex-1 max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto_auto] md:contents">
+            <div className="min-w-0 flex-1 max-md:contents">
+              <div className="flex min-w-0 items-baseline gap-1.5">
+                <TokenDisplaySymbol data-slot="token-symbol" className="font-semibold" />
+                {token.name && token.name !== token.symbol && (
+                  <span title={token.name} className="shrink-[999] truncate text-xs text-muted-foreground">
+                    {token.name}
+                  </span>
+                )}
+              </div>
+              <div className="flex min-w-0 items-center text-xs leading-5 text-muted-foreground max-md:col-span-2 max-md:row-start-2">
+                <span className="truncate">{chainName}</span>
+                {!isSafe && (
+                  <>
+                    <span aria-hidden className="mx-1">
+                      ·
+                    </span>
+                    {/* Opening the explorer doesn't select the card. */}
+                    <span data-row-action className="shrink-0">
+                      <AddressLink address={token.walletAddress} chainId={token.chainId} avatarClassName="size-3.5" />
+                    </span>
+                  </>
+                )}
+              </div>
             </div>
-            {isSafe ? (
-              <p title={token.name} className="truncate text-xs leading-5 text-muted-foreground">
-                {token.name || token.symbol}
-              </p>
-            ) : (
-              <AddressDisplayRoot
-                address={token.walletAddress}
-                chainId={token.chainId}
-                className="gap-1.5 text-xs leading-5 text-muted-foreground"
-              >
-                <AddressDisplayAvatar className="size-3.5" />
-                <AddressDisplayText />
-              </AddressDisplayRoot>
-            )}
-          </div>
 
-          <div
-            className={cn("shrink-0 text-right whitespace-nowrap tabular-nums md:order-2", children && "md:min-w-24")}
-          >
-            {usd !== undefined ? (
-              <div className="font-semibold">{formatFiat(usd)}</div>
-            ) : pricePending ? (
-              <>
-                <Skeleton className="my-1 ml-auto h-4 w-16" />
-                <span className="sr-only">Loading price</span>
-              </>
-            ) : (
-              <div className="text-sm leading-6 text-muted-foreground">No price</div>
-            )}
-            <div className="text-[13px] leading-5 text-muted-foreground">
-              <TokenDisplayAmount amount={token.amount} />
+            <div
+              className={cn(
+                "shrink-0 text-right whitespace-nowrap tabular-nums max-md:contents md:order-2",
+                children && "md:min-w-24",
+              )}
+            >
+              <div className="max-md:col-span-2 max-md:col-start-2 max-md:row-start-1 max-md:pl-2 max-md:text-right">
+                {usd !== undefined ? (
+                  <div className="font-semibold">{formatFiat(usd)}</div>
+                ) : pricePending ? (
+                  <>
+                    <Skeleton className="my-1 ml-auto h-4 w-16" />
+                    <span className="sr-only">Loading price</span>
+                  </>
+                ) : (
+                  <div className="text-sm leading-6 text-muted-foreground">No price</div>
+                )}
+              </div>
+              <div className="text-[13px] leading-5 text-muted-foreground max-md:col-start-3 max-md:row-start-2 max-md:pl-2 max-md:text-right">
+                <TokenDisplayAmount amount={token.amount} />
+              </div>
             </div>
           </div>
         </TokenDisplayRoot>
@@ -192,7 +206,7 @@ export function TokenRowCardSkeleton({ index }: { index: number }) {
           <Skeleton className={cn("h-2.5", amount)} />
         </div>
       </div>
-      <div className="flex w-7 shrink-0 justify-center text-muted-foreground/50">
+      <div className="flex w-8 shrink-0 justify-center text-muted-foreground/50">
         <MoreHorizontal aria-hidden className="size-4" />
       </div>
     </div>

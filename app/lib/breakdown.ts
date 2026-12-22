@@ -53,9 +53,10 @@ export function buildBreakdown(
   const total = [...totals.values()].reduce((sum, e) => sum + e.usd, 0);
   if (total === 0) return [];
 
+  // The largest first, but what has no type of its own always goes last.
   const sorted = [...totals.entries()]
     .map(([key, e]) => ({ key, usd: e.usd, share: e.usd / total, color: e.color }))
-    .sort((a, b) => b.usd - a.usd);
+    .sort((a, b) => Number(a.key === TYPE_LABELS.other) - Number(b.key === TYPE_LABELS.other) || b.usd - a.usd);
   if (sorted.length <= MAX_SLICES) return sorted;
 
   const shown = sorted.slice(0, MAX_SLICES - 1);

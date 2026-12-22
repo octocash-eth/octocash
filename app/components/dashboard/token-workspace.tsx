@@ -163,6 +163,7 @@ export function TokenWorkspace({
         token={token}
         value={consolidation.amounts[id]}
         error={consolidation.amountError(id)}
+        usdPrice={usdOf({ ...token, amount: 10n ** BigInt(token.decimals) })}
         onChange={(value) => consolidation.setAmount(id, value)}
       />
     );
@@ -228,6 +229,7 @@ export function TokenWorkspace({
     isRefreshing: isRefreshing || isLoading,
     onRefresh: handleRefresh,
     isSafe: safe !== undefined,
+    isOneWallet: addresses.length === 1,
   };
   const canGoOn = consolidation.amountReason === null;
   const nothingSelected = (

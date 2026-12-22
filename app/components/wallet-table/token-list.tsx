@@ -8,9 +8,17 @@ import { TokenRowCard, TokenRowCardSkeleton } from "./token-row-card";
 const INITIAL_VISIBLE = 10;
 const VISIBLE_INCREMENT = 10;
 
+/** The site header stays at the top of the screen, and on mobile the search below it too. */
+function coveredUntil(): number {
+  const bars = document.querySelectorAll("header, [data-slot=token-toolbar]");
+  return Math.max(0, ...[...bars].map((bar) => bar.getBoundingClientRect().bottom));
+}
+
 interface TokenListProps {
   /** The selected tokens. They are together, a little apart from the others. */
   ticked: readonly WalletRow[];
+  /** Those that the person ticked last, not the app: they stand out on their way to the others. */
+  picked: ReadonlySet<string>;
   /** All the others. More of them appear while scrolling. */
   others: readonly WalletRow[];
   /** Changes when the user changes what is listed or its order. */
@@ -28,6 +36,7 @@ interface TokenListProps {
 /** The cards of the ticked tokens, and below them an endless list of the others. */
 export function TokenList({
   ticked,
+  picked,
   others,
   listKey,
   usdOf,
@@ -49,10 +58,9 @@ export function TokenList({
   const rows = [...ticked, ...others.slice(0, visibleCount)];
   const listRef = useMovingRows<HTMLDivElement>(
     rows.map((row) => row.id),
-    ticked
-      .map((row) => row.id)
-      .sort()
-      .join(),
+    ticked.map((row) => row.id),
+    picked,
+    coveredUntil,
   );
   const hasMore = visibleCount < others.length;
 

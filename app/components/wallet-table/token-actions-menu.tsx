@@ -33,7 +33,8 @@ export function TokenActionsMenu({ token, tokenLabel, isSafe = false }: TokenAct
         <Button
           variant="ghost"
           aria-label={`Actions for ${tokenLabel}`}
-          className="h-11 w-7 p-0 text-pink-700 has-[>svg]:px-0 dark:text-pink-400"
+          // A finger needs more room than the circle has.
+          className="relative size-8 rounded-full bg-primary/10 p-0 text-pink-700 after:absolute after:-inset-1.5 hover:bg-primary/25 hover:text-pink-700 has-[>svg]:px-0 data-[state=open]:bg-primary/25 dark:bg-primary/15 dark:text-pink-400 dark:hover:bg-primary/30 dark:data-[state=open]:bg-primary/30"
         >
           <MoreHorizontal />
         </Button>

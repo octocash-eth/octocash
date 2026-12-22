@@ -360,7 +360,7 @@ describe("on the dashboard", () => {
     hold("WETH", 100, 42161);
     hold("USDC", 300, 8453, W2);
     const { user } = await renderDashboard();
-    const before = ["By type", "By wallet", "By chain"].map(pieRows);
+    const before = ["By token", "By wallet", "By chain"].map(pieRows);
     expect(before).toEqual([
       ["USD-like$300.0075%", "ETH-like$100.0025%"],
       ["0x2222..2222$300.0075%", "0x1111..1111$100.0025%"],
@@ -369,7 +369,7 @@ describe("on the dashboard", () => {
 
     await user.type(screen.getByRole("textbox", { name: "Search tokens" }), "usdc");
     expect(screen.getByText("1 of 2 tokens")).toBeInTheDocument();
-    expect(["By type", "By wallet", "By chain"].map(pieRows)).toEqual(before);
+    expect(["By token", "By wallet", "By chain"].map(pieRows)).toEqual(before);
     expect(total()).toBe("$400.00");
   });
 
@@ -413,7 +413,7 @@ describe("on the dashboard", () => {
       ).toHaveTextContent("$300.00");
       expect(screen.getAllByRole("checkbox", { name: /^Select (?!page)/ })).toHaveLength(1);
       expect(screen.queryByRole("heading", { name: "By wallet" })).not.toBeInTheDocument();
-      expect(pieRows("By type")).toEqual(["USD-like$300.00100%"]);
+      expect(pieRows("By token")).toEqual(["USD-like$300.00100%"]);
       expect(pieRows("By chain")).toEqual(["Base$300.00100%"]);
       expect(screen.queryByRole("button", { name: /Wallets/ })).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: /Chains/ })).toBeInTheDocument();
@@ -463,14 +463,14 @@ describe("on the dashboard", () => {
       hold("USDC", 300);
       const { user } = await renderDashboard();
       expect(screen.getByText("Total balance")).toBeInTheDocument();
-      expect(screen.queryByRole("heading", { name: "By type" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "By token" })).not.toBeInTheDocument();
 
       await user.click(screen.getByRole("button", { name: "Show breakdown" }));
-      expect(pieRows("By type")).toEqual(["USD-like$300.00100%"]);
+      expect(pieRows("By token")).toEqual(["USD-like$300.00100%"]);
       const hide = screen.getByRole("button", { name: "Hide breakdown" });
       expect(hide).toHaveAttribute("aria-expanded", "true");
       await user.click(hide);
-      expect(screen.queryByRole("heading", { name: "By type" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "By token" })).not.toBeInTheDocument();
     });
 
     test("the bar appears with the selection and Clear removes it", async () => {
