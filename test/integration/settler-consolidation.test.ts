@@ -25,7 +25,6 @@ import {
   type WalletClient,
   walletActions,
 } from "viem";
-import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { base, mainnet, optimism } from "viem/chains";
 import { afterAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { tokenMessenger } from "../../app/data/cctp-contracts";
@@ -36,6 +35,7 @@ import type { Attestation } from "../../app/lib/cctp";
 import type { PlanArtifacts } from "../../app/lib/gas-estimation";
 import type { ConsolidationState, DestinationToken, TokenAmount, TransactionStep } from "../../app/lib/types";
 import { getTestClients } from "../integration-global-setup";
+import { unusedAddress } from "../settler-fork";
 import { consumeGenerator } from "../test-helpers";
 
 // Verified passing at pinned blocks mainnet 26590316, Optimism 160596295, Base 68004959
@@ -189,9 +189,10 @@ const client = (chainId: number) => {
 const balanceOf = (chainId: number, token: Address, who: Address, blockNumber?: bigint) =>
   client(chainId).readContract({ address: token, abi: erc20Abi, functionName: "balanceOf", args: [who], blockNumber });
 
+let walletSeq = 0;
 /** A fresh EOA (autoImpersonate is on) with gas money on every given chain. */
 async function newWallet(chainIds: number[]): Promise<Address> {
-  const wallet = privateKeyToAccount(generatePrivateKey()).address;
+  const wallet = unusedAddress(`consolidation wallet ${++walletSeq}`);
   for (const chainId of chainIds) await client(chainId).setBalance({ address: wallet, value: parseEther("10") });
   return wallet;
 }

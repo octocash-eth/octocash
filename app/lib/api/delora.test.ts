@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { type Address, parseUnits, zeroAddress } from "viem";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { USDC } from "../../data/token-contracts";

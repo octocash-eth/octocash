@@ -1,3 +1,4 @@
+// @vitest-environment node
 import type { Address } from "viem";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getOwnQuote, SettlerUnavailableError } from "./own-quote";

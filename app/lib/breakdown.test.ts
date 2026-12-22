@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, test } from "vitest";
 import { buildBreakdown, formatShare } from "./breakdown";
 import type { TokenAmount } from "./types";

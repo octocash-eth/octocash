@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeEach, vi, afterEach } from "vitest";
 import type { Address, Account, Chain, HttpTransport, WalletClient } from "viem";
 import type { ConsolidationState, TokenAmount } from "../../app/lib/types";
+import { forgetRuns } from "../forget-runs";
 import { WALLET, consumeGenerator, makeToken } from "../test-helpers";
 
 // Mock dependencies
@@ -51,6 +52,7 @@ describe("Scenario 8: Browser Recovery", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    forgetRuns();
 
     // Create mock wallet client
     mockWalletClient = {
@@ -139,8 +141,15 @@ describe("Scenario 8: Browser Recovery", () => {
       createdAt: Date.now(),
       updatedAt: Date.now(),    };
 
-    // Start execution (simulate completing 2 steps, then browser closes)
-    const { finalValue: partialState } = await consumeGenerator(executeConsolidationPlan(state, mockWalletClient), 2);
+    // The browser closes right after the first step, before the wallet is asked for the next one.
+    let isFirstDone = false;
+    let partialState = state;
+    for await (const next of executeConsolidationPlan(state, mockWalletClient)) {
+      partialState = next;
+      isFirstDone = next.plan[0].status === "success";
+      if (isFirstDone) break;
+    }
+    expect(isFirstDone).toBe(true);
 
     // Simulate browser close and reopen - load state
     const recoveredState: ConsolidationState = parse(stringify(partialState));

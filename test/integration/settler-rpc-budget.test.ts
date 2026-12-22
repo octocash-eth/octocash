@@ -15,7 +15,6 @@ import {
   publicActions,
   walletActions,
 } from "viem";
-import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { base, optimism } from "viem/chains";
 import { afterAll, describe, expect, test, vi } from "vitest";
 import { SWAP_VENUES } from "../../app/data/swap-venues";
@@ -23,6 +22,7 @@ import { USDC } from "../../app/data/token-contracts";
 import type { PlanArtifacts } from "../../app/lib/gas-estimation";
 import type { DestinationToken, TokenAmount } from "../../app/lib/types";
 import { getTestClients } from "../integration-global-setup";
+import { unusedAddress } from "../settler-fork";
 
 // Verified at pinned blocks mainnet 26590316, Optimism 160596295, Base 68004959 (FORK_BLOCK_1 /
 // FORK_BLOCK_10 / FORK_BLOCK_8453): cold 64, warm 45 routing eth_calls. At mainnet 26591476,
@@ -194,7 +194,7 @@ async function measurePlan(label: string, sources: TokenAmount[], destination: D
 
 describe("RPC budget for route search", () => {
   test("a 10-token Base plan stays within ~10 eth_calls per token", async () => {
-    const wallet = privateKeyToAccount(generatePrivateKey()).address;
+    const wallet = unusedAddress("rpc budget wallet");
     await client(base.id).setBalance({ address: wallet, value: parseEther("10") });
     await client(optimism.id).setBalance({ address: wallet, value: parseEther("10") });
     const sources: TokenAmount[] = [];

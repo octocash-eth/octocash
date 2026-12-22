@@ -13,13 +13,12 @@ import {
   parseUnits,
   type WalletClient,
 } from "viem";
-import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { base, optimism } from "viem/chains";
 import { describe, expect, test, vi } from "vitest";
 import { USDC } from "../../app/data/token-contracts";
 import type { Attestation } from "../../app/lib/cctp";
 import type { ConsolidationState, DestinationToken, TokenAmount } from "../../app/lib/types";
-import { balanceOf, deal, forkClient, fund } from "../settler-fork";
+import { balanceOf, deal, forkClient, fund, unusedAddress } from "../settler-fork";
 import { consumeGenerator } from "../test-helpers";
 
 /**
@@ -129,9 +128,10 @@ import { planConsolidation } from "../../app/lib/planning";
 const BASE_WETH: Address = "0x4200000000000000000000000000000000000006";
 const PAID = parseUnits("2000", 6);
 
+let walletSeq = 0;
 /** A fresh EOA (autoImpersonate is on) with gas money on every given chain. */
 async function newWallet(chainIds: number[]): Promise<Address> {
-  const wallet = privateKeyToAccount(generatePrivateKey()).address;
+  const wallet = unusedAddress(`payment wallet ${++walletSeq}`);
   for (const chainId of chainIds) await fund(chainId, wallet, parseEther("10"));
   return wallet;
 }
@@ -169,7 +169,7 @@ const token = (
 describe("Payment of an exact amount on forks", () => {
   test("swap, bridge, then pay: the recipient gets exactly 2,000 USDC and the rest stays in the holding wallet", async () => {
     const wallet = await newWallet([base.id, optimism.id]);
-    const recipient = privateKeyToAccount(generatePrivateKey()).address;
+    const recipient = unusedAddress("payment recipient");
     const onBase = parseUnits("1500", 6);
     const fromOptimism = parseUnits("300", 6);
     const wethIn = parseEther("0.3");

@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeEach, vi } from "vitest";
 import type { Account, Chain, HttpTransport, WalletClient } from "viem";
 import type { ConsolidationState, TokenAmount } from "../../app/lib/types";
+import { forgetRuns } from "../forget-runs";
 import { WALLET, executeWithSkips, makeToken,  USDT_ADDRESS, DAI_ADDRESS, WBTC_ADDRESS, USDC_ETHEREUM as USDC_ADDRESS } from "../test-helpers";
 
 // Mock dependencies
@@ -44,6 +45,7 @@ describe("Scenario 3: Continue Past Failure with Partial Dependency Adaptation",
 
   beforeEach(() => {
     vi.clearAllMocks();
+    forgetRuns();
     
     // Create mock wallet client
     mockWalletClient = {

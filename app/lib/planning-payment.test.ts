@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { USDC_OPTIMISM, WALLET } from "test/test-helpers";
 import { type Address, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";

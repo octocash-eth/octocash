@@ -30,9 +30,19 @@ function drpcRpc(chainId: number): string {
   return `https://lb.drpc.live/${drpcSlugs[chainId]}/${drpcApiKey}`;
 }
 
-// FORK_BLOCK_<chainId> pins a fork block, so anvil's on-disk RPC cache is reused across runs.
+/** `bun run test:integration:quick`: the same blocks every time, and one test for each kind of route. */
+export const isQuick = process.env.INTEGRATION === 'quick';
+
+/** Blocks that the tests passed at. The full run forks the latest ones, which also shows what changed on chain. */
+const quickBlocks: Record<number, number> = {
+  [mainnet.id]: 26590316,
+  [optimism.id]: 160596295,
+  [base.id]: 68004959,
+};
+
+// With the same block, anvil reuses its on-disk RPC cache. FORK_BLOCK_<chainId> chooses another one.
 function forkBlock(chainId: number): Promise<number> {
-  const pinned = process.env[`FORK_BLOCK_${chainId}`];
+  const pinned = process.env[`FORK_BLOCK_${chainId}`] ?? (isQuick ? quickBlocks[chainId] : undefined);
   return pinned ? Promise.resolve(Number(pinned)) : getLatestBlockNumber(drpcRpc(chainId));
 }
 

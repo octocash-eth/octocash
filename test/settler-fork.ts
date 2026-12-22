@@ -13,9 +13,11 @@ import {
   parseAbi,
   parseEther,
   publicActions,
+  stringToHex,
   type TransactionReceipt,
   walletActions,
 } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { SWAP_VENUES } from "../app/data/swap-venues";
 import { getTestClients } from "./integration-global-setup";
 
@@ -36,6 +38,13 @@ export const forkClient = (chainId: number) => {
 
 export const balanceOf = (chainId: number, token: Address, who: Address, blockNumber?: bigint) =>
   forkClient(chainId).readContract({ address: token, abi: erc20Abi, functionName: "balanceOf", args: [who], blockNumber });
+
+/**
+ * An address nobody uses, the same in every run: with a random one, no balance or allowance that is read is in anvil's
+ * cache. The files share the forks, so `name` has to be unique among them.
+ */
+export const unusedAddress = (name: string): Address =>
+  privateKeyToAccount(keccak256(stringToHex(`octocash integration test: ${name}`))).address;
 
 /** Funds `wallet` (impersonated: autoImpersonate is on) with native gas money. */
 export async function fund(chainId: number, wallet: Address, value = parseEther("10")): Promise<void> {

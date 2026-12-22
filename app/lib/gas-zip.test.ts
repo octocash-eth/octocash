@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { GASZIP_DIRECT_DEPOSIT, getGasZipRefuelQuote } from "./gas-zip";
 

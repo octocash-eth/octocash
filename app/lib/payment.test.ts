@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { makeState, makeStep, makeToken, WALLET } from "test/test-helpers";
 import { type Address, zeroAddress } from "viem";
 import { describe, expect, test } from "vitest";

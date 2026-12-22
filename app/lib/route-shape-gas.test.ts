@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { type Address, zeroAddress } from "viem";
 import { describe, expect, it } from "vitest";
 import { routeShapeDestinationGas, routeShapeGasBudget } from "./route-shape-gas";

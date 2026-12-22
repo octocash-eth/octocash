@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, test } from "vitest";
 import { SITE_DESCRIPTION, SITE_NAME, SITE_OG_IMAGE, SITE_PUNCHLINE, SITE_TWITTER_HANDLE, SITE_URL } from "~/data/site";
 import { generateMeta } from "./meta";

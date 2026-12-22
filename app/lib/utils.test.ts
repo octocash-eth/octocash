@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, test } from "vitest";
 import { cn, formatAddress, tryCatch } from "./utils.js";
 

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import type { Address, Hex, PublicClient } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { makeToken, USDC_ETHEREUM, WALLET } from "../../test/test-helpers";

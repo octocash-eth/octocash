@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { type Address, decodeFunctionData, encodeFunctionResult, type Hex, parseAbi, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { BALANCE_SCANNER_RUNTIME, scanBalances, scanKey } from "./balance-scanner";

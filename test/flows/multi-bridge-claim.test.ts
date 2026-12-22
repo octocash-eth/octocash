@@ -1,11 +1,38 @@
 import { describe, test, expect, beforeEach, vi } from "vitest";
 import type { Account, Chain, HttpTransport, WalletClient, Address } from "viem";
 import type { ConsolidationState, TokenAmount } from "../../app/lib/types";
+import { forgetRuns } from "../forget-runs";
 import { WALLET, consumeGenerator, makeToken } from "../test-helpers";
 
 // Mock dependencies
 vi.mock("../../app/lib/delora");
 vi.mock("../../app/lib/cctp");
+vi.mock("../../app/lib/public-client", () => ({
+  getPublicClient: vi.fn(() => ({
+    // Feeds the EIP-1559 path in `fetchFastFees`. baseFee 0.5 gwei (gasUsed
+    // == target ⇒ pendingBase = baseFee), so bufferedBase = 1 gwei. Empty
+    // feeHistory falls back to the chain's priority floor.
+    getBlock: vi.fn().mockResolvedValue({
+      baseFeePerGas: 500_000_000n,
+      gasUsed: 15_000_000n,
+      gasLimit: 30_000_000n,
+    }),
+    getFeeHistory: vi.fn().mockResolvedValue({ reward: [] }),
+    getGasPrice: vi.fn().mockResolvedValue(500_000_000n),
+    // Simulation reverts ⇒ buildStepGasEstimate falls back to GAS_BUDGETS.
+    estimateGas: vi.fn().mockRejectedValue(new Error("revert")),
+    // The 0x registry's ownerOf answers with an address that isn't the pinned Settler, so own
+    // routes stay off and these Delora scenarios are unchanged; every other read is a huge balance.
+    readContract: vi.fn(async ({ functionName }: { functionName: string }) =>
+      functionName === "ownerOf" ? "0x0000000000000000000000000000000000000001" : 2n ** 128n,
+    ),
+    getCode: vi.fn().mockResolvedValue("0x"),
+  })),
+  retryOnRateLimit: <T>(fn: () => Promise<T>) => fn(),
+}));
+vi.mock("../../app/lib/gas", () => ({
+  getNativeBalance: vi.fn().mockResolvedValue(2n ** 128n),
+}));
 
 import { planConsolidation } from "../../app/lib/planning";
 import { executeConsolidationPlan } from "../../app/lib/execution";
@@ -32,6 +59,7 @@ describe("Scenario: Multi-Bridge Claim Amount Aggregation", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    forgetRuns();
 
     // Create mock wallet client
     mockWalletClient = {

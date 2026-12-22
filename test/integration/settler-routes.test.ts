@@ -46,7 +46,7 @@ import {
 import { getLiveSettler } from "../../app/lib/routing/settler-guard";
 import type { QuotedHop } from "../../app/lib/routing/types";
 import type { TokenAmount, TransactionStep } from "../../app/lib/types";
-import { getTestClients } from "../integration-global-setup";
+import { getTestClients, isQuick } from "../integration-global-setup";
 import { sendInOneBlock } from "../settler-fork";
 
 // Quotes and pool lookups go through `getPublicClient`; point it at the fork so the routes are
@@ -874,7 +874,7 @@ describe("Settler routes on an Ethereum fork", () => {
     expect(await getLiveSettler(chainId)).toBe(PINNED_SETTLER[chainId]);
   });
 
-  test.each(SWAP_VENUES[chainId].curvePools.map((p) => [p.label, p] as const))("Curve %s", async (_, pool) => {
+  test.skipIf(isQuick).each(SWAP_VENUES[chainId].curvePools.map((p) => [p.label, p] as const))("Curve %s", async (_, pool) => {
     await curvePoolPayout(chainId, pool);
   });
 
@@ -895,7 +895,7 @@ describe("Settler routes on an Optimism fork", () => {
   });
 
   // Optimism has no curated Curve pool today; any added later is exercised here.
-  test.each(SWAP_VENUES[chainId].curvePools.map((p) => [p.label, p] as const))("Curve %s", async (_, pool) => {
+  test.skipIf(isQuick).each(SWAP_VENUES[chainId].curvePools.map((p) => [p.label, p] as const))("Curve %s", async (_, pool) => {
     await curvePoolPayout(chainId, pool);
   });
 

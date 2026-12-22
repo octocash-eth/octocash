@@ -1,3 +1,4 @@
+// @vitest-environment node
 import type { Address } from "viem";
 import { numberToHex, pad, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";

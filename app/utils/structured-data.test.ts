@@ -1,3 +1,4 @@
+// @vitest-environment node
 import type { Thing, WithContext } from "schema-dts";
 import { describe, expect, test } from "vitest";
 import { FAQ_ITEMS } from "~/data/homepage";

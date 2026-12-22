@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { firstVersionClaim, firstVersionCutClaim, toBase, usdc as usdcOf, usdt as usdtOf } from "test/history-records";
 import { makeState, makeStep, makeToken, USDC_ETHEREUM, WALLET } from "test/test-helpers";
 import { type Address, zeroAddress } from "viem";

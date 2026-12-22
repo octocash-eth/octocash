@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { WALLET } from "test/test-helpers";
 import { arbitrum, base, gnosis, linea, mainnet, optimism, polygon, unichain } from "viem/chains";
 import { beforeEach, describe, expect, test, vi } from "vitest";

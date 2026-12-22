@@ -1,3 +1,4 @@
+// @vitest-environment node
 import type { Address, Hex } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { newGate } from "../../test/gate";

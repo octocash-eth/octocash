@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { USDC_ETHEREUM as USDC_ADDRESS, USDC_OPTIMISM, WALLET } from "test/test-helpers";
 import type { Address } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { encodeAbiParameters, keccak256, pad, parseAbi, zeroAddress } from "viem";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { fakeMulticallClient } from "../../../test/fake-multicall3";

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { zeroAddress } from "viem";
 import { gnosis, mainnet } from "viem/chains";
 import { beforeEach, describe, expect, test, vi } from "vitest";

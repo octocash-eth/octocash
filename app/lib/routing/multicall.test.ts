@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { type Abi, HttpRequestError, InternalRpcError, RpcRequestError, TimeoutError } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 

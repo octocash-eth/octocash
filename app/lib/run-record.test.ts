@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { parse, stringify } from "superjson";
 import type { Address } from "viem";
 import { zeroAddress } from "viem";

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { bySafe, safePayment, safeRun } from "test/safe-records";
 import { describe, expect, test } from "vitest";
 import { ownersText, roundsLeft, sharesSignature, signatureNeeds, signatureRounds } from "./safe-rounds";

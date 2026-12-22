@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { paidWithSkip } from "test/history-records";
 import { makeState, makeStep, makeToken, WALLET } from "test/test-helpers";
 import type { Address } from "viem";

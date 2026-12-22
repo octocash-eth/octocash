@@ -1,3 +1,4 @@
+// @vitest-environment node
 import type { Call } from "viem";
 import { describe, expect, test, vi } from "vitest";
 import { MULTI_SEND_CALL_ONLY, multiSendCallOnlyFor, safeAppQueueUrl } from "~/data/safe-contracts";

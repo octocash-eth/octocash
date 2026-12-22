@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { madeSafe, PLAIN_INFO, REAL_CREATIONS, setupToL2, V130, V141, V150 } from "test/safe-creations";
 import { type Address, getAddress, type Hex, keccak256, size, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";

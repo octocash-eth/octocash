@@ -2,6 +2,7 @@ import { parse, stringify } from "superjson";
 import type { Account, Address, Chain, HttpTransport, WalletClient } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { ConsolidationState, TokenAmount, TransactionStep } from "../../app/lib/types";
+import { forgetRuns } from "../forget-runs";
 import { consumeGenerator, makeToken, USDC_ETHEREUM, USDC_OPTIMISM, USDC_POLYGON, WALLET } from "../test-helpers";
 
 // Mock external dependencies BEFORE imports
@@ -35,6 +36,8 @@ vi.mock("../../app/lib/public-client", () => ({
       functionName === "ownerOf" ? "0x0000000000000000000000000000000000000001" : 2n ** 128n,
     ),
     getCode: vi.fn().mockResolvedValue(undefined),
+    getGasPrice: vi.fn().mockResolvedValue(1_000_000n),
+    getBalance: vi.fn().mockResolvedValue(10n ** 19n),
   })),
   retryOnRateLimit: vi.fn(<T>(fn: () => Promise<T>) => fn()),
 }));
@@ -57,8 +60,8 @@ vi.mock("../../app/lib/gas-estimation", async () => {
         if (step.type === "attestation" || step.type === "gas-topup-wait") continue;
         const { totalGasCost } = await estimateChainGasCosts(step.chainId, []);
         step.estimatedGas = {
-          gasUnits: 0n,
-          maxFeePerGas: 0n,
+          gasUnits: totalGasCost / 1_000_000n,
+          maxFeePerGas: 1_000_000n,
           gasCostWei: totalGasCost,
           nativeSymbol: "ETH",
           source: "budget",
@@ -87,8 +90,6 @@ const GASZIP_DEPOSIT = "0x391E7C679d29bD940d63be94AD22A25d25b5A604" as Address;
 function makeRefuelQuote(overrides: {
   fromChainId: number;
   toChainId: number;
-  provider?: "gaszip" | "delora";
-  value?: bigint;
   data?: string;
   depositWei?: bigint;
   expectedWei?: bigint;
@@ -96,7 +97,7 @@ function makeRefuelQuote(overrides: {
   const depositWei = overrides.depositWei ?? 1500000000000000n;
   const expectedWei = overrides.expectedWei ?? 1400000000000000n;
   return {
-    provider: overrides.provider ?? ("gaszip" as const),
+    provider: "gaszip" as const,
     fromChainId: overrides.fromChainId,
     toChainId: overrides.toChainId,
     depositWei,
@@ -105,16 +106,22 @@ function makeRefuelQuote(overrides: {
     tx: {
       to: GASZIP_DEPOSIT,
       data: (overrides.data ?? "0xabcdef") as `0x${string}`,
-      value: overrides.value ?? depositWei,
+      value: depositWei,
     },
+    expiresAtMs: Date.now() + 60_000,
   };
 }
 
 describe("Gas Top-Up Integration: plan then execute", () => {
   let mockWalletClient: WalletClient<HttpTransport, Chain, Account>;
+  /** What each network's gas arrives with. The rest has no gas, but for Base, which has plenty. */
+  let delivered: Record<number, bigint>;
+  const balances = async (chain: { id: number }) => delivered[chain.id] ?? (chain.id === 8453 ? 10n ** 19n : 0n);
 
   beforeEach(() => {
     vi.clearAllMocks();
+    forgetRuns();
+    delivered = {};
 
     mockWalletClient = {
       account: { address: WALLET } as Account,
@@ -175,7 +182,9 @@ describe("Gas Top-Up Integration: plan then execute", () => {
     vi.mocked(getGasRefuelQuote).mockImplementation(async (fromChainId, toChainId) =>
       makeRefuelQuote({ fromChainId, toChainId }),
     );
-    vi.mocked(waitForRefuelDelivery).mockResolvedValue(undefined);
+    vi.mocked(waitForRefuelDelivery).mockImplementation(async ({ toChainId, requiredBalanceWei }) => {
+      delivered[toChainId] = BigInt(requiredBalanceWei ?? 0);
+    });
 
     // --- gas-estimation: small per-chain gas cost so destination wallet can cover (1 ETH default) ---
     vi.mocked(estimateChainGasCosts).mockResolvedValue({
@@ -194,10 +203,7 @@ describe("Gas Top-Up Integration: plan then execute", () => {
     // also has zero (so it can't fund itself), Base wallet has plenty so it
     // wins the richest-source fallback.
     const DEFICIT_OPTIMISM = 5_000_000_000_000n; // 0.000005 ETH (above default budget tolerance)
-    vi.mocked(getNativeBalance).mockImplementation(async (chain, address) => {
-      if (chain.id === 8453 && address === WALLET) return 10_000_000_000_000_000_000n;
-      return 0n;
-    });
+    vi.mocked(getNativeBalance).mockImplementation(balances);
     vi.mocked(estimateChainGasCosts).mockImplementation(async (chainId) => {
       if (chainId === 10) {
         return { totalGasCost: DEFICIT_OPTIMISM, maxFeePerGas: 20_000_000_000n, perOperation: [] };
@@ -263,7 +269,7 @@ describe("Gas Top-Up Integration: plan then execute", () => {
       expect(result.status).toBe("success");
     }
 
-    expect(executedState.results["step-gas-topup"].transactionHash).toBe("0xgastopuptx");
+    expect(executedState.results[topupStep.id].transactionHash).toBe("0xgastopuptx");
 
     const refuels = executedState.metadata?.gasRefuels;
     expect(refuels).toHaveLength(1);
@@ -296,10 +302,7 @@ describe("Gas Top-Up Integration: plan then execute", () => {
 
     // Source chain (Ethereum) WALLET and Polygon WALLET both have 0 native; Base wallet
     // (richest source, also the destination chain) has plenty.
-    vi.mocked(getNativeBalance).mockImplementation(async (chain, address) => {
-      if (chain.id === 8453 && address === WALLET) return 10_000_000_000_000_000_000n;
-      return 0n;
-    });
+    vi.mocked(getNativeBalance).mockImplementation(balances);
     vi.mocked(estimateChainGasCosts).mockImplementation(async (chainId) => {
       if (chainId === 1) {
         return { totalGasCost: DEFICIT_ETH, maxFeePerGas: 20_000_000_000n, perOperation: [] };
@@ -312,7 +315,6 @@ describe("Gas Top-Up Integration: plan then execute", () => {
     const quoteEth = makeRefuelQuote({
       fromChainId: 8453,
       toChainId: 1,
-      value: 256n,
       data: "0xaaa",
       depositWei: DEFICIT_ETH,
       expectedWei: DEFICIT_ETH,
@@ -320,19 +322,12 @@ describe("Gas Top-Up Integration: plan then execute", () => {
     const quotePol = makeRefuelQuote({
       fromChainId: 8453,
       toChainId: 137,
-      provider: "delora",
-      value: 512n,
       data: "0xbbb",
       depositWei: DEFICIT_POL,
       expectedWei: DEFICIT_POL,
     });
 
-    // 4 calls total: 2 during planning + 2 during execution re-quote
-    vi.mocked(getGasRefuelQuote)
-      .mockResolvedValueOnce(quoteEth)
-      .mockResolvedValueOnce(quotePol)
-      .mockResolvedValueOnce(quoteEth)
-      .mockResolvedValueOnce(quotePol);
+    vi.mocked(getGasRefuelQuote).mockImplementation(async (_from, toChainId) => (toChainId === 1 ? quoteEth : quotePol));
 
     const sendTxMock = vi.fn().mockResolvedValueOnce("0xtx-eth").mockResolvedValueOnce("0xtx-pol");
     (mockWalletClient as unknown as { sendTransaction: typeof sendTxMock }).sendTransaction = sendTxMock;
@@ -355,13 +350,13 @@ describe("Gas Top-Up Integration: plan then execute", () => {
     const plan = await planConsolidation(sourceTokens, destinationToken, [WALLET]);
 
     expect(plan[0].type).toBe("gas-topup");
-    expect(plan[0].gasTopUpDestinations).toHaveLength(2);
-    const destChainIds = plan[0].gasTopUpDestinations?.map((d) => d.chainId).sort();
-    expect(destChainIds).toEqual([1, 137]);
+    // Each has its own approval, and its own wait.
+    const topUps = plan.filter((step) => step.type === "gas-topup").flatMap((step) => step.gasTopUpDestinations ?? []);
+    expect(topUps.map((dest) => dest.chainId).sort()).toEqual([1, 137]);
 
     // Each destination's amountWei must equal the per-chain estimator deficit (no threshold * 3).
-    const ethDest = plan[0].gasTopUpDestinations?.find((d) => d.chainId === 1);
-    const polDest = plan[0].gasTopUpDestinations?.find((d) => d.chainId === 137);
+    const ethDest = topUps.find((d) => d.chainId === 1);
+    const polDest = topUps.find((d) => d.chainId === 137);
     expect(BigInt(ethDest?.amountWei ?? "0")).toBe(DEFICIT_ETH);
     expect(BigInt(polDest?.amountWei ?? "0")).toBe(DEFICIT_POL);
 
@@ -393,7 +388,7 @@ describe("Gas Top-Up Integration: plan then execute", () => {
     expect(refuels).toHaveLength(2);
     const refuelTo = (toChainId: number) => refuels?.find((r) => r.toChainId === toChainId);
     expect(refuelTo(1)).toMatchObject({ txHash: "0xtx-eth", provider: "gaszip", fromChainId: 8453 });
-    expect(refuelTo(137)).toMatchObject({ txHash: "0xtx-pol", provider: "delora", fromChainId: 8453 });
+    expect(refuelTo(137)).toMatchObject({ txHash: "0xtx-pol", provider: "gaszip", fromChainId: 8453 });
 
     expect(waitForRefuelDelivery).toHaveBeenCalledWith(
       expect.objectContaining({ txHash: "0xtx-eth", toChainId: 1 }),
@@ -411,10 +406,7 @@ describe("Gas Top-Up Integration: plan then execute", () => {
 
   test("forwards refuel delivery progress via opts.onStepProgress without persisting it", async () => {
     const DEFICIT_OPTIMISM = 5_000_000_000_000n;
-    vi.mocked(getNativeBalance).mockImplementation(async (chain, address) => {
-      if (chain.id === 8453 && address === WALLET) return 10_000_000_000_000_000_000n;
-      return 0n;
-    });
+    vi.mocked(getNativeBalance).mockImplementation(balances);
     vi.mocked(estimateChainGasCosts).mockImplementation(async (chainId) =>
       chainId === 10
         ? { totalGasCost: DEFICIT_OPTIMISM, maxFeePerGas: 20_000_000_000n, perOperation: [] }
@@ -430,8 +422,9 @@ describe("Gas Top-Up Integration: plan then execute", () => {
     );
 
     // Drive one pending progress event, then resolve delivered.
-    vi.mocked(waitForRefuelDelivery).mockImplementation(async (_refuel, _timeout, _interval, onProgress) => {
+    vi.mocked(waitForRefuelDelivery).mockImplementation(async (refuel, _timeout, _interval, onProgress) => {
       onProgress?.(false);
+      delivered[refuel.toChainId] = BigInt(refuel.requiredBalanceWei ?? 0);
       onProgress?.(true);
     });
 

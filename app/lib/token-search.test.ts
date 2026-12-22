@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, test } from "vitest";
 import { matchesTokenQuery } from "./token-search";
 import type { TokenAmount } from "./types";

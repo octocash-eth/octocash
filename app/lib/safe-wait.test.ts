@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { hash, onChain, request, safePayment, waitingRun, YOU } from "test/safe-records";
 import { describe, expect, test } from "vitest";
 import { withKeptMoney } from "./payment-topup";

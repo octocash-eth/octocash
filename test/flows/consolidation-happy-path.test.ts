@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeEach, vi } from "vitest";
 import type { Account, Chain, HttpTransport, WalletClient } from "viem";
 import type { ConsolidationState, TokenAmount } from "../../app/lib/types";
+import { forgetRuns } from "../forget-runs";
 import { WALLET, consumeGenerator, makeToken, USDC_OPTIMISM, ETH_ADDRESS, WBTC_ADDRESS, USDC_POLYGON, USDC_ETHEREUM } from "../test-helpers";
 
 // Mock dependencies
@@ -54,6 +55,7 @@ describe("Scenario 1: Happy Path - Multi-Chain Consolidation", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    forgetRuns();
 
     // Create mock wallet client
     mockWalletClient = {
