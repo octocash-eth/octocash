@@ -31,6 +31,22 @@ const CIRCLE_API_BASE = "https://iris-api.circle.com";
 
 const MAX_FEE_BUFFER_NUM = 110n;
 const MAX_FEE_BUFFER_DENOM = 100n;
+
+/** Circle's quoted fee plus 10%, to absorb minor variance. */
+export const withMaxFeeBuffer = (baseFee: bigint): bigint => (baseFee * MAX_FEE_BUFFER_NUM) / MAX_FEE_BUFFER_DENOM;
+
+/**
+ * `destinationCaller` for burns: restricts who can mint on the destination chain to Multicall3, so
+ * the only way to call `receiveMessage` is via our atomic-multicall mint flow.
+ */
+export const getDestinationCaller = (destinationChainId: number): Hex => {
+  const destChain = chains[destinationChainId as keyof typeof chains] as Chain;
+  const multicall3Address = destChain?.contracts?.multicall3?.address;
+  if (!multicall3Address) {
+    throw new Error(`Multicall3 address not found for destination chain ${destinationChainId}`);
+  }
+  return pad(multicall3Address);
+};
 const BPS_DENOM = 10_000n;
 // Circle occasionally returns a fractional `minimumFee` (e.g. 1.3 bps). Scale
 // the bps before converting to BigInt so we preserve sub-bps precision without
@@ -90,7 +106,7 @@ export const abortableSleep = (ms: number, signal?: AbortSignal): Promise<void> 
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 
-const finalityThresholdFor = (t: TransferType): number => (t === "standard" ? 2000 : 1000);
+export const finalityThresholdFor = (t: TransferType): number => (t === "standard" ? 2000 : 1000);
 
 type CircleBurnFeeEntry = { finalityThreshold: number; minimumFee: number };
 
@@ -148,20 +164,13 @@ const getApproveAndBurnUsdcCalls = async (
   const tokenAddress = tokenAddresses[sourceChainId as keyof typeof tokenAddresses] as `0x${string}`;
   const spender = tokenMessenger[sourceChainId] as `0x${string}`;
 
-  // Restrict who can mint on the destination chain to Multicall3, so the only
-  // way to call `receiveMessage` is via our atomic-multicall mint flow.
-  const destChain = chains[destinationChainId as keyof typeof chains] as Chain;
-  const multicall3Address = destChain?.contracts?.multicall3?.address;
-  if (!multicall3Address) {
-    throw new Error(`Multicall3 address not found for destination chain ${destinationChainId}`);
-  }
-  const destinationCaller = pad(multicall3Address);
+  const destinationCaller = getDestinationCaller(destinationChainId);
 
   const minFinalityThreshold = finalityThresholdFor(transferType);
 
   // Authorize up to Circle's quoted fee + 10% to absorb minor variance.
   const baseFee = await getBridgeFee(amount, sourceChainId, destinationChainId, transferType);
-  const maxFee = (baseFee * MAX_FEE_BUFFER_NUM) / MAX_FEE_BUFFER_DENOM;
+  const maxFee = withMaxFeeBuffer(baseFee);
 
   const approvalCalls = await buildERC20ApprovalCalls(
     {

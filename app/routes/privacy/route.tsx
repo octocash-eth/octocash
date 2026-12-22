@@ -95,8 +95,9 @@ export default function PrivacyPolicy() {
           <h3>DeFi protocols</h3>
           <ul>
             <li>
-              <strong>Delora</strong> — a token routing and swap protocol used for token swaps. Receives wallet
-              addresses, token addresses, and amounts to generate and execute swap quotes;
+              <strong>Delora</strong> — a token routing and swap protocol used for token swaps, and for cross-chain
+              native gas top-ups when Gas.zip can&apos;t deliver them. Receives wallet addresses, token addresses, and
+              amounts to generate and execute swap quotes;
             </li>
             <li>
               <strong>Circle CCTP</strong> (Cross-Chain Transfer Protocol) — used for bridging USDC across blockchain
@@ -110,9 +111,7 @@ export default function PrivacyPolicy() {
             <li>
               <strong>Gas.zip</strong> — a gas refuel bridge used to route cross-chain native gas top-ups when a source
               or destination wallet lacks gas. Receives your wallet address, the recipient address, source and
-              destination chain IDs, native token amounts, and IP address to generate deposit quotes. When Gas.zip
-              cannot serve a chain pair, the same data is sent to Delora instead, which routes the top-up through its
-              underlying bridges, each operating under its own privacy policy.
+              destination chain IDs, native token amounts, and IP address to generate deposit quotes.
             </li>
           </ul>
           <h3>Data services</h3>

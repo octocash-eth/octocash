@@ -2,7 +2,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, test, vi } from "vitest";
-import { formatTokenValue, parseTokenValue, type TokenData, TokenSelector } from "./token-selector";
+import {
+  formatTokenValue,
+  getDefaultTokenOptions,
+  parseTokenValue,
+  type TokenData,
+  TokenSelector,
+} from "./token-selector";
 
 // Mock wagmi hooks
 vi.mock("wagmi", () => ({
@@ -41,6 +47,21 @@ describe("formatTokenValue", () => {
   test("formats ETH token with zero address", () => {
     const result = formatTokenValue(1, "0x0000000000000000000000000000000000000000", 18, "ETH", "Ether");
     expect(result).toBe("1:0x0000000000000000000000000000000000000000:18:ETH:Ether");
+  });
+});
+
+describe("getDefaultTokenOptions", () => {
+  test.each([
+    ["Ethereum", 1, ["USDC", "USDT", "DAI", "USDS", "WBTC", "ETH"]],
+    ["OP Mainnet", 10, ["USDC", "USDT", "DAI", "WBTC", "ETH"]],
+    ["Gnosis", 100, ["USDC.e", "USDT", "XDAI"]],
+    ["Unichain", 130, ["USDC", "USDT0", "WBTC", "ETH"]],
+    ["Polygon", 137, ["USDC", "USDT0", "DAI", "WBTC", "POL", "WETH"]],
+    ["Base", 8453, ["USDC", "USDT", "DAI", "USDS", "WBTC", "ETH"]],
+    ["Arbitrum One", 42161, ["USDC", "USDT0", "DAI", "USDS", "WBTC", "ETH"]],
+    ["Linea", 59144, ["USDC", "USDT", "DAI", "WBTC", "ETH"]],
+  ])("on %s", (_, chainId, symbols) => {
+    expect(getDefaultTokenOptions(chainId).map(({ value }) => parseTokenValue(value)?.symbol)).toEqual(symbols);
   });
 });
 

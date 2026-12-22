@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, test } from "vitest";
 import { SITE_NAME } from "~/data/site";
 import { chains, transports } from "~/data/supported-chains";

@@ -1,7 +1,11 @@
+// @vitest-environment node
 import type { Address } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
-vi.mock("./delora", () => ({
+vi.mock("./gas-zip", () => ({
+  getGasZipRefuelQuote: vi.fn(),
+}));
+vi.mock("./gas-delora", () => ({
   getDeloraRefuelQuote: vi.fn(),
 }));
 vi.mock("./gas", () => ({
@@ -17,9 +21,10 @@ vi.mock("~/data/supported-chains", () => ({
   transports: undefined,
 }));
 
-import { getDeloraRefuelQuote } from "./delora";
 import { getNativeBalance } from "./gas";
+import { getDeloraRefuelQuote } from "./gas-delora";
 import { type GasRefuelQuote, type GasRefuelRecord, getGasRefuelQuote, waitForRefuelDelivery } from "./gas-refuel";
+import { getGasZipRefuelQuote } from "./gas-zip";
 
 const WALLET = "0x1111111111111111111111111111111111111111" as Address;
 const RECIPIENT = "0x2222222222222222222222222222222222222222" as Address;
@@ -39,35 +44,33 @@ beforeEach(() => {
 });
 
 describe("getGasRefuelQuote", () => {
-  test("quotes via Delora directly (Gas.zip is disabled)", async () => {
-    vi.mocked(getDeloraRefuelQuote).mockResolvedValue(quote("delora"));
-
-    const result = await getGasRefuelQuote(1, 10, 2_000_000_000_000_000n, WALLET, RECIPIENT);
-
-    expect(result.provider).toBe("delora");
-    expect(getDeloraRefuelQuote).toHaveBeenCalledWith(1, 10, 2_000_000_000_000_000n, WALLET, RECIPIENT);
+  test("passes the original deficit and spending cap to Gas.zip", async () => {
+    vi.mocked(getGasZipRefuelQuote).mockResolvedValue(quote("gaszip"));
+    const options = { maxDepositWei: 1200000000000000n };
+    const result = await getGasRefuelQuote(1, 10, 1n, WALLET, RECIPIENT, options);
+    expect(result.provider).toBe("gaszip");
+    expect(getGasZipRefuelQuote).toHaveBeenCalledWith(1, 10, 1n, WALLET, RECIPIENT, options);
   });
-
-  test("applies the ETH floor to tiny targets", async () => {
+  test("asks Delora only as a fallback, for at most the same cap, and only after Gas.zip failed", async () => {
+    const ask = (options: Parameters<typeof getGasRefuelQuote>[5]) =>
+      getGasRefuelQuote(1, 10, 5n, WALLET, RECIPIENT, options);
     vi.mocked(getDeloraRefuelQuote).mockResolvedValue(quote("delora"));
+    vi.mocked(getGasZipRefuelQuote).mockResolvedValue(quote("gaszip"));
+    expect((await ask({ maxDepositWei: 9n, fallback: true })).provider).toBe("gaszip");
 
-    await getGasRefuelQuote(1, 10, 1n, WALLET, RECIPIENT);
+    vi.mocked(getGasZipRefuelQuote).mockRejectedValue(new Error("GasZipError: Quote: Insufficent Liquidity"));
+    await expect(ask({ maxDepositWei: 9n })).rejects.toThrow(/Insufficent Liquidity/);
+    await expect(ask({ fallback: true })).rejects.toThrow(/Insufficent Liquidity/);
+    expect(getDeloraRefuelQuote).not.toHaveBeenCalled();
 
-    // ETH cross-chain floor = 0.0012 ETH
-    expect(getDeloraRefuelQuote).toHaveBeenCalledWith(1, 10, 1_200_000_000_000_000n, WALLET, RECIPIENT);
+    expect((await ask({ maxDepositWei: 9n, fallback: true })).provider).toBe("delora");
+    expect(getDeloraRefuelQuote).toHaveBeenCalledExactlyOnceWith(1, 10, 5n, WALLET, RECIPIENT, 9n);
+
+    vi.mocked(getDeloraRefuelQuote).mockRejectedValue(new Error("DeloraRefuelError: Route unavailable"));
+    await expect(ask({ maxDepositWei: 9n, fallback: true })).rejects.toThrow(/Insufficent Liquidity/);
   });
-
-  test("applies the XDAI floor for Gnosis destinations", async () => {
-    vi.mocked(getDeloraRefuelQuote).mockResolvedValue(quote("delora"));
-
-    await getGasRefuelQuote(1, 100, 1n, WALLET, RECIPIENT);
-
-    // XDAI cross-chain floor = 1.5 xDAI
-    expect(getDeloraRefuelQuote).toHaveBeenCalledWith(1, 100, 1_500_000_000_000_000_000n, WALLET, RECIPIENT);
-  });
-
-  test("throws GasRefuelError with the Delora reason on failure", async () => {
-    vi.mocked(getDeloraRefuelQuote).mockRejectedValue(new Error("ExternalAPIError: no adapters"));
+  test("throws GasRefuelError with the provider reason on failure", async () => {
+    vi.mocked(getGasZipRefuelQuote).mockRejectedValue(new Error("ExternalAPIError: no adapters"));
 
     await expect(getGasRefuelQuote(1, 10, 10n ** 15n, WALLET, RECIPIENT)).rejects.toThrow(
       /GasRefuelError:.*ExternalAPIError: no adapters/,
@@ -86,6 +89,15 @@ describe("waitForRefuelDelivery", () => {
     minDeliveredWei: "500",
   };
 
+  test("new records require the absolute target even if the old threshold was cleared", async () => {
+    vi.mocked(getNativeBalance).mockResolvedValueOnce(1500n).mockResolvedValueOnce(1600n);
+    await waitForRefuelDelivery({ ...record, requiredBalanceWei: "1600" }, 10000, 1);
+    expect(getNativeBalance).toHaveBeenCalledTimes(2);
+  });
+  test("legacy Delora deposits still use their original baseline", async () => {
+    vi.mocked(getNativeBalance).mockResolvedValue(1500n);
+    await waitForRefuelDelivery({ ...record, provider: "delora" }, 10000, 1);
+  });
   test("resolves once the destination balance clears baseline + minDelivered", async () => {
     const seen: boolean[] = [];
     vi.mocked(getNativeBalance)

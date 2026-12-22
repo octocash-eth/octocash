@@ -2,10 +2,21 @@ import type { Account, Address, Chain, HttpTransport, WalletClient } from "viem"
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { consumeGenerator, executeWithSkips, makeState, makeStep, makeToken, WALLET } from "../../test/test-helpers";
 import type { ConsolidationState, StepResult, TokenAmount, TransactionStep } from "./types";
+import { formatAddress } from "./utils";
 
 // Mock dependencies BEFORE imports
 // Keep `deriveSwapOutputAmount` real so the verify-before-retry reconcile path
 // computes the actual fallback amount instead of an auto-mock undefined.
+vi.mock("./finality", async (importOriginal) => {
+  const { getPublicClient } = await import("./public-client");
+  return {
+    ...(await importOriginal<typeof import("./finality")>()),
+    // Here every block counts for good. finality.test.ts and the random test look at the ones that don't.
+    finalBlock: vi.fn(async (chainId: number) => getPublicClient(chainId).getBlockNumber?.() ?? 0n),
+    assertBlockFinal: vi.fn(),
+    assertNonceFinal: vi.fn(),
+  };
+});
 vi.mock("./delora", async () => {
   const actual = await vi.importActual<typeof import("./delora")>("./delora");
   return {
@@ -73,6 +84,9 @@ import {
 } from "./omnibridge";
 import { getPublicClient } from "./public-client";
 import { prepareSendCalls } from "./send-calls";
+
+// What a run sent is remembered after it is done, and another test uses the same tokens.
+beforeEach(() => localStorage.clear());
 
 describe("executeConsolidationPlan", () => {
   const USDC_ADDRESS = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
@@ -743,6 +757,9 @@ describe("executeConsolidationPlan", () => {
         to: USDC_ADDRESS,
         logs: [],
       }),
+      // Nothing was sent after the approve.
+      getTransaction: vi.fn().mockResolvedValue({ from: WALLET, nonce: 7 }),
+      getTransactionCount: vi.fn().mockResolvedValue(8),
       // biome-ignore lint/suspicious/noExplicitAny: minimal stub for verify-before-retry
     } as any);
 
@@ -3192,6 +3209,239 @@ describe("Additional edge cases for complete coverage", () => {
       };
     });
 
+    describe("approved gas funding", () => {
+      const dest = "0x9999999999999999999999999999999999999999";
+      const funding = (chainId = 10): TransactionStep => ({
+        id: "bounded",
+        type: "gas-topup",
+        status: "pending",
+        chainId: 8453,
+        inputTokens: [makeToken(ETH, 100n, 8453)],
+        outputToken: makeToken(ETH, 100n, 8453),
+        gasTopUpDestinations: [{ chainId, address: dest, amountWei: "90" }],
+        gasFunding: {
+          maxDepositWei: "100",
+          expectedWei: "90",
+          requiredBalanceWei: "90",
+          destinationGasUnits: "45",
+          destinationNativeWei: "0",
+          sourceGasUnits: "10",
+          sourceNativeWei: "20",
+          minimumApplied: false,
+          estimatedProviderCostUsd: 0,
+        },
+        estimatedGas: { gasUnits: 5n, gasCostWei: 10n, maxFeePerGas: 2n, nativeSymbol: "ETH" },
+      });
+      const run = async (steps: TransactionStep[]) => {
+        mockState.plan = steps;
+        return (await consumeGenerator(executeConsolidationPlan(mockState, mockWalletClient))).finalValue;
+      };
+      let balance: bigint;
+      beforeEach(() => {
+        balance = 0n;
+        vi.mocked(estimateGas).mockResolvedValue(4n);
+        vi.mocked(getPublicClient).mockImplementation(
+          () => ({ getGasPrice: async () => 1n, getBalance: async () => 10n ** 18n }) as never,
+        );
+        vi.mocked(getNativeBalance).mockImplementation(async (_c, a) => (a === dest ? balance : 1000n));
+        vi.mocked(getGasRefuelQuote).mockImplementation(async (_from, _to, amount) => ({
+          ...refuelQuote(),
+          depositWei: amount + 10n,
+          expectedWei: amount,
+          minDeliveredWei: amount,
+          expiresAtMs: Date.now() + 60000,
+          tx: { to: GASZIP_DEPOSIT, data: "0x010037", value: amount + 10n },
+        }));
+      });
+      test.each([
+        { cost: 101n, expiry: 60000 },
+        { cost: 100n, expiry: -1 },
+      ])("refuses a more expensive or stale quote $cost $expiry", async ({ cost, expiry }) => {
+        vi.mocked(getGasRefuelQuote).mockResolvedValueOnce({
+          ...refuelQuote(),
+          depositWei: cost,
+          tx: { to: GASZIP_DEPOSIT, data: "0x010037", value: cost },
+          expiresAtMs: Date.now() + expiry,
+        });
+        const result = await run([funding()]);
+        expect(mockWalletClient.sendTransaction).not.toHaveBeenCalled();
+        expect(result.results.bounded.error).toMatchObject({
+          code: "GAS_FUNDING_REQUIRED",
+          recoverable: true,
+          message: expect.stringContaining(formatAddress(dest)),
+        });
+      });
+      test("re-quotes only the remaining shortfall and retains the original cap", async () => {
+        balance = 30n;
+        const result = await run([funding()]);
+        expect(result.status).toBe("completed");
+        expect(result.results.bounded.actualOutput?.amount).toBe(70n);
+        expect(result.plan[0].gasFunding?.maxDepositWei).toBe("100");
+        expect(result.metadata?.gasRefuels?.[0]).toMatchObject({
+          stepId: "bounded",
+          requiredBalanceWei: "90",
+          minDeliveredWei: "60",
+        });
+      });
+      test("sends what the fallback quoted, asked for at most what was approved, and waits for it", async () => {
+        const DELORA = "0x12B797D9d7947c4cb97e87178182835e31530597";
+        vi.mocked(getGasRefuelQuote).mockResolvedValueOnce({
+          ...refuelQuote(),
+          provider: "delora",
+          depositWei: 95n,
+          expectedWei: 91n,
+          expiresAtMs: Date.now() + 60000,
+          tx: { to: DELORA, data: "0x1234", value: 95n },
+        });
+        const result = await run([funding()]);
+        expect(result.status).toBe("completed");
+        expect(vi.mocked(getGasRefuelQuote).mock.lastCall?.[5]).toEqual({ maxDepositWei: 100n, fallback: true });
+        expect(mockWalletClient.sendTransaction).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ to: DELORA, data: "0x1234", value: 95n }),
+        );
+        expect(result.metadata?.gasRefuels?.[0]).toMatchObject({ provider: "delora", requiredBalanceWei: "90" });
+      });
+      test("manual funding requires no deposit or wallet request", async () => {
+        balance = 90n;
+        const result = await run([funding()]);
+        expect(result.status).toBe("completed");
+        expect(result.results.bounded.actualOutput?.amount).toBe(0n);
+        expect(mockWalletClient.sendTransaction).not.toHaveBeenCalled();
+        expect(getGasRefuelQuote).not.toHaveBeenCalled();
+      });
+      test("an increase in the sender gas limit cannot eat held funds", async () => {
+        vi.mocked(estimateGas).mockResolvedValue(100000n);
+        expect((await run([funding()])).status).toBe("paused");
+        expect(mockWalletClient.sendTransaction).not.toHaveBeenCalled();
+      });
+      test("a gap covered while the wallet switches chains sends nothing", async () => {
+        vi.mocked(mockWalletClient.switchChain).mockImplementationOnce(async () => {
+          balance = 90n;
+        });
+        const result = await run([funding()]);
+        expect(result.status).toBe("completed");
+        expect(mockWalletClient.sendTransaction).not.toHaveBeenCalled();
+      });
+      test("a lower balance at signing still protects the reserve", async () => {
+        vi.mocked(getPublicClient).mockImplementation(
+          () => ({ getGasPrice: async () => 1n, getBalance: async () => 130n }) as never,
+        );
+        const result = await run([funding()]);
+        expect(mockWalletClient.sendTransaction).not.toHaveBeenCalled();
+        expect(result.plan[0].error?.code).toBe("GAS_FUNDING_REQUIRED");
+      });
+      test("source keeps enough for other obligations", async () => {
+        vi.mocked(getNativeBalance).mockImplementation(async (_c, a) => (a === dest ? 0n : 149n));
+        expect((await run([funding()])).status).toBe("paused");
+        expect(mockWalletClient.sendTransaction).not.toHaveBeenCalled();
+      });
+      describe("from a smart wallet", () => {
+        beforeEach(() => {
+          mockState.accounts = {
+            [WALLET]: {
+              kind: "smart",
+              address: WALLET,
+              deployments: { 8453: { chainId: 8453, atomic: "supported" } },
+              fetchedAt: 1,
+            },
+          };
+        });
+        test("it must still cover the deposit and the reserved gas after the quote", async () => {
+          const sendCalls = vi.fn();
+          Object.assign(mockWalletClient, { sendCalls });
+          let reads = 0;
+          vi.mocked(getNativeBalance).mockImplementation(async (_c, a) =>
+            a === dest ? 0n : ++reads === 1 ? 1000n : 149n,
+          );
+          const paused = await run([funding()]);
+          expect(sendCalls).not.toHaveBeenCalled();
+          expect(paused.plan[0].error?.code).toBe("GAS_FUNDING_REQUIRED");
+        });
+        test("after a timeout the saved bundle is looked up, not sent or quoted again", async () => {
+          const sendCalls = vi.fn().mockResolvedValue({ id: "bundle" });
+          const hash = `0x${"11".repeat(32)}`;
+          const mined = {
+            status: "success",
+            receipts: [{ status: "success", transactionHash: hash, logs: [] }],
+          };
+          const waitForCallsStatus = vi.fn().mockRejectedValueOnce(new Error("Timed out")).mockResolvedValue(mined);
+          const getCallsStatus = vi.fn().mockResolvedValue(mined);
+          vi.mocked(getPublicClient).mockReturnValue({
+            getGasPrice: async () => 1n,
+            getTransactionReceipt: async () => ({ status: "success", logs: [] }),
+          } as never);
+          Object.assign(mockWalletClient, { sendCalls, waitForCallsStatus, getCallsStatus });
+          const paused = await run([funding()]);
+          expect(paused.status).toBe("paused");
+          const { finalValue: done } = await consumeGenerator(
+            // As Retry does it: the failed step is pending again.
+            executeConsolidationPlan(
+              {
+                ...structuredClone(paused),
+                results: {},
+                plan: [{ ...structuredClone(paused.plan[0]), status: "pending" }],
+              },
+              mockWalletClient,
+            ),
+          );
+          expect(done.status).toBe("completed");
+          expect(sendCalls).toHaveBeenCalledOnce();
+          expect(done.results.bounded.transactionHash).toBe(hash);
+          expect(getGasRefuelQuote).toHaveBeenCalledOnce();
+        });
+      });
+      test("a fee increase after confirmed local payment pauses without a second send", async () => {
+        vi.mocked(mockWalletClient.sendTransaction).mockImplementation(async () => {
+          balance = 90n;
+          vi.mocked(getPublicClient).mockImplementation(() => ({ getGasPrice: async () => 2n }) as never);
+          return "0x1234";
+        });
+        const result = await run([funding(8453)]);
+        expect(result.status).toBe("paused");
+        expect(result.plan[0].error?.message).toContain(formatAddress(dest));
+        expect(mockWalletClient.sendTransaction).toHaveBeenCalledOnce();
+      });
+      test.each([90n, 89n])(
+        "waits report enough only after the refreshed requirement passes at %s",
+        async (current) => {
+          const send = funding();
+          send.status = "success";
+          mockState.results.bounded = { stepId: "bounded", status: "success", chainId: 8453 };
+          const record = {
+            provider: "gaszip" as const,
+            txHash: "0x01",
+            stepId: "bounded",
+            fromChainId: 8453,
+            toChainId: 10,
+            toAddress: dest as Address,
+            baselineWei: "0",
+            minDeliveredWei: "90",
+            requiredBalanceWei: "90",
+          };
+          mockState.metadata = { gasRefuels: [{ ...record, stepId: "previous", txHash: "0x02" }, record] };
+          balance = current;
+          const progress = vi.fn();
+          vi.mocked(waitForRefuelDelivery).mockImplementationOnce(async (_record, _timeout, _interval, report) =>
+            report?.(true),
+          );
+          mockState.plan = [
+            send,
+            {
+              ...send,
+              id: "wait",
+              status: "pending",
+              type: "gas-topup-wait",
+              gasFunding: undefined,
+              inputTokens: [{ ...send.outputToken, provenance: "bounded" }],
+            },
+          ];
+          await consumeGenerator(executeConsolidationPlan(mockState, mockWalletClient, { onStepProgress: progress }));
+          expect(progress.mock.calls.some(([event]) => event.delivered)).toBe(current === 90n);
+          expect(waitForRefuelDelivery).toHaveBeenCalledOnce();
+          expect(vi.mocked(waitForRefuelDelivery).mock.calls[0][0].txHash).toBe("0x01");
+        },
+      );
+    });
     test("cross-chain destination sends the refuel deposit and stores the delivery record", async () => {
       vi.mocked(getGasRefuelQuote).mockResolvedValueOnce(refuelQuote());
 
@@ -3231,6 +3481,7 @@ describe("Additional edge cases for complete coverage", () => {
         toChainId: 10,
         toAddress: WALLET,
         baselineWei: "777",
+        depositWei: "1500000000000000",
         minDeliveredWei: "1400000000000000",
       });
     });
@@ -3355,6 +3606,7 @@ describe("Additional edge cases for complete coverage", () => {
             toChainId: 10,
             toAddress: WALLET,
             baselineWei: "777",
+            depositWei: "1500000000000000",
             minDeliveredWei: "1400000000000000",
           },
         ],
@@ -3619,7 +3871,10 @@ describe("planning/execution op estimator equivalence", () => {
 
   const NATIVE = "0x0000000000000000000000000000000000000000" as Address;
   const SRC_USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
-  const SRC_CHAIN = 1;
+  // A chain without Settler routes: on Settler route chains planning reserves
+  // the larger `settler-route` budget before the race on purpose (R15), so the
+  // op multisets for Delora-only plans are compared where no race happens.
+  const SRC_CHAIN = 100;
   const DST_CHAIN = 10;
 
   // Distinct ERC20 addresses for swap inputs (1..N).
@@ -3833,6 +4088,7 @@ describe("gnosis omnibridge steps", () => {
       expect.objectContaining({ token: USDCE_GNOSIS, chainId: GNOSIS }),
       expect.any(Function),
       undefined,
+      expect.any(Function), // saves the balance from before
     );
     expect(finalState.results["gb-in-1"].status).toBe("success");
     expect(finalState.results["gb-in-1"].transactionHash).toBe("0xnewdeposit");
@@ -4024,6 +4280,62 @@ describe("gnosis omnibridge steps", () => {
     expect(executeOmnibridgeClaim).not.toHaveBeenCalled();
   });
 
+  test("both bridges go before either wait, and each claim gets the amount of its own bridge", async () => {
+    const USDC_OP = "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85" as Address;
+    const step = (
+      id: string,
+      type: TransactionStep["type"],
+      from: TokenAmount[],
+      to: TokenAmount,
+    ): TransactionStep => ({
+      id,
+      type,
+      status: "pending",
+      chainId: type === "gnosis-bridge" || type === "bridge" ? from[0].chainId : 1,
+      inputTokens: from as TransactionStep["inputTokens"],
+      outputToken: { ...to, provenance: id },
+    });
+    const onGnosis = makeToken(USDCE_GNOSIS, 1000000n, GNOSIS);
+    const onOptimism = makeToken(USDC_OP, 300000n, 10);
+    const exited = makeToken(USDC_MAINNET, 1000000n, 1, { provenance: "gb" });
+    const burned = makeToken(USDC_MAINNET, 300000n, 1, { provenance: "b" });
+    // Out of the order of their ids, as the planner gives them.
+    mockState.plan = [
+      step("gb", "gnosis-bridge", [onGnosis], exited),
+      step("b", "bridge", [onOptimism], burned),
+      step("gw", "gnosis-wait", [exited], exited),
+      step("a", "attestation", [burned], burned),
+      step("gc", "gnosis-claim", [exited], exited),
+      step("c", "claim", [burned], burned),
+    ];
+    vi.mocked(executeCCTPBurn).mockResolvedValue(["0xburn", 10]);
+    vi.mocked(executeCCTPMint).mockResolvedValue(["0xmint", []]);
+    const attestation = {
+      message: `0x${"00".repeat(32)}`,
+      attestation: `0x${"00".repeat(65)}`,
+      status: "complete",
+      decodedMessage: {
+        nonce: `0x${"00".repeat(32)}`,
+        destinationDomain: "0",
+        decodedMessageBody: { amount: "300000", feeExecuted: "100" },
+      },
+    } as Awaited<ReturnType<typeof retrieveAttestations>>[number];
+    // Reset: a test above leaves an answer that it never used.
+    vi.mocked(retrieveAttestations).mockReset().mockResolvedValue([attestation]);
+
+    const { finalValue: finalState } = await consumeGenerator(executeConsolidationPlan(mockState, mockWalletClient));
+
+    expect(finalState.status).toBe("completed");
+    const calledAt = (mock: unknown) => vi.mocked(mock as () => void).mock.invocationCallOrder[0];
+    expect(calledAt(executeCCTPBurn)).toBeLessThan(calledAt(retrieveOmnibridgeClaims));
+    expect(vi.mocked(retrieveOmnibridgeClaims).mock.calls[0][0]).toEqual(["0xgnosisburn"]);
+    expect(vi.mocked(retrieveAttestations).mock.calls[0][0]).toEqual([["0xburn", 10]]);
+    expect(vi.mocked(executeOmnibridgeClaim).mock.calls[0][0]).toEqual([makeClaim("1000000")]);
+    expect(vi.mocked(executeCCTPMint).mock.calls[0][0]).toEqual([attestation]);
+    expect(finalState.results.gc.actualOutput?.amount).toBe(1000000n);
+    expect(finalState.results.c.actualOutput?.amount).toBe(299900n);
+  });
+
   test("failed gnosis-bridge cascades skips through gnosis-wait and gnosis-claim", async () => {
     const bridge: TransactionStep = {
       id: "gb-1",
@@ -4115,6 +4427,9 @@ describe("gnosis omnibridge steps", () => {
         to: "0x0392A2F5Ac47388945D8c84212469F545fAE52B2", // the transmuter, not the legacy USDC token
         logs: [],
       }),
+      // Nothing was sent after the withdraw.
+      getTransaction: vi.fn().mockResolvedValue({ from: WALLET, nonce: 7 }),
+      getTransactionCount: vi.fn().mockResolvedValue(8),
       // biome-ignore lint/suspicious/noExplicitAny: minimal stub for verify-before-retry
     } as any);
 

@@ -9,5 +9,8 @@
  */
 export const OCTOCASH_SWAP_FEE = 0.001;
 
+/** What Delora itself takes of the input of each swap (0.0015 = 0.15%). Not in its docs or its quotes: it was measured. */
+export const DELORA_PROTOCOL_FEE = 0.0015;
+
 /** Integrator identifier registered in the Delora Partner Portal. */
 export const DELORA_INTEGRATOR: string = import.meta.env.VITE_DELORA_INTEGRATOR || "octocash";

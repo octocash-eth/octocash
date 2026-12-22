@@ -1,12 +1,9 @@
 import type { LucideIcon } from "lucide-react";
-import { Filter } from "lucide-react";
-
-import { Button } from "../ui/button";
 import type { WalletTable } from "./features";
 import { FilterDropdown, type FilterOption } from "./filter-dropdown";
 
 export interface WalletTableFilterConfig {
-  /** Column whose `isAnyOf` filter this dropdown drives. */
+  /** Column whose `isAnyOf` filter this filter drives. */
   columnId: string;
   label: string;
   icon: LucideIcon;
@@ -14,81 +11,42 @@ export interface WalletTableFilterConfig {
   options: readonly FilterOption[];
 }
 
+/** The table is the single source of truth for what's filtered. */
+export function setFilter(table: WalletTable, columnId: string, value: unknown) {
+  // An empty value is dropped by the filter's `autoRemove`.
+  table.getColumn(columnId)?.setFilterValue(value);
+}
+
+/** Clears the search and every filter. */
+export function clearFilters(table: WalletTable) {
+  table.resetColumnFilters(true);
+}
+
+/** The values currently selected in a column's `isAnyOf` filter. */
+export function selectedValues(table: WalletTable, columnId: string): readonly string[] {
+  const value = table.state.columnFilters.find((filter) => filter.id === columnId)?.value;
+  return Array.isArray(value) ? value : [];
+}
+
+export function toggleFilterValue(table: WalletTable, columnId: string, value: string) {
+  const current = selectedValues(table, columnId);
+  setFilter(table, columnId, current.includes(value) ? current.filter((item) => item !== value) : [...current, value]);
+}
+
 interface WalletTableFiltersProps {
   table: WalletTable;
   filterConfigs: readonly WalletTableFilterConfig[];
 }
 
-/** The values currently selected in a column's `isAnyOf` filter. */
-function selectedValues(filterValue: unknown): string[] {
-  return Array.isArray(filterValue) ? filterValue.filter((value): value is string => typeof value === "string") : [];
-}
-
-/**
- * Multi-select dropdowns over the table's own column filters. The table is
- * the single source of truth for what's selected; every change also sends
- * the user back to page 1, since the table keeps `autoResetPageIndex` off.
- */
+/** One multi-select dropdown per filterable column. */
 export function WalletTableFilters({ table, filterConfigs }: WalletTableFiltersProps) {
-  const { columnFilters } = table.state;
-  const hasActiveFilters = columnFilters.length > 0;
-
-  const setColumnValues = (columnId: string, update: (current: string[]) => string[]) => {
-    // An empty selection is dropped by the filter's `autoRemove`.
-    table.getColumn(columnId)?.setFilterValue((previous: unknown) => update(selectedValues(previous)));
-    table.setPageIndex(0);
-  };
-
-  const onClearAll = () => {
-    table.resetColumnFilters(true);
-    table.setPageIndex(0);
-  };
-
-  return (
-    <div className="flex w-full flex-col gap-2 md:w-auto md:flex-row md:items-center md:gap-2 md:flex-1">
-      {/* Mobile: top line with the "Filter by" label and "Clear all".
-          Desktop: `contents` dissolves this wrapper so the children sit inline. */}
-      <div className="flex items-center gap-2 md:contents">
-        <span className="text-sm font-medium">
-          <Filter className="h-4 w-4 inline-block mr-1" />
-          Filter by
-        </span>
-
-        <Button
-          disabled={!hasActiveFilters}
-          variant="ghost"
-          size="sm"
-          onClick={onClearAll}
-          className="text-xs md:order-last"
-        >
-          Clear all
-        </Button>
-      </div>
-
-      {/* Mobile: bottom line with the filter dropdowns.
-          Desktop: `contents` dissolves this wrapper so dropdowns sit inline. */}
-      <div className="flex items-center gap-2 flex-wrap md:contents">
-        {filterConfigs.map((config) => (
-          <FilterDropdown
-            key={config.columnId}
-            icon={config.icon}
-            label={config.label}
-            selectedValues={selectedValues(columnFilters.find((filter) => filter.id === config.columnId)?.value)}
-            options={config.options}
-            onToggle={(value, isSelected) =>
-              setColumnValues(config.columnId, (current) =>
-                isSelected
-                  ? current.includes(value)
-                    ? current
-                    : [...current, value]
-                  : current.filter((item) => item !== value),
-              )
-            }
-            onClear={() => setColumnValues(config.columnId, () => [])}
-            emptyMessage={config.emptyMessage}
-          />
-        ))}
-      </div>
-    </div>
-  );
+  return filterConfigs.map(({ columnId, ...config }) => (
+    <FilterDropdown
+      key={columnId}
+      {...config}
+      selectedValues={selectedValues(table, columnId)}
+      onToggle={(value) => toggleFilterValue(table, columnId, value)}
+      onClear={() => setFilter(table, columnId, [])}
+    />
+  ));
 }

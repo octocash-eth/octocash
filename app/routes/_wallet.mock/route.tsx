@@ -1,8 +1,12 @@
 import { useId, useState } from "react";
-import type { Address } from "viem";
+import { type Address, zeroAddress } from "viem";
+import { RunPaused, RunProgress } from "~/components/run/run-progress";
+import { RunResult } from "~/components/run/run-result";
+import { RunReview } from "~/components/run/run-review";
 import { SiteHeader } from "~/components/site";
-import { TransactionPlanViewer } from "~/components/transaction-plan";
-import type { ConsolidationState, TransactionStep } from "~/lib/types";
+import { SolidArrow } from "~/components/ui/solid-arrow";
+import { priceKey } from "~/lib/run-record";
+import type { ConsolidationState, StepAnswer, TokenAmount, TransactionStep } from "~/lib/types";
 import { generateMeta } from "~/utils/meta";
 
 export function meta() {
@@ -625,7 +629,7 @@ const pausedState: ConsolidationState = {
       error: {
         code: "ATTESTATION_TIMEOUT",
         title: "Bridge attestation not received within 1 minute",
-        message: "The money may be stuck in CCTPv2, use the history page to resume the transaction.",
+        message: "The money may be stuck in CCTPv2, use Resume from History to continue the transaction.",
         recoverable: true,
         timestamp: Date.now(),
       },
@@ -829,7 +833,11 @@ const mockScenarios = [
   {
     id: "happy-path",
     title: "Happy Path - Multi-Chain Consolidation",
-    description: "All steps succeed. 0.2 ETH (Polygon) + 1 USDC (Optimism) → WBTC (Ethereum)",
+    description: (
+      <>
+        All steps succeed. 0.2 ETH (Polygon) + 1 USDC (Optimism) <SolidArrow label="to" /> WBTC (Ethereum)
+      </>
+    ),
     state: happyPathState,
   },
   {
@@ -847,7 +855,11 @@ const mockScenarios = [
   {
     id: "simple-swap",
     title: "Simple Same-Chain Swap",
-    description: "Single swap on Ethereum: USDC → WBTC",
+    description: (
+      <>
+        Single swap on Ethereum: USDC <SolidArrow label="to" /> WBTC
+      </>
+    ),
     state: simpleSwapState,
   },
   {
@@ -857,6 +869,237 @@ const mockScenarios = [
     state: executingState,
   },
 ];
+
+const nothing = () => {};
+
+const OTHER_WALLET = "0x7A3f00000000000000000000000000000000C8E2" as Address;
+const sold: TokenAmount[] = [
+  { token: WETH_POLYGON, amount: 842100000000000000n, symbol: "WETH", decimals: 18 },
+  { token: USDT_OPTIMISM, amount: 310500000n, symbol: "USDT", decimals: 6, chainId: 10 },
+  { token: zeroAddress, amount: 120000000000000000000n, symbol: "POL", decimals: 18 },
+  { token: USDC_POLYGON, amount: 88000000n, symbol: "USDC", decimals: 6 },
+  { token: WBTC_ADDRESS, amount: 120000n, symbol: "WBTC", decimals: 8, chainId: 1 },
+  { token: USDC_OPTIMISM, amount: 41250000n, symbol: "USDC", decimals: 6, chainId: 10 },
+  { token: USDC_ETHEREUM, amount: 12000000n, symbol: "USDC", decimals: 6, chainId: 1 },
+  // Not worth moving.
+  { token: USDT_OPTIMISM, amount: 400000n, symbol: "USDT", decimals: 6, chainId: 10, walletAddress: OTHER_WALLET },
+].map((token) => ({ chainId: 137, walletAddress: WALLET, ...token }));
+const usdc = (chainId: number, token: Address, dollars: number, walletAddress = WALLET): TokenAmount => ({
+  token,
+  chainId,
+  walletAddress,
+  symbol: "USDC",
+  decimals: 6,
+  amount: BigInt(dollars * 1e6),
+});
+type Inputs = TransactionStep["inputTokens"];
+const pending = (step: Omit<TransactionStep, "status">): TransactionStep => ({ status: "pending", ...step });
+const from = (chainId: number) =>
+  sold
+    .filter((token) => token.chainId === chainId && token.walletAddress === WALLET)
+    // Two are kept for the network fees.
+    .map((token) => (token.symbol === "POL" ? { ...token, amount: token.amount - 2n * 10n ** 18n } : token)) as Inputs;
+const reviewState: ConsolidationState = {
+  id: "review",
+  status: "ready",
+  plan: [
+    pending({
+      id: "a",
+      type: "swap",
+      chainId: 137,
+      inputTokens: from(137),
+      outputToken: usdc(137, USDC_POLYGON, 2712),
+    }),
+    pending({
+      id: "b",
+      type: "bridge",
+      chainId: 137,
+      inputTokens: [{ ...usdc(137, USDC_POLYGON, 2712), provenance: "a" }],
+      outputToken: usdc(1, USDC_ETHEREUM, 2712),
+    }),
+    pending({ id: "c", type: "swap", chainId: 10, inputTokens: from(10), outputToken: usdc(10, USDC_OPTIMISM, 351) }),
+    pending({
+      id: "d",
+      type: "bridge",
+      chainId: 10,
+      inputTokens: [{ ...usdc(10, USDC_OPTIMISM, 351), provenance: "c" }],
+      outputToken: usdc(1, USDC_ETHEREUM, 351),
+    }),
+    pending({
+      id: "claim",
+      type: "claim",
+      chainId: 1,
+      inputTokens: [
+        { ...usdc(1, USDC_ETHEREUM, 2712), provenance: "b" },
+        { ...usdc(1, USDC_ETHEREUM, 351), provenance: "d" },
+      ],
+      outputToken: usdc(1, USDC_ETHEREUM, 3063),
+    }),
+    pending({ id: "e", type: "swap", chainId: 1, inputTokens: from(1), outputToken: usdc(1, USDC_ETHEREUM, 119) }),
+  ],
+  currentStepIndex: 0,
+  sourceTokens: sold,
+  destinationToken: usdc(1, USDC_ETHEREUM, 0),
+  results: {},
+  prices: Object.fromEntries(
+    [...sold, usdc(1, USDC_ETHEREUM, 0)].map((token) => [
+      priceKey(token),
+      { WETH: 3000, WBTC: 90000 }[token.symbol ?? ""] ?? 1,
+    ]),
+  ),
+  createdAt: Date.now(),
+  updatedAt: Date.now(),
+};
+const paymentState: ConsolidationState = {
+  ...reviewState,
+  id: "review-payment",
+  payment: { amount: 3000000000n, recipient: OTHER_WALLET, recipientIsOwn: false },
+  plan: [
+    ...reviewState.plan,
+    pending({
+      id: "pay",
+      type: "transfer",
+      chainId: 1,
+      exactAmount: 3000000000n,
+      inputTokens: [
+        { ...usdc(1, USDC_ETHEREUM, 3063), provenance: "claim" },
+        { ...usdc(1, USDC_ETHEREUM, 119), provenance: "e" },
+      ],
+      outputToken: usdc(1, USDC_ETHEREUM, 3000, OTHER_WALLET),
+    }),
+  ],
+};
+/** A skipped step that may have been sent, with each thing that the chain can say about it. */
+const LOOKS: StepAnswer[] = [
+  { kind: "sent", hash: `0x${"ab".repeat(32)}`, isFinal: true },
+  { kind: "not-sent" },
+  { kind: "checking" },
+  { kind: "waiting" },
+  { kind: "part", moved: [{ token: USDC_ETHEREUM, amount: 60_000000n }] },
+];
+const lookedUpState: ConsolidationState = {
+  ...reviewState,
+  id: "looked-up",
+  status: "partial",
+  answers: Object.fromEntries(LOOKS.map((answer) => [answer.kind, answer])),
+  plan: LOOKS.map((answer, index) => ({
+    ...pending({
+      id: answer.kind,
+      type: "swap",
+      chainId: 1,
+      inputTokens: [{ ...sold[index], chainId: 1 }],
+      outputToken: usdc(1, USDC_ETHEREUM, 100 * (index + 1)),
+    }),
+    status: "skipped" as const,
+    error: { code: "TIMEOUT", title: "Transaction took too long", message: "" } as TransactionStep["error"],
+  })),
+};
+/** Tokens of which only a part was, or will be, moved. */
+const partsPlan = [
+  pending({
+    id: "stays",
+    type: "swap",
+    chainId: 1,
+    inputTokens: [{ ...sold[1], chainId: 1, amount: (sold[1].amount * 2n) / 3n }],
+    outputToken: usdc(1, USDC_ETHEREUM, 207),
+  }),
+  pending({
+    id: "part",
+    type: "swap",
+    chainId: 1,
+    inputTokens: [{ ...sold[0], chainId: 1 }],
+    outputToken: usdc(1, USDC_ETHEREUM, 900),
+  }),
+];
+const partsReview: ConsolidationState = {
+  ...reviewState,
+  id: "parts-review",
+  plan: partsPlan,
+  sourceTokens: [
+    { ...sold[1], chainId: 1 },
+    { ...sold[0], chainId: 1 },
+  ],
+};
+const partsDone: ConsolidationState = {
+  ...partsReview,
+  id: "parts-done",
+  status: "partial",
+  answers: { part: { kind: "part", moved: [{ token: sold[0].token, amount: sold[0].amount / 2n }] } },
+  plan: [
+    { ...partsPlan[0], status: "success" },
+    {
+      ...partsPlan[1],
+      status: "skipped",
+      error: { code: "TIMEOUT", title: "", message: "" } as TransactionStep["error"],
+    },
+  ],
+};
+mockScenarios.push(
+  { id: "parts-review", title: "Review of parts", description: "A part stays", state: partsReview },
+  {
+    id: "parts-done",
+    title: "Parts, after the run",
+    description: "A part stayed, a part isn't sent",
+    state: partsDone,
+  },
+  { id: "looked-up", title: "Skipped steps, looked up", description: "One for each answer", state: lookedUpState },
+  { id: "review", title: "Review", description: "Eight tokens, before the start", state: reviewState },
+  { id: "review-payment", title: "Review of a payment", description: "To someone else", state: paymentState },
+);
+
+/** The part of the run page that shows this state. Its buttons do nothing. */
+function MockRun({ state: mock }: { state: ConsolidationState }) {
+  const state: ConsolidationState = {
+    ...mock,
+    // The scenarios only have a plan; what enters it from outside is what was selected.
+    sourceTokens:
+      mock.status === "ready" || mock.id === partsDone.id
+        ? mock.sourceTokens
+        : mock.plan.flatMap((step) => step.inputTokens).filter((input) => input.provenance === undefined),
+    destinationIsOwn: true,
+  };
+  switch (state.status) {
+    case "completed":
+    case "partial":
+      return <RunResult state={state} />;
+    case "executing":
+      return <RunProgress state={state} />;
+    case "paused":
+      return (
+        <RunPaused
+          state={state}
+          missingSigners={[]}
+          canSkip
+          startError={null}
+          isStarting={false}
+          isConnecting={false}
+          otherRun={null}
+          onResume={nothing}
+          onRetry={nothing}
+          onSkip={nothing}
+        />
+      );
+    default:
+      return (
+        <RunReview
+          view={{
+            phase: "review",
+            planningPhase: null,
+            planError: "",
+            planWarnings: [],
+            attemptCount: 0,
+            missingSigners: [],
+            startError: null,
+            isStarting: false,
+          }}
+          state={state}
+          otherRun={null}
+          onStart={nothing}
+          onReplan={nothing}
+        />
+      );
+  }
+}
 
 export default function MockPage() {
   const [selectedScenario, setSelectedScenario] = useState(mockScenarios[0].id);
@@ -894,10 +1137,7 @@ export default function MockPage() {
         </div>
 
         {/* Transaction Plan View */}
-        <TransactionPlanViewer
-          state={currentScenario.state}
-          onComplete={(state) => console.log("Consolidation complete:", state)}
-        />
+        <MockRun state={currentScenario.state} />
 
         {/* Scenario Details */}
         <div className="mt-8 p-6 bg-white rounded-lg border border-gray-200">

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { type Address, type PublicClient, parseUnits, type Transport } from "viem";
 import { arbitrum, base, mainnet, optimism, polygon } from "viem/chains";
 import { beforeEach, describe, expect, test, vi } from "vitest";

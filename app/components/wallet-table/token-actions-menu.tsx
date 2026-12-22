@@ -1,65 +1,60 @@
-import { MoreHorizontal } from "lucide-react";
-import type * as React from "react";
+import { Copy, ExternalLink, MoreHorizontal } from "lucide-react";
 import { zeroAddress } from "viem";
+import { addressUrl } from "~/components/address/address-link";
 import { Button } from "~/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { supportedChains } from "~/data/supported-chains";
 import type { TokenAmount } from "~/lib/types";
 
-export function getExplorerUrl(chainId: number, tokenAddress: string | undefined, walletAddress: string): string {
+function getExplorerUrl(chainId: number, tokenAddress: string, walletAddress: string): string {
+  if (tokenAddress === zeroAddress) return addressUrl(walletAddress, chainId) ?? "";
   const chain = supportedChains.find((c) => c.id === chainId);
-  if (!chain) {
-    return "";
-  }
-  if (!tokenAddress || tokenAddress === zeroAddress) {
-    return `${chain.explorerUrl}/address/${walletAddress}`;
-  }
+  if (!chain) return "";
   return `${chain.explorerUrl}/token/${tokenAddress}?a=${walletAddress}`;
 }
 
 interface TokenActionsMenuProps {
   token: TokenAmount;
-  trigger?: React.ReactNode;
+  /** Says which token the menu is for, such as "USDC on Base, 0x7A3f..C8E2". */
+  tokenLabel: string;
+  isSafe?: boolean;
 }
 
-/**
- * The row actions menu shared by the desktop table column and the mobile card
- * list, so both surfaces expose the exact same actions. Pass `trigger` to
- * override the default "three dots" button.
- */
-export function TokenActionsMenu({ token, trigger }: TokenActionsMenuProps) {
+/** The "⋯" menu of a token card. */
+export function TokenActionsMenu({ token, tokenLabel, isSafe = false }: TokenActionsMenuProps) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        {trigger ?? (
-          <Button variant="ghost" className="h-8 w-8 p-0">
-            <span className="sr-only">Open menu</span>
-            <MoreHorizontal className="h-4 w-4" />
-          </Button>
-        )}
+        <Button
+          variant="ghost"
+          aria-label={`Actions for ${tokenLabel}`}
+          // A finger needs more room than the circle has.
+          className="relative size-8 rounded-full bg-primary/10 p-0 text-pink-700 after:absolute after:-inset-1.5 hover:bg-primary/25 hover:text-pink-700 has-[>svg]:px-0 data-[state=open]:bg-primary/25 dark:bg-primary/15 dark:text-pink-400 dark:hover:bg-primary/30 dark:data-[state=open]:bg-primary/30"
+        >
+          <MoreHorizontal />
+        </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        <DropdownMenuLabel>Actions</DropdownMenuLabel>
-        <DropdownMenuItem onClick={() => navigator.clipboard.writeText(token.walletAddress)}>
-          Copy wallet address
+        {token.token !== zeroAddress && (
+          <DropdownMenuItem onSelect={() => navigator.clipboard.writeText(token.token)}>
+            <Copy />
+            Copy token address
+          </DropdownMenuItem>
+        )}
+        <DropdownMenuItem onSelect={() => navigator.clipboard.writeText(token.walletAddress)}>
+          <Copy />
+          {isSafe ? "Copy Safe address" : "Copy wallet address"}
         </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem>View details</DropdownMenuItem>
         <DropdownMenuItem
-          onClick={() => {
-            if (token.token) {
-              window.open(getExplorerUrl(token.chainId, token.token, token.walletAddress), "_blank");
-            }
-          }}
+          onSelect={() => window.open(getExplorerUrl(token.chainId, token.token, token.walletAddress), "_blank")}
         >
-          View on explorer
+          <ExternalLink />
+          View token on explorer
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>

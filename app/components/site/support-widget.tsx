@@ -309,13 +309,22 @@ export function SupportWidget() {
   if (!mounted) return null;
 
   return createPortal(
-    <div ref={wrapperRef} data-support-widget>
+    <div
+      ref={wrapperRef}
+      data-support-widget
+      // On mobile, in line with the button in the dashboard's selection bar, which leaves room for it.
+      className="[--support-bottom:1rem] max-md:[body:has([data-slot=selection-bar])_&]:[--support-bottom:18px]"
+    >
       <Button
         type="button"
         size="lg"
         data-support-trigger
+        aria-label="Get Support"
         className={cn(
-          "pointer-events-auto fixed bottom-4 right-4 z-[100] shadow-lg max-md:size-12 max-md:rounded-full max-md:p-0",
+          "pointer-events-auto fixed bottom-(--support-bottom) right-4 z-[100] shadow-lg max-md:size-12 max-md:rounded-full max-md:p-0",
+          // The main button of a run is on the right too: only the icon fits beside it.
+          "lg:[body:has([data-slot=run-layout])_&]:size-12 lg:[body:has([data-slot=run-layout])_&]:rounded-full lg:[body:has([data-slot=run-layout])_&]:p-0",
+          "max-md:[body:has([data-slot=selection-bar])_&]:shadow-none",
           // Hide the floating trigger while the manual-claim modal is open so
           // it doesn't sit on top of the dialog's dimmed overlay.
           manualClaimOpen && "hidden",
@@ -330,7 +339,7 @@ export function SupportWidget() {
         aria-controls={panelId}
       >
         <MessageSquareIcon />
-        <span className="hidden md:inline">Get Support</span>
+        <span className="hidden md:inline lg:[body:has([data-slot=run-layout])_&]:hidden">Get Support</span>
       </Button>
 
       {open && (
@@ -340,7 +349,7 @@ export function SupportWidget() {
           aria-modal="false"
           aria-labelledby={headingId}
           id={panelId}
-          className="pointer-events-auto fixed bottom-20 right-4 z-[101] w-[22rem] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-border bg-popover text-popover-foreground shadow-2xl"
+          className="pointer-events-auto fixed bottom-[calc(var(--support-bottom)+4rem)] right-4 z-[101] w-[22rem] max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-border bg-popover text-popover-foreground shadow-2xl"
         >
           <div className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2.5">
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -427,7 +436,7 @@ export function SupportWidget() {
                 rows={4}
                 required
                 className={cn(
-                  "placeholder:text-muted-foreground border-input dark:bg-input/30 w-full resize-none rounded-md border bg-transparent px-3 py-2 text-sm shadow-xs outline-none transition-[color,box-shadow]",
+                  "placeholder:text-muted-foreground border-input dark:bg-field w-full resize-none rounded-md border bg-transparent px-3 py-2 text-sm shadow-xs outline-none transition-[color,box-shadow]",
                   "focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[3px]",
                 )}
               />

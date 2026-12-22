@@ -1,5 +1,7 @@
+// @vitest-environment node
 import type { Address, Hex } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import { newGate } from "../../test/gate";
 import type { SendCallsBundleRecord, SmartStepExecution } from "./types";
 
 vi.mock("./send-calls", async (importOriginal) => ({
@@ -79,6 +81,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xbundlehash");
@@ -102,6 +105,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(sendCallsBundle).toHaveBeenCalledTimes(2);
@@ -127,12 +131,37 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xseq");
     // 1 refused atomic attempt + 2 sequential sub-bundles.
     expect(sendCallsBundle).toHaveBeenCalledTimes(3);
     expect(vi.mocked(sendCallsBundle).mock.calls[1][1]).toMatchObject({ forceAtomic: false, calls: [CALLS[0]] });
+  });
+
+  test("atomic-batch mode never degrades to sequential sub-bundles", async () => {
+    const atomicityError = Object.assign(new Error("wallet does not support atomic execution"), {
+      name: "AtomicityNotSupportedError",
+    });
+    vi.mocked(sendCallsBundle).mockRejectedValueOnce(atomicityError);
+    const send = (atomic: boolean) =>
+      sendCallsViaSmart({
+        client,
+        txId: "route",
+        chainId: 10,
+        execution: execution(atomic),
+        stepIds: ["step-1"],
+        calls: CALLS,
+        mode: "atomic-batch",
+        hooks: makeHooks(),
+        gate: newGate(),
+      });
+
+    await expect(send(true)).rejects.toThrow(/atomic/i);
+    await expect(send(false)).rejects.toThrow(/atomic/i);
+    // Only the refused atomic attempt went out; no single-call bundles.
+    expect(sendCallsBundle).toHaveBeenCalledTimes(1);
   });
 
   test("atomic-multicall mode keeps the Multicall3 wrapper (CCTP destinationCaller)", async () => {
@@ -146,9 +175,11 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-multicall",
       hooks,
+      gate: newGate(),
     });
 
     const sent = vi.mocked(sendCallsBundle).mock.calls[0][1];
+    if (!("calls" in sent)) throw new Error("nothing was sent");
     expect(sent.calls).toHaveLength(1);
     expect(sent.calls[0].to).toBe("0xcA11bde05977b3631167028862bE2a173976CA11");
     expect(sent.calls[0].data).toContain("82ad56cb"); // aggregate3 selector
@@ -167,6 +198,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xbundlehash");
@@ -190,6 +222,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xminedhash");
@@ -211,6 +244,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xanchored");
@@ -231,6 +265,7 @@ describe("sendCallsViaSmart", () => {
         calls: CALLS,
         mode: "atomic-steps",
         hooks,
+        gate: newGate(),
       }),
     ).rejects.toThrow(/Cannot verify the previous call bundle/);
     expect(sendCallsBundle).not.toHaveBeenCalled();
@@ -252,11 +287,35 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xbundlehash");
     expect(sendCallsBundle).toHaveBeenCalledTimes(1);
     expect(vi.mocked(sendCallsBundle).mock.calls[0][1]).not.toHaveProperty("existingBundleId", "bundle-1");
+  });
+
+  test.each([
+    ["the wallet reports success without receipts", record()],
+    ["the record was confirmed without a hash", record({ status: "confirmed" })],
+  ])("resume: a success that can't be settled is never sent again (%s)", async (_name, existing) => {
+    getCallsStatusMock.mockResolvedValue({ status: "success", receipts: [] });
+    const hooks = makeHooks(existing);
+
+    await expect(
+      sendCallsViaSmart({
+        client,
+        txId: "swap",
+        chainId: 10,
+        execution: execution(true),
+        stepIds: ["step-1"],
+        calls: CALLS,
+        mode: "atomic-steps",
+        hooks,
+        gate: newGate(),
+      }),
+    ).rejects.toMatchObject({ name: "SendUncertainError" });
+    expect(sendCallsBundle).not.toHaveBeenCalled();
   });
 
   test("sequential resume: a confirmed mid-way sub-bundle resumes at the NEXT call", async () => {
@@ -275,6 +334,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     // Only call index 1 is re-sent — call 0 already mined.
@@ -298,6 +358,7 @@ describe("sendCallsViaSmart", () => {
         calls: CALLS,
         mode: "atomic-steps",
         hooks,
+        gate: newGate(),
       }),
     ).rejects.toMatchObject({ name: "SendCallsError", bundleId: "bundle-x" });
   });

@@ -3,7 +3,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { type AccountsMap, toAccountsRecord } from "~/lib/accounts";
 import { planConsolidation } from "~/lib/planning";
 import type { PlanningPhase } from "~/lib/planning-progress";
-import type { ConsolidationState, DestinationToken, SourceToken } from "~/lib/types";
+import { assertOneScope, type RunScope } from "~/lib/run-scope";
+import type { ConsolidationState, DestinationToken, PaymentRecord, SourceToken } from "~/lib/types";
 import { useConnectedAddresses } from "./use-connected-addresses";
 
 /** Stable empty array so consumers' deps don't churn between renders. */
@@ -16,6 +17,14 @@ interface UseConsolidationPlanningOptions {
   planId: string; // Unique plan ID to use for this consolidation
   /** Account-kind lookup (enabled Safes + deployments); absent => all-EOA. */
   accounts?: AccountsMap;
+  /** Whose money the run uses; sources outside it are refused. Absent => the one the sources are in. */
+  scope?: RunScope;
+  /** Set it apart from an earlier plan with the same planId. */
+  revision?: number;
+  /** Runs first; what it throws is the planning error. Must be stable. */
+  beforePlanning?: () => Promise<void>;
+  /** Only for a payment: the plan then ends with a transfer of exactly this amount from `destinationToken.walletAddress`. */
+  payment?: PaymentRecord;
 }
 
 /**
@@ -28,10 +37,15 @@ export function useConsolidationPlanning({
   enabled = true,
   planId,
   accounts,
+  scope,
+  revision,
+  beforePlanning,
+  payment,
 }: UseConsolidationPlanningOptions) {
   const connectedWallets = useConnectedAddresses();
 
-  // Enabled Safe addresses count as plannable wallets alongside connected EOAs.
+  // All of them, whatever the scope: planning picks who may hold money, and needs the others to sign, pay fees and
+  // receive.
   const allWallets = useMemo(() => {
     const safeAddresses = Array.from(accounts?.values() ?? []).flatMap((account) =>
       account.kind === "safe" ? [account.address] : [],
@@ -76,12 +90,21 @@ export function useConsolidationPlanning({
   // outside planning so a settled (or cached) plan never shows a stale label.
   const [planningPhase, setPlanningPhase] = useState<PlanningPhase | null>(null);
 
-  const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ["consolidation-plan", planId, walletKey],
+  const { data, isLoading, isFetching, error, refetch } = useQuery({
+    queryKey: [
+      "consolidation-plan",
+      planId,
+      walletKey,
+      ...(revision === undefined ? [] : [revision]),
+      // Query keys are hashed as JSON, which has no bigint.
+      ...(payment ? [`pay:${payment.recipient.toLowerCase()}:${payment.amount.toString()}`] : []),
+    ],
     queryFn: async () => {
       setPlanningPhase(null);
+      assertOneScope(sourceTokens, accounts, scope);
+      await beforePlanning?.();
       const warnings: string[] = [];
-      const steps = await planConsolidation(
+      const args = [
         sourceTokens,
         destinationToken,
         allWallets,
@@ -89,7 +112,10 @@ export function useConsolidationPlanning({
         accounts,
         warnings,
         setPlanningPhase,
-      );
+      ] as const;
+      const steps = payment
+        ? await planConsolidation(...args, { recipient: payment.recipient, amount: payment.amount })
+        : await planConsolidation(...args);
       return { steps, warnings };
     },
     enabled: enabled && sourceTokens.length > 0,
@@ -119,10 +145,11 @@ export function useConsolidationPlanning({
       // Snapshot account kinds so a resumed execution (possibly days later)
       // doesn't depend on live Safe discovery.
       ...(accounts && accounts.size > 0 ? { accounts: toAccountsRecord(accounts) } : {}),
+      ...(payment ? { payment } : {}),
       createdAt: timestamp,
       updatedAt: timestamp,
     };
-  }, [plan, planId, sourceTokens, destinationToken, accounts]);
+  }, [plan, planId, sourceTokens, destinationToken, accounts, payment]);
 
   const generatePlan = useCallback(() => refetch(), [refetch]);
 
@@ -139,9 +166,14 @@ export function useConsolidationPlanning({
   return {
     state,
     isPlanning: isLoading,
+    /** Also true while a plan that is already there is being made again. */
+    isFetching,
+    hasError: error !== null,
     /** Live planning phase while `isPlanning`; null otherwise. */
     planningPhase,
     planError: error instanceof Error ? error.message : "",
+    /** The error itself, e.g. a PaymentShortfallError with the missing amount; null when planning didn't fail. */
+    planFailure: error instanceof Error ? error : null,
     /** Non-fatal planning notes, e.g. Gnosis tokens dropped below the hop value floor. */
     planWarnings,
     generatePlan,

@@ -21,3 +21,21 @@ export async function mapWithConcurrency<T, R>(
   await Promise.all(workers);
   return results;
 }
+
+/** The same limit for calls that don't come from one list: what is over it waits for its turn. */
+export function limitConcurrency(limit: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  let running = 0;
+  const waiting: (() => void)[] = [];
+  return async (fn) => {
+    if (running < limit) running++;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      return await fn();
+    } finally {
+      const next = waiting.shift();
+      // The next one takes this place.
+      if (next) next();
+      else running--;
+    }
+  };
+}

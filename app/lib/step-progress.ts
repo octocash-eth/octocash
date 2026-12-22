@@ -20,45 +20,38 @@ interface RefuelProgress {
 export function refuelStageMessage(refuels: RefuelProgress[]): string {
   const pending = refuels.filter((r) => !r.delivered);
   if (pending.length === 0) {
-    return refuels.length > 0 ? "Gas delivered ✓" : "Delivering gas…";
+    return refuels.length > 0 ? "Enough gas available" : "Waiting for enough gas…";
   }
-  return `Delivering gas to ${pending.map((r) => chainNameOf(r.toChainId)).join(" + ")}…`;
+  return `Waiting for enough gas on ${pending.map((r) => chainNameOf(r.toChainId)).join(" + ")}…`;
+}
+
+/** While nothing is sent, because the network can still undo an earlier transaction. */
+export function settlingMessage(chainId: number): string {
+  return `Waiting until ${chainNameOf(chainId)} has confirmed an earlier transaction for good…`;
+}
+
+/** Friendly line for a CCTP attestation wait. Circle exposes no intermediate substatus, so we just say we're waiting. */
+export function attestationStageMessage(): string {
+  return "Waiting for Circle attestation…";
 }
 
 /**
- * Friendly line for a CCTP attestation wait. Circle exposes no intermediate
- * substatus, so for a single source we just say we're waiting; for a
- * multi-source consolidation the meaningful signal is how many of the N
- * attestations have landed.
- */
-export function attestationStageMessage(received: number, total: number): string {
-  if (total <= 1) return "Waiting for Circle attestation…";
-  return `Attestations received ${received}/${total}`;
-}
-
-/**
- * Friendly line for an Omnibridge wait. Exit = Gnosis→mainnet signature
+ * Friendly line for an Omnibridge wait. Exit = Gnosis to mainnet signature
  * collection on the AMB; enter = watching for the validators to mint the
  * bridged token (USDC.e or the destination token's twin) on Gnosis
  * (delivery is confirmed by the receiver's balance — ground truth).
  */
-export function omnibridgeStageMessage(direction: "exit" | "enter", ready: number, total: number): string {
-  if (direction === "exit") {
-    if (total <= 1) return "Waiting for Omnibridge signatures…";
-    return `Omnibridge messages signed ${ready}/${total}`;
-  }
-  if (total <= 1) return "Waiting for delivery on Gnosis…";
-  return `Omnibridge deliveries received ${ready}/${total}`;
+export function omnibridgeStageMessage(direction: "exit" | "enter"): string {
+  return direction === "exit" ? "Waiting for Omnibridge signatures…" : "Waiting for delivery on Gnosis…";
 }
 
 /**
- * Friendly line for the Safe submission lifecycle. The confirmations phase is
- * the long-lived one — it names how many co-signers have approved so the user
- * knows who they're waiting on (the plan pauses recoverable if it outlasts
- * the in-step wait budget).
+ * Friendly line for the Safe submission lifecycle. Only the one after posting
+ * has numbers: how many owners have signed. The run doesn't wait for the others:
+ * it pauses right after.
  */
 export function safeStageMessage(
-  phase: "signing" | "proposed" | "confirmations" | "executing",
+  phase: "signing" | "proposed" | "executing",
   confirmed: number,
   threshold: number,
 ): string {
@@ -66,22 +59,16 @@ export function safeStageMessage(
     case "signing":
       return "Sign the Safe transaction in your wallet…";
     case "proposed":
-      return `Proposed to the Safe — awaiting co-signers ${confirmed}/${threshold}`;
-    case "confirmations":
-      return `Awaiting Safe co-signers ${confirmed}/${threshold}`;
+      return `${confirmed} of ${threshold} owners have signed`;
     case "executing":
-      return threshold > 1 ? "Threshold met — executing Safe transaction…" : "Executing Safe transaction…";
+      return "Executing the Safe transaction…";
   }
 }
 
 /**
  * Friendly line for the ERC-4337 smart-wallet (EIP-5792) submission: one
- * approval popup in the wallet, then bundler inclusion. Sequential mode names
- * the sub-call position.
+ * approval popup in the wallet, then bundler inclusion.
  */
-export function smartStageMessage(phase: "sending" | "confirming", call?: { index: number; total: number }): string {
-  const suffix = call && call.total > 1 ? ` (${call.index + 1}/${call.total})` : "";
-  return phase === "sending"
-    ? `Approve the batch in your smart wallet…${suffix}`
-    : `Waiting for the wallet to confirm…${suffix}`;
+export function smartStageMessage(phase: "sending" | "confirming"): string {
+  return phase === "sending" ? "Approve the batch in your smart wallet…" : "Waiting for the wallet to confirm…";
 }

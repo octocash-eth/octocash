@@ -6,6 +6,7 @@ import { base, mainnet, optimism } from "viem/chains";
 import { beforeAll, describe, expect, test, vi } from "vitest";
 import { USDC } from "../../app/data/token-contracts";
 import { prepareSendCalls } from "../../app/lib/send-calls";
+import { newGate } from "../gate";
 import { getTestClients } from "../integration-global-setup";
 
 // send-calls reads fees and runs its broadcast watchdog through
@@ -114,7 +115,7 @@ describe("send-calls integration tests", () => {
 
 	describe("atomic-steps mode", () => {
 		test("executes ETH transfers sequentially with balance verification", async () => {
-			const sendCalls = prepareSendCalls(mainnetWallet, waitForTransactionReceipt, noOpSwitchChain);
+			const sendCalls = prepareSendCalls(mainnetWallet, newGate(), waitForTransactionReceipt, noOpSwitchChain);
 			
 			const recipient1 = "0x1000000000000000000000000000000000000001" as Address;
 			const recipient2 = "0x2000000000000000000000000000000000000002" as Address;
@@ -150,7 +151,7 @@ describe("send-calls integration tests", () => {
 		});
 
 		test("executes ERC20 approvals with allowance verification", async () => {
-			const sendCalls = prepareSendCalls(mainnetWallet, waitForTransactionReceipt, noOpSwitchChain);
+			const sendCalls = prepareSendCalls(mainnetWallet, newGate(), waitForTransactionReceipt, noOpSwitchChain);
 			
 			const spender1 = "0x3000000000000000000000000000000000000001" as Address;
 			const spender2 = "0x4000000000000000000000000000000000000002" as Address;
@@ -209,7 +210,7 @@ describe("send-calls integration tests", () => {
 		});
 
 		test("stops on first failure in atomic mode", async () => {
-			const sendCalls = prepareSendCalls(mainnetWallet, waitForTransactionReceipt, noOpSwitchChain);
+			const sendCalls = prepareSendCalls(mainnetWallet, newGate(), waitForTransactionReceipt, noOpSwitchChain);
 			
 			const recipient = "0x5000000000000000000000000000000000000001" as Address;
 
@@ -235,7 +236,7 @@ describe("send-calls integration tests", () => {
 		test("batches multiple ERC20 approvals via Multicall3", async () => {
 			// Note: Multicall3 aggregate3 doesn't support ETH value transfers to individual calls
 			// It only supports calldata. Use atomic-steps for ETH transfers.
-			const sendCalls = prepareSendCalls(mainnetWallet, waitForTransactionReceipt, noOpSwitchChain);
+			const sendCalls = prepareSendCalls(mainnetWallet, newGate(), waitForTransactionReceipt, noOpSwitchChain);
 			
 			const spenders = Array.from({ length: 3 }, (_, i) => 
 				`0x${(8000 + i).toString(16).padStart(40, "0")}` as Address
@@ -269,7 +270,7 @@ describe("send-calls integration tests", () => {
 		});
 
 		test("reverts entire batch if one call fails", async () => {
-			const sendCalls = prepareSendCalls(mainnetWallet, waitForTransactionReceipt, noOpSwitchChain);
+			const sendCalls = prepareSendCalls(mainnetWallet, newGate(), waitForTransactionReceipt, noOpSwitchChain);
 			
 			const spender = "0x9000000000000000000000000000000000000001" as Address;
 			const amount = parseUnits("100", 6);
@@ -314,7 +315,7 @@ describe("send-calls integration tests", () => {
 			const amount = parseEther("0.3");
 
 			// Execute transfers on each chain
-			const mainnetSendCalls = prepareSendCalls(mainnetWallet, waitForTransactionReceipt, noOpSwitchChain);
+			const mainnetSendCalls = prepareSendCalls(mainnetWallet, newGate(), waitForTransactionReceipt, noOpSwitchChain);
 			const [mainnetTx] = await mainnetSendCalls(
 				"mainnet-transfer",
 				mainnet.id,
@@ -323,7 +324,7 @@ describe("send-calls integration tests", () => {
 				"atomic-steps",
 			);
 
-			const optimismSendCalls = prepareSendCalls(optimismWallet, waitForTransactionReceipt, noOpSwitchChain);
+			const optimismSendCalls = prepareSendCalls(optimismWallet, newGate(), waitForTransactionReceipt, noOpSwitchChain);
 			const [optimismTx] = await optimismSendCalls(
 				"optimism-transfer",
 				optimism.id,
@@ -332,7 +333,7 @@ describe("send-calls integration tests", () => {
 				"atomic-steps",
 			);
 
-			const baseSendCalls = prepareSendCalls(baseWallet, waitForTransactionReceipt, noOpSwitchChain);
+			const baseSendCalls = prepareSendCalls(baseWallet, newGate(), waitForTransactionReceipt, noOpSwitchChain);
 			const [baseTx] = await baseSendCalls(
 				"base-transfer",
 				base.id,
@@ -362,8 +363,8 @@ describe("send-calls integration tests", () => {
 			const recipient2 = "0xe000000000000000000000000000000000000001" as Address;
 			const amount = parseEther("0.1");
 
-			const mainnetSendCalls = prepareSendCalls(mainnetWallet, waitForTransactionReceipt, noOpSwitchChain);
-			const optimismSendCalls = prepareSendCalls(optimismWallet, waitForTransactionReceipt, noOpSwitchChain);
+			const mainnetSendCalls = prepareSendCalls(mainnetWallet, newGate(), waitForTransactionReceipt, noOpSwitchChain);
+			const optimismSendCalls = prepareSendCalls(optimismWallet, newGate(), waitForTransactionReceipt, noOpSwitchChain);
 
 			const initialMainnetBalance = await mainnetPublicClient.getBalance({ address: recipient1 });
 			const initialOptimismBalance = await optimismPublicClient.getBalance({ address: recipient2 });
@@ -404,7 +405,7 @@ describe("send-calls integration tests", () => {
 		test("7-operation approval batch demonstrating batching strategy", async () => {
 			// Tests the >6 operation batching pattern from consolidation spec
 			// Uses ERC20 approvals which don't require ETH transfers
-			const sendCalls = prepareSendCalls(mainnetWallet, waitForTransactionReceipt, noOpSwitchChain);
+			const sendCalls = prepareSendCalls(mainnetWallet, newGate(), waitForTransactionReceipt, noOpSwitchChain);
 			
 			const spenders = Array.from({ length: 7 }, (_, i) => 
 				`0x${(i + 1).toString().padStart(40, "0")}` as Address

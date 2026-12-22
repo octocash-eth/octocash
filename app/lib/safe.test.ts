@@ -1,15 +1,18 @@
+// @vitest-environment node
 import type { Call } from "viem";
 import { describe, expect, test, vi } from "vitest";
 import { MULTI_SEND_CALL_ONLY, multiSendCallOnlyFor, safeAppQueueUrl } from "~/data/safe-contracts";
 import {
   approvedHashSignature,
   buildSafeTx,
+  callsInSafeTx,
   encodeExecTransaction,
   encodeMultiSendTransactions,
   hashSafeTx,
   isOwnerOf,
   signSafeTx,
 } from "./safe";
+import { issuePermission } from "./send-permission";
 
 // Golden vector: a real executed multiSend transaction of mainnet Safe
 // 0x8CF6…D1D1 (v1.3.0) at nonce 66, fetched from the Safe Transaction Service:
@@ -44,6 +47,17 @@ describe("encodeMultiSendTransactions", () => {
     const packed = encodeMultiSendTransactions([{ to: OWNER_LOW, value: 5n }]);
     // 0x + op(1) + to(20) + value(32) + dataLength(32) bytes, no data
     expect(packed).toBe(`0x00${OWNER_LOW.slice(2)}${5n.toString(16).padStart(64, "0")}${"0".repeat(64)}`.toLowerCase());
+  });
+});
+
+describe("callsInSafeTx", () => {
+  test.each([
+    ["several, through MultiSend", GOLDEN_INNER_CALLS],
+    ["several, one without data", [{ to: OWNER_LOW, value: 5n, data: "0x" as const }, ...GOLDEN_INNER_CALLS]],
+    ["one", [{ to: OWNER_LOW, value: 7n, data: "0xabcdef" as const }]],
+  ])("gives back the calls it was built from: %s", (_name, calls) => {
+    const lower = (list: Call[]) => list.map((call) => ({ ...call, to: call.to?.toLowerCase() }));
+    expect(lower(callsInSafeTx(buildSafeTx(calls, 3, "1.4.1")))).toEqual(lower(calls));
   });
 });
 
@@ -85,7 +99,13 @@ describe("signSafeTx", () => {
     const client = { account: { address: OWNER_HIGH }, signTypedData } as never;
     const tx = buildSafeTx([{ to: OWNER_LOW, value: 0n, data: "0x" }], 0, "1.4.1");
 
-    await signSafeTx(client, 10, GOLDEN_SAFE, tx, OWNER_LOW);
+    const what = { chainId: 10, wallet: OWNER_LOW, safe: GOLDEN_SAFE, number: 0 };
+    const other = issuePermission({ kind: "sign", ...what, safeTxHash: "0x00" });
+    await expect(signSafeTx(client, 10, GOLDEN_SAFE, tx, OWNER_LOW, other)).rejects.toThrow("Refused");
+    expect(signTypedData).not.toHaveBeenCalled();
+
+    const permission = issuePermission({ kind: "sign", ...what, safeTxHash: hashSafeTx(10, GOLDEN_SAFE, tx) });
+    await signSafeTx(client, 10, GOLDEN_SAFE, tx, OWNER_LOW, permission);
 
     expect(signTypedData).toHaveBeenCalledTimes(1);
     expect(signTypedData.mock.calls[0][0]).toMatchObject({ account: OWNER_LOW, primaryType: "SafeTx" });

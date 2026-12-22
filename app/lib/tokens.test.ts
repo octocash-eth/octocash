@@ -1,3 +1,4 @@
+// @vitest-environment node
 import type { Address, PublicClient } from "viem";
 import type { Mock } from "vitest";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";

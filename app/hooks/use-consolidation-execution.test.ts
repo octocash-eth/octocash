@@ -20,6 +20,9 @@ vi.mock("./use-consolidation-records", () => ({
   useConsolidationRecords: () => mockUseConsolidationRecords(),
 }));
 
+const mockGetNativeBalance = vi.hoisted(() => vi.fn());
+vi.mock("~/lib/gas", () => ({ getNativeBalance: mockGetNativeBalance }));
+
 // Mock execution module
 const mockExecuteConsolidationPlan = vi.fn();
 vi.mock("~/lib/execution", () => ({
@@ -640,6 +643,77 @@ describe("useConsolidationExecution", () => {
       });
 
       expect(mockExecuteConsolidationPlan).not.toHaveBeenCalled();
+    });
+  });
+
+  test.each<[string, Partial<TransactionStep>, string]>([
+    ["attestation", { type: "attestation", chainId: 8453 }, "Waiting for Circle attestation…"],
+    ["Omnibridge exit", { type: "gnosis-wait", chainId: 1 }, "Waiting for Omnibridge signatures…"],
+    ["Omnibridge entry", { type: "gnosis-wait", chainId: 100 }, "Waiting for delivery on Gnosis…"],
+    ["gas", { type: "gas-topup-wait" }, "Waiting for enough gas…"],
+  ])("a wait step (%s) shows the line of its progress before the first event", async (_name, step, stage) => {
+    const executing = createMockState({
+      status: "executing",
+      plan: [createMockStep({ ...step, status: "executing" })],
+    });
+    mockExecuteConsolidationPlan.mockImplementation(async function* () {
+      yield executing;
+      await new Promise(() => {});
+    });
+    const { result } = renderHook(() => useConsolidationExecution({ state: createMockState() }));
+    act(() => {
+      void result.current.executeOrResume();
+    });
+    await waitFor(() => expect(result.current.liveProgress["step-1"]?.stage).toBe(stage));
+  });
+
+  describe("after unmounting", () => {
+    test("the execution still reports and saves, and only the executor checks gas delivery", async () => {
+      vi.useFakeTimers();
+      try {
+        const wait = createMockStep({
+          type: "gas-topup-wait",
+          status: "executing",
+          gasTopUpDestinations: [{ chainId: 1, address: "0x1234567890123456789012345678901234567890", amountWei: "1" }],
+        });
+        const executing = createMockState({ status: "executing", plan: [wait], updatedAt: 1000001 });
+        const completed = createMockState({ status: "completed", updatedAt: 1000002 });
+        let finish: () => void = () => {};
+        mockExecuteConsolidationPlan.mockImplementation(async function* () {
+          yield executing;
+          await new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          yield completed;
+        });
+        mockGetNativeBalance.mockResolvedValueOnce(1n).mockResolvedValue(2n);
+        const onChange = vi.fn();
+        const { result, unmount } = renderHook(() => useConsolidationExecution({ state: createMockState(), onChange }));
+        let ended = Promise.resolve();
+        await act(async () => {
+          ended = result.current.executeOrResume();
+        });
+        await act(() => vi.advanceTimersByTimeAsync(5_000));
+        expect(mockGetNativeBalance).not.toHaveBeenCalled();
+        expect(onChange).toHaveBeenLastCalledWith({
+          liveProgress: { "step-1": expect.objectContaining({ stage: expect.any(String) }) },
+        });
+
+        unmount();
+        expect(vi.getTimerCount()).toBe(0);
+        onChange.mockClear();
+
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(mockGetNativeBalance).not.toHaveBeenCalled();
+        expect(onChange).not.toHaveBeenCalled();
+
+        finish();
+        await ended;
+        expect(onChange.mock.calls).toEqual([[{ state: completed }], [{ liveProgress: {} }]]);
+        expect(mockSaveConsolidation).toHaveBeenLastCalledWith(completed);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

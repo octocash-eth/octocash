@@ -1,5 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import { SiteFooter } from "~/components/site/site-footer";
 import {
   FAQ_CONTENT,
   FAQ_ITEMS,
@@ -12,7 +13,6 @@ import {
 import Home, { links, meta } from "./route";
 import FAQSection from "./sections/faq";
 import FeaturesSection from "./sections/features";
-import FooterSection from "./sections/footer";
 import HowItWorksSection from "./sections/how-it-works";
 import SupportSection from "./sections/support";
 
@@ -415,220 +415,81 @@ describe("Section Components - Integration tests", () => {
     });
   });
 
-  describe("FooterSection", () => {
+  describe("SiteFooter", () => {
     test("renders footer element", () => {
-      render(<FooterSection />);
+      render(<SiteFooter />);
       expect(screen.getByRole("contentinfo")).toBeInTheDocument();
     });
 
     test("renders copyright text from content data", () => {
-      render(<FooterSection />);
+      render(<SiteFooter />);
       expect(screen.getByText(FOOTER_CONTENT.copyright)).toBeInTheDocument();
     });
 
     test("renders footer background images for light and dark modes", () => {
-      render(<FooterSection />);
+      render(<SiteFooter />);
       const images = screen.getAllByAltText("");
       const footerBackgrounds = images.filter((img) => img.getAttribute("src")?.includes("background-footer"));
       expect(footerBackgrounds).toHaveLength(2); // One for light, one for dark
     });
 
-    describe("Observer behavior tests", () => {
-      let originalIntersectionObserver: typeof IntersectionObserver;
-      let originalMutationObserver: typeof MutationObserver;
+    // app.css colours what is past the end of the page by this attribute of <html>.
+    describe("the end of the page", () => {
+      const isAtEnd = () => document.documentElement.hasAttribute("data-at-end");
+      let see: (isIntersecting: boolean) => void;
+      let disconnect: ReturnType<typeof vi.fn>;
+
+      /** The page is 3000 px high, and the window 1000. */
+      const scrollTo = (y: number) => {
+        vi.stubGlobal("scrollY", y);
+        window.dispatchEvent(new Event("scroll"));
+      };
 
       beforeEach(() => {
-        // Save original observers
-        originalIntersectionObserver = global.IntersectionObserver;
-        originalMutationObserver = global.MutationObserver;
+        disconnect = vi.fn();
+        vi.stubGlobal(
+          "IntersectionObserver",
+          class {
+            constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+              see = (isIntersecting) => callback([{ isIntersecting }]);
+            }
+            observe = vi.fn();
+            disconnect = disconnect;
+          },
+        );
+        vi.stubGlobal("innerHeight", 1000);
+        vi.spyOn(document.documentElement, "scrollHeight", "get").mockReturnValue(3000);
+        return () => {
+          vi.unstubAllGlobals();
+          vi.restoreAllMocks();
+        };
       });
 
-      afterEach(() => {
-        // Restore original observers
-        global.IntersectionObserver = originalIntersectionObserver;
-        global.MutationObserver = originalMutationObserver;
-        // Clean up styles
-        document.documentElement.style.removeProperty("background-color");
-        document.documentElement.classList.remove("dark");
+      test("is where the footer is visible and the end is nearer than the top", () => {
+        render(<SiteFooter />);
+        expect(isAtEnd()).toBe(false);
+        scrollTo(1900);
+        expect(isAtEnd()).toBe(false);
+        see(true);
+        expect(isAtEnd()).toBe(true);
+        // On a short page the footer is also visible at the top.
+        scrollTo(0);
+        expect(isAtEnd()).toBe(false);
+        scrollTo(2000);
+        expect(isAtEnd()).toBe(true);
+        see(false);
+        expect(isAtEnd()).toBe(false);
       });
 
-      test("sets up IntersectionObserver on mount", () => {
-        const mockObserve = vi.fn();
-        const mockDisconnect = vi.fn();
-
-        global.IntersectionObserver = class {
-          observe = mockObserve;
-          unobserve = vi.fn();
-          disconnect = mockDisconnect;
-          constructor(
-            public callback: IntersectionObserverCallback,
-            public options?: IntersectionObserverInit,
-          ) {}
-          // biome-ignore lint/suspicious/noExplicitAny: Mocking global object
-        } as any;
-
-        const { unmount } = render(<FooterSection />);
-
-        // Verify observe was called
-        expect(mockObserve).toHaveBeenCalledTimes(1);
-
-        // Verify disconnect is called on cleanup
+      test("is forgotten when the footer goes", () => {
+        const { unmount } = render(<SiteFooter />);
+        scrollTo(2000);
+        see(true);
         unmount();
-        expect(mockDisconnect).toHaveBeenCalled();
-      });
-
-      test("updates background color when footer becomes visible", () => {
-        let capturedCallback: IntersectionObserverCallback | null = null;
-
-        global.IntersectionObserver = class {
-          observe = vi.fn();
-          unobserve = vi.fn();
-          disconnect = vi.fn();
-          constructor(callback: IntersectionObserverCallback) {
-            capturedCallback = callback;
-          }
-          // biome-ignore lint/suspicious/noExplicitAny: Mocking global object
-        } as any;
-
-        render(<FooterSection />);
-
-        // Simulate footer becoming visible
-        expect(capturedCallback).not.toBeNull();
-        const callback = capturedCallback as unknown as IntersectionObserverCallback;
-        callback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
-
-        // Verify background color was set (browsers convert hex to rgb)
-        expect(document.documentElement.style.getPropertyValue("background-color")).toBe("rgb(236, 223, 193)");
-      });
-
-      test("updates background color for dark mode when footer becomes visible", () => {
-        let capturedCallback: IntersectionObserverCallback | null = null;
-
-        global.IntersectionObserver = class {
-          observe = vi.fn();
-          unobserve = vi.fn();
-          disconnect = vi.fn();
-          constructor(callback: IntersectionObserverCallback) {
-            capturedCallback = callback;
-          }
-          // biome-ignore lint/suspicious/noExplicitAny: Mocking global object
-        } as any;
-
-        // Add dark class to simulate dark mode
-        document.documentElement.classList.add("dark");
-
-        render(<FooterSection />);
-
-        // Simulate footer becoming visible
-        const callback = capturedCallback as unknown as IntersectionObserverCallback;
-        callback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
-
-        // Verify background color was set for dark mode (browsers convert hex to rgb)
-        expect(document.documentElement.style.getPropertyValue("background-color")).toBe("rgb(98, 78, 32)");
-      });
-
-      test("removes background color when footer is not visible", () => {
-        let capturedCallback: IntersectionObserverCallback | null = null;
-
-        global.IntersectionObserver = class {
-          observe = vi.fn();
-          unobserve = vi.fn();
-          disconnect = vi.fn();
-          constructor(callback: IntersectionObserverCallback) {
-            capturedCallback = callback;
-          }
-          // biome-ignore lint/suspicious/noExplicitAny: Mocking global object
-        } as any;
-
-        render(<FooterSection />);
-
-        // First make it visible
-        const callback = capturedCallback as unknown as IntersectionObserverCallback;
-        callback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
-        expect(document.documentElement.style.getPropertyValue("background-color")).toBe("rgb(236, 223, 193)");
-
-        // Then make it not visible
-        callback([{ isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver);
-        expect(document.documentElement.style.getPropertyValue("background-color")).toBe("");
-      });
-
-      test("sets up MutationObserver to watch for theme changes", () => {
-        const mockMutationObserve = vi.fn();
-        const mockMutationDisconnect = vi.fn();
-
-        global.MutationObserver = class {
-          observe = mockMutationObserve;
-          disconnect = mockMutationDisconnect;
-          constructor(public callback: MutationCallback) {}
-          takeRecords = vi.fn();
-          // biome-ignore lint/suspicious/noExplicitAny: Mocking global object
-        } as any;
-
-        const { unmount } = render(<FooterSection />);
-
-        // Verify it observes document.documentElement with correct options
-        expect(mockMutationObserve).toHaveBeenCalledWith(document.documentElement, {
-          attributes: true,
-          attributeFilter: ["class"],
-        });
-
-        // Verify disconnect is called on cleanup
-        unmount();
-        expect(mockMutationDisconnect).toHaveBeenCalled();
-      });
-
-      test("updates background color when theme changes", () => {
-        let intersectionCallback: IntersectionObserverCallback | null = null;
-        let mutationCallback: MutationCallback | null = null;
-
-        global.IntersectionObserver = class {
-          observe = vi.fn();
-          unobserve = vi.fn();
-          disconnect = vi.fn();
-          constructor(callback: IntersectionObserverCallback) {
-            intersectionCallback = callback;
-          }
-          // biome-ignore lint/suspicious/noExplicitAny: Mocking global object
-        } as any;
-
-        global.MutationObserver = class {
-          observe = vi.fn();
-          disconnect = vi.fn();
-          takeRecords = vi.fn();
-          constructor(callback: MutationCallback) {
-            mutationCallback = callback;
-          }
-          // biome-ignore lint/suspicious/noExplicitAny: Mocking global object
-        } as any;
-
-        render(<FooterSection />);
-
-        // Make footer visible first
-        const intersectionCb = intersectionCallback as unknown as IntersectionObserverCallback;
-        const mutationCb = mutationCallback as unknown as MutationCallback;
-
-        intersectionCb([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
-        expect(document.documentElement.style.getPropertyValue("background-color")).toBe("rgb(236, 223, 193)");
-
-        // Simulate theme change to dark
-        document.documentElement.classList.add("dark");
-        mutationCb([], {} as MutationObserver);
-        expect(document.documentElement.style.getPropertyValue("background-color")).toBe("rgb(98, 78, 32)");
-
-        // Simulate theme change back to light
-        document.documentElement.classList.remove("dark");
-        mutationCb([], {} as MutationObserver);
-        expect(document.documentElement.style.getPropertyValue("background-color")).toBe("rgb(236, 223, 193)");
-      });
-
-      test("cleans up background color on unmount", () => {
-        // Set a background color first
-        document.documentElement.style.setProperty("background-color", "#624e20");
-
-        render(<FooterSection />).unmount();
-
-        // Verify background color is removed
-        expect(document.documentElement.style.getPropertyValue("background-color")).toBe("");
+        expect(isAtEnd()).toBe(false);
+        expect(disconnect).toHaveBeenCalled();
+        scrollTo(1990);
+        expect(isAtEnd()).toBe(false);
       });
     });
   });

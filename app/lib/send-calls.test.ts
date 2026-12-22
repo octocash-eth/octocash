@@ -1,8 +1,20 @@
 import type { Account, Address, Chain, Hex, HttpTransport, WalletClient } from "viem";
-import { BaseError, ExecutionRevertedError } from "viem";
+import {
+  BaseError,
+  ExecutionRevertedError,
+  encodeErrorResult,
+  NonceTooLowError,
+  parseAbi,
+  RpcRequestError,
+  UserRejectedRequestError,
+} from "viem";
 import type { WaitForTransactionReceiptReturnType } from "viem/actions";
 import { beforeEach, describe, expect, type Mock, test, vi } from "vitest";
+import { newGate } from "../../test/gate";
+import { SendUncertainError } from "./errors";
 import { prepareSendCalls, SendCallsError, switchChain, TransactionNotBroadcastError } from "./send-calls";
+
+const ERROR_STRING = parseAbi(["error Error(string)"]);
 
 // Mock the estimateGas and getTransactionCount functions
 vi.mock("viem/actions", async () => {
@@ -131,7 +143,7 @@ describe("sendCalls", () => {
 
     describe("empty calls", () => {
       test("skips when no calls are provided", async () => {
-        const [tx, logs] = await prepareSendCalls(mockClient)(
+        const [tx, logs] = await prepareSendCalls(mockClient, newGate())(
           "test",
           1,
           "0x0000000000000000000000000000000000000000",
@@ -176,7 +188,7 @@ describe("sendCalls", () => {
             ],
           } as unknown as Awaited<ReturnType<WalletClient["waitForCallsStatus"]>>);
 
-          const [tx, logs] = await prepareSendCalls(mockClient)(
+          const [tx, logs] = await prepareSendCalls(mockClient, newGate())(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -221,7 +233,7 @@ describe("sendCalls", () => {
             ],
           } as unknown as Awaited<ReturnType<WalletClient["waitForCallsStatus"]>>);
 
-          const [tx, logs] = await prepareSendCalls(mockClient)(
+          const [tx, logs] = await prepareSendCalls(mockClient, newGate())(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -248,7 +260,7 @@ describe("sendCalls", () => {
           } as unknown as Awaited<ReturnType<WalletClient["waitForCallsStatus"]>>);
 
           await expect(
-            prepareSendCalls(mockClient)(
+            prepareSendCalls(mockClient, newGate())(
               "test",
               1,
               "0x0000000000000000000000000000000000000000",
@@ -270,7 +282,7 @@ describe("sendCalls", () => {
           } as unknown as Awaited<ReturnType<WalletClient["waitForCallsStatus"]>>);
 
           await expect(
-            prepareSendCalls(mockClient)(
+            prepareSendCalls(mockClient, newGate())(
               "test",
               1,
               "0x0000000000000000000000000000000000000000",
@@ -295,7 +307,7 @@ describe("sendCalls", () => {
           } as unknown as Awaited<ReturnType<WalletClient["waitForCallsStatus"]>>);
 
           await expect(
-            prepareSendCalls(mockClient)(
+            prepareSendCalls(mockClient, newGate())(
               "test",
               1,
               "0x0000000000000000000000000000000000000000",
@@ -328,7 +340,7 @@ describe("sendCalls", () => {
               ),
             );
 
-          const [tx, logs] = await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          const [tx, logs] = await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -361,7 +373,7 @@ describe("sendCalls", () => {
           );
 
           await expect(
-            prepareSendCalls(mockClient, mockWaitForReceipt)(
+            prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
               "test",
               1,
               "0x0000000000000000000000000000000000000000",
@@ -399,7 +411,7 @@ describe("sendCalls", () => {
 
           let caught: SendCallsError | undefined;
           try {
-            await prepareSendCalls(mockClient, mockWaitForReceipt)(
+            await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
               "burn",
               1,
               "0x0000000000000000000000000000000000000000",
@@ -438,7 +450,7 @@ describe("sendCalls", () => {
             .mockResolvedValueOnce(createMockReceipt("reverted"));
 
           await expect(
-            prepareSendCalls(mockClient, mockWaitForReceipt)(
+            prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
               "test",
               1,
               "0x0000000000000000000000000000000000000000",
@@ -458,7 +470,7 @@ describe("sendCalls", () => {
           vi.mocked(mockClient.sendTransaction).mockResolvedValueOnce("0xfirst");
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", []));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -478,7 +490,7 @@ describe("sendCalls", () => {
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", []));
           vi.mocked(estimateGas).mockResolvedValueOnce(100000n);
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -504,11 +516,11 @@ describe("sendCalls", () => {
         test("estimates gas for each call separately", async () => {
           vi.mocked(mockClient.sendTransaction).mockResolvedValueOnce("0xfirst").mockResolvedValueOnce("0xsecond");
           mockWaitForReceipt
-            .mockResolvedValueOnce(createMockReceipt("success", []))
-            .mockResolvedValueOnce(createMockReceipt("success", []));
+            .mockResolvedValueOnce(createMockReceipt("success", [], "0xfirst" as Hex))
+            .mockResolvedValueOnce(createMockReceipt("success", [], "0xsecond" as Hex));
           vi.mocked(estimateGas).mockResolvedValueOnce(100000n).mockResolvedValueOnce(200000n);
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -539,7 +551,7 @@ describe("sendCalls", () => {
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", []));
           vi.mocked(estimateGas).mockRejectedValueOnce(new Error("Gas estimation failed"));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -563,10 +575,10 @@ describe("sendCalls", () => {
           vi.mocked(getTransactionCount).mockResolvedValueOnce(7).mockResolvedValueOnce(8);
           vi.mocked(mockClient.sendTransaction).mockResolvedValueOnce("0xfirst").mockResolvedValueOnce("0xsecond");
           mockWaitForReceipt
-            .mockResolvedValueOnce(createMockReceipt("success", []))
-            .mockResolvedValueOnce(createMockReceipt("success", []));
+            .mockResolvedValueOnce(createMockReceipt("success", [], "0xfirst" as Hex))
+            .mockResolvedValueOnce(createMockReceipt("success", [], "0xsecond" as Hex));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -581,7 +593,7 @@ describe("sendCalls", () => {
           expect(mockClient.sendTransaction).toHaveBeenNthCalledWith(2, expect.objectContaining({ nonce: 8 }));
         });
 
-        test("retries once on nonce-too-low with a refreshed nonce", async () => {
+        test("an approval is asked for once more on nonce-too-low, at a refreshed nonce", async () => {
           vi.mocked(getTransactionCount)
             .mockResolvedValueOnce(5) // initial nonce for the only call
             .mockResolvedValueOnce(6); // refreshed nonce after retry
@@ -590,11 +602,11 @@ describe("sendCalls", () => {
             .mockResolvedValueOnce("0xretried");
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", [], "0xretried" as Hex));
 
-          const [tx] = await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          const [tx] = await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
-            [{ to: "0x1111111111111111111111111111111111111111", data: "0x" }],
+            [{ to: "0x1111111111111111111111111111111111111111", data: "0x095ea7b3" }],
             "atomic-steps",
           );
 
@@ -609,14 +621,31 @@ describe("sendCalls", () => {
           vi.mocked(mockClient.sendTransaction).mockRejectedValueOnce(new Error("nonce too low"));
 
           await expect(
-            prepareSendCalls(mockClient, mockWaitForReceipt)(
+            prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
+              "test",
+              1,
+              "0x0000000000000000000000000000000000000000",
+              [{ to: "0x1111111111111111111111111111111111111111", data: "0x095ea7b3" }],
+              "atomic-steps",
+            ),
+          ).rejects.toThrow("nonce too low");
+
+          expect(mockClient.sendTransaction).toHaveBeenCalledTimes(1);
+        });
+
+        test("a payment isn't when nothing shows that the nonce was used by something else", async () => {
+          vi.mocked(getTransactionCount).mockResolvedValueOnce(5).mockResolvedValue(6);
+          vi.mocked(mockClient.sendTransaction).mockRejectedValue(new Error("nonce too low"));
+
+          await expect(
+            prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
               "test",
               1,
               "0x0000000000000000000000000000000000000000",
               [{ to: "0x1111111111111111111111111111111111111111", data: "0x" }],
               "atomic-steps",
             ),
-          ).rejects.toThrow("nonce too low");
+          ).rejects.toBeInstanceOf(SendUncertainError);
 
           expect(mockClient.sendTransaction).toHaveBeenCalledTimes(1);
         });
@@ -626,7 +655,7 @@ describe("sendCalls", () => {
           vi.mocked(mockClient.sendTransaction).mockRejectedValueOnce(new Error("user rejected"));
 
           await expect(
-            prepareSendCalls(mockClient, mockWaitForReceipt)(
+            prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
               "test",
               1,
               "0x0000000000000000000000000000000000000000",
@@ -648,7 +677,7 @@ describe("sendCalls", () => {
 
           let caught: unknown;
           try {
-            await prepareSendCalls(mockClient, mockWaitForReceipt)(
+            await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
               "test",
               1,
               "0x0000000000000000000000000000000000000000",
@@ -670,7 +699,7 @@ describe("sendCalls", () => {
 
           let caught: unknown;
           try {
-            await prepareSendCalls(mockClient, mockWaitForReceipt)(
+            await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
               "test",
               1,
               "0x0000000000000000000000000000000000000000",
@@ -695,7 +724,7 @@ describe("sendCalls", () => {
           vi.mocked(mockClient.sendTransaction).mockResolvedValueOnce("0xoriginal");
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", [], "0xspedup" as Hex));
 
-          const [tx] = await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          const [tx] = await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -713,7 +742,7 @@ describe("sendCalls", () => {
 
           let caught: SendCallsError | undefined;
           try {
-            await prepareSendCalls(mockClient, mockWaitForReceipt)(
+            await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
               "test",
               1,
               "0x0000000000000000000000000000000000000000",
@@ -738,7 +767,7 @@ describe("sendCalls", () => {
           vi.mocked(mockClient.sendTransaction).mockResolvedValueOnce("0xreplaced");
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", []));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -768,7 +797,7 @@ describe("sendCalls", () => {
           vi.mocked(mockClient.sendTransaction).mockResolvedValueOnce("0xreplaced");
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", []));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -794,7 +823,7 @@ describe("sendCalls", () => {
           vi.mocked(mockClient.sendTransaction).mockRejectedValueOnce(new Error("nonce too low"));
 
           await expect(
-            prepareSendCalls(mockClient, mockWaitForReceipt)(
+            prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
               "test",
               1,
               "0x0000000000000000000000000000000000000000",
@@ -814,10 +843,10 @@ describe("sendCalls", () => {
           vi.mocked(getTransactionCount).mockResolvedValueOnce(99); // second call uses fresh nonce
           vi.mocked(mockClient.sendTransaction).mockResolvedValueOnce("0xfirst").mockResolvedValueOnce("0xsecond");
           mockWaitForReceipt
-            .mockResolvedValueOnce(createMockReceipt("success", []))
-            .mockResolvedValueOnce(createMockReceipt("success", []));
+            .mockResolvedValueOnce(createMockReceipt("success", [], "0xfirst" as Hex))
+            .mockResolvedValueOnce(createMockReceipt("success", [], "0xsecond" as Hex));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -836,7 +865,7 @@ describe("sendCalls", () => {
         test("applies hints in atomic-multicall mode", async () => {
           mockWaitForReceipt.mockResolvedValue(createMockReceipt("success", []));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x3333333333333333333333333333333333333333" as Address,
@@ -868,7 +897,7 @@ describe("sendCalls", () => {
           mockPublicClient.getBalance.mockResolvedValue(VALUE + 3_000_000_000_000_000n);
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", []));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)("test", 1, SENDER, [CALL], "atomic-steps");
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)("test", 1, SENDER, [CALL], "atomic-steps");
 
           expect(mockPublicClient.getBalance).toHaveBeenCalledWith({ address: SENDER });
           expect(mockClient.sendTransaction).toHaveBeenCalledWith(
@@ -888,7 +917,7 @@ describe("sendCalls", () => {
           mockPublicClient.getBalance.mockResolvedValue(VALUE + 1_000_000_000_000_000n);
 
           await expect(
-            prepareSendCalls(mockClient, mockWaitForReceipt)("test", 1, SENDER, [CALL], "atomic-steps"),
+            prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)("test", 1, SENDER, [CALL], "atomic-steps"),
           ).rejects.toThrow(/insufficient funds/i);
 
           expect(mockClient.sendTransaction).not.toHaveBeenCalled();
@@ -897,7 +926,7 @@ describe("sendCalls", () => {
         test("leaves the fast fee untouched when the balance is ample", async () => {
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", []));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)("test", 1, SENDER, [CALL], "atomic-steps");
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)("test", 1, SENDER, [CALL], "atomic-steps");
 
           expect(mockClient.sendTransaction).toHaveBeenCalledWith(
             expect.objectContaining({ maxFeePerGas: 42_000_000_000n }),
@@ -907,7 +936,7 @@ describe("sendCalls", () => {
         test("skips the balance read for value-less transactions", async () => {
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", []));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)(
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             SENDER,
@@ -924,7 +953,7 @@ describe("sendCalls", () => {
           mockPublicClient.getBalance.mockResolvedValue(VALUE + 3_000_000_000_000_000n);
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", []));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)("test", 1, SENDER, [CALL], "atomic-steps", {
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)("test", 1, SENDER, [CALL], "atomic-steps", {
             nonce: 9,
             maxFeePerGas: 42_000_000_000n,
             maxPriorityFeePerGas: 2_000_000_000n,
@@ -939,12 +968,136 @@ describe("sendCalls", () => {
           mockPublicClient.getBalance.mockRejectedValue(new Error("rpc down"));
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", []));
 
-          await prepareSendCalls(mockClient, mockWaitForReceipt)("test", 1, SENDER, [CALL], "atomic-steps");
+          await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)("test", 1, SENDER, [CALL], "atomic-steps");
 
           expect(mockClient.sendTransaction).toHaveBeenCalledWith(
             expect.objectContaining({ maxFeePerGas: 42_000_000_000n }),
           );
         });
+      });
+    });
+
+    describe("attempt hooks", () => {
+      const FROM = "0x1111111111111111111111111111111111111111" as Address;
+      const call = (data: Hex) => ({ to: "0x2222222222222222222222222222222222222222" as Address, data, value: 0n });
+
+      test("the gate is asked with the nonce before the wallet is asked", async () => {
+        const order: string[] = [];
+        vi.mocked(getTransactionCount).mockResolvedValue(7);
+        vi.mocked(mockClient.sendTransaction).mockImplementation(async () => {
+          order.push("wallet");
+          return "0xhash";
+        });
+        mockWaitForReceipt.mockResolvedValue(createMockReceipt("success"));
+        const onAsk = vi.fn(() => void order.push("before"));
+
+        const gate = newGate({ onAsk, onSent: () => void order.push("sent") });
+        await prepareSendCalls(mockClient, gate, mockWaitForReceipt)("t", 1, FROM, [call("0x01")], "atomic-steps");
+
+        expect(order).toEqual(["before", "wallet", "sent"]);
+        expect(onAsk).toHaveBeenCalledWith(expect.objectContaining({ nonce: 7, from: FROM }));
+      });
+
+      test("approve + burn: onSent isFinalCall is false, then true", async () => {
+        vi.mocked(mockClient.sendTransaction).mockResolvedValueOnce("0xapprove").mockResolvedValueOnce("0xburn");
+        mockWaitForReceipt.mockResolvedValue(createMockReceipt("success"));
+        const onSent = vi.fn();
+
+        const calls = [call("0x01"), call("0x02")];
+        await prepareSendCalls(mockClient, newGate({ onSent }), mockWaitForReceipt)("burn", 1, FROM, calls);
+
+        expect(onSent.mock.calls.map(([a]) => [a.hash, a.isFinalCall])).toEqual([
+          ["0xapprove", false],
+          ["0xburn", true],
+        ]);
+        expect(onSent.mock.calls[0][0]).toMatchObject({
+          maxFeePerGas: 42_000_000_000n,
+          maxPriorityFeePerGas: 2_000_000_000n,
+        });
+      });
+
+      test.each(["atomic-steps", "atomic-multicall"] as const)(
+        "onSent fires before the receipt arrives (%s)",
+        async (mode) => {
+          mockWaitForReceipt.mockReturnValue(new Promise(() => {}));
+          const onSent = vi.fn();
+
+          void prepareSendCalls(mockClient, newGate({ onSent }), mockWaitForReceipt)(
+            "t",
+            1,
+            FROM,
+            [call("0x01")],
+            mode,
+          );
+
+          await vi.waitFor(() => expect(onSent).toHaveBeenCalledTimes(1));
+          expect(onSent.mock.calls[0][0]).toMatchObject({ hash: "0xmocktxhash", isFinalCall: true });
+        },
+      );
+
+      test.each([
+        [
+          "code 4001",
+          Object.assign(new Error("MetaMask Tx Signature: User denied transaction signature."), { code: 4001 }),
+        ],
+        ["viem's wrapped rejection", new Error("failed", { cause: new UserRejectedRequestError(new Error("no")) })],
+      ])("onNotSent fires when the user rejects: %s", async (_name, error) => {
+        vi.mocked(mockClient.sendTransaction).mockRejectedValue(error);
+        const hooks = { onSent: vi.fn(), onNotSent: vi.fn() };
+
+        await expect(
+          prepareSendCalls(mockClient, newGate(hooks), mockWaitForReceipt)("t", 1, FROM, [call("0x01")]),
+        ).rejects.toThrow();
+
+        expect(hooks.onNotSent).toHaveBeenCalledTimes(1);
+        expect(hooks.onSent).not.toHaveBeenCalled();
+      });
+
+      test.each(["request timed out", "Internal JSON-RPC error.", "insufficient funds", "already known"])(
+        "onNotSent stays silent when the wallet only says: %s",
+        async (message) => {
+          vi.mocked(mockClient.sendTransaction).mockRejectedValue(new Error(message));
+          const onNotSent = vi.fn();
+
+          await expect(
+            prepareSendCalls(mockClient, newGate({ onNotSent }), mockWaitForReceipt)("t", 1, FROM, [call("0x01")]),
+          ).rejects.toThrow();
+
+          expect(onNotSent).not.toHaveBeenCalled();
+        },
+      );
+
+      test.each([
+        ["a plain error", new Error("already known")],
+        ["viem's NonceTooLowError", new NonceTooLowError({ cause: new BaseError("already known"), nonce: 5 })],
+      ])("'already known' is never sent again at the next nonce: %s", async (_name, error) => {
+        vi.mocked(getTransactionCount).mockResolvedValueOnce(5).mockResolvedValue(6);
+        vi.mocked(mockClient.sendTransaction).mockRejectedValue(error);
+
+        await expect(
+          prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)("t", 1, FROM, [call("0x01")]),
+        ).rejects.toThrow();
+
+        expect(mockClient.sendTransaction).toHaveBeenCalledTimes(1);
+      });
+
+      test("a retry without known fees bids twice the current fee, never zero", async () => {
+        mockWaitForReceipt.mockResolvedValue(createMockReceipt("success"));
+
+        await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)("t", 1, FROM, [call("0x01")], undefined, {
+          nonce: 9,
+          maxFeePerGas: 0n,
+        });
+        mockPublicClient.getBlock.mockRejectedValueOnce(new Error("down"));
+        mockPublicClient.getGasPrice.mockRejectedValueOnce(new Error("down"));
+        await prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)("t", 1, FROM, [call("0x01")], undefined, {
+          nonce: 9,
+          maxFeePerGas: 0n,
+        });
+
+        const sent = vi.mocked(mockClient.sendTransaction).mock.calls.map(([tx]) => tx);
+        expect(sent[0]).toMatchObject({ nonce: 9, maxFeePerGas: 84_000_000_000n });
+        expect(sent[1]).toMatchObject({ nonce: 9, maxFeePerGas: undefined });
       });
     });
 
@@ -965,7 +1118,7 @@ describe("sendCalls", () => {
           ];
           mockWaitForReceipt.mockResolvedValue(createMockReceipt("success", mockLogs));
 
-          const sendCalls = prepareSendCalls(mockClient, mockWaitForReceipt);
+          const sendCalls = prepareSendCalls(mockClient, newGate(), mockWaitForReceipt);
 
           const calls = [
             { to: "0x1111111111111111111111111111111111111111" as Address, data: "0xcalldata1" as Hex },
@@ -994,7 +1147,7 @@ describe("sendCalls", () => {
         test("throws when transaction reverts", async () => {
           mockWaitForReceipt.mockResolvedValue(createMockReceipt("reverted"));
 
-          const sendCalls = prepareSendCalls(mockClient, mockWaitForReceipt);
+          const sendCalls = prepareSendCalls(mockClient, newGate(), mockWaitForReceipt);
 
           const calls = [{ to: "0x1111111111111111111111111111111111111111" as Address, data: "0xcalldata1" as Hex }];
 
@@ -1006,7 +1159,7 @@ describe("sendCalls", () => {
         test("switches to correct chain", async () => {
           mockWaitForReceipt.mockResolvedValue(createMockReceipt("success", []));
 
-          const sendCalls = prepareSendCalls(mockClient, mockWaitForReceipt);
+          const sendCalls = prepareSendCalls(mockClient, newGate(), mockWaitForReceipt);
 
           const calls = [{ to: "0x1111111111111111111111111111111111111111" as Address, data: "0xcalldata1" as Hex }];
 
@@ -1025,7 +1178,7 @@ describe("sendCalls", () => {
           mockWaitForReceipt.mockResolvedValue(createMockReceipt("success", []));
           vi.mocked(estimateGas).mockResolvedValueOnce(300000n);
 
-          const sendCalls = prepareSendCalls(mockClient, mockWaitForReceipt);
+          const sendCalls = prepareSendCalls(mockClient, newGate(), mockWaitForReceipt);
 
           const calls = [
             { to: "0x1111111111111111111111111111111111111111" as Address, data: "0xcalldata1" as Hex },
@@ -1061,7 +1214,7 @@ describe("sendCalls", () => {
           mockWaitForReceipt.mockResolvedValue(createMockReceipt("success", []));
           vi.mocked(estimateGas).mockRejectedValueOnce(new Error("Gas estimation failed"));
 
-          const sendCalls = prepareSendCalls(mockClient, mockWaitForReceipt);
+          const sendCalls = prepareSendCalls(mockClient, newGate(), mockWaitForReceipt);
 
           const calls = [{ to: "0x1111111111111111111111111111111111111111" as Address, data: "0xcalldata1" as Hex }];
 
@@ -1080,6 +1233,27 @@ describe("sendCalls", () => {
           expect(callArgs.gas).toBeUndefined();
         });
 
+        test.each([
+          [
+            "its data has the reason",
+            encodeErrorResult({ abi: ERROR_STRING, args: ["GS020"] }),
+            /would revert: GS020$/,
+          ],
+          ["its data can't be read", "0x12345678", /would revert: execution reverted$/],
+          ["it has no data", undefined, /would revert: execution reverted$/],
+        ])("a revert without a reason in its text: %s", async (_name, data, expected) => {
+          const cause = new RpcRequestError({
+            body: {},
+            url: "",
+            error: { code: 3, message: "execution reverted", data },
+          });
+          const revert = new ExecutionRevertedError({ cause, message: "execution reverted" });
+          vi.mocked(estimateGas).mockRejectedValueOnce(revert);
+          const to = "0x1111111111111111111111111111111111111111" as Address;
+          const send = prepareSendCalls(mockClient, newGate(), mockWaitForReceipt);
+          await expect(send("test-tx", 1, to, [{ to, data: "0x" }], "atomic-steps")).rejects.toThrow(expected);
+        });
+
         test("aborts without sending when estimation says the tx would revert", async () => {
           // viem wraps eth_estimateGas reverts as EstimateGasExecutionError →
           // ExecutionRevertedError; the send path must abort with the revert
@@ -1090,7 +1264,7 @@ describe("sendCalls", () => {
           });
           vi.mocked(estimateGas).mockRejectedValueOnce(revert);
 
-          const sendCalls = prepareSendCalls(mockClient, mockWaitForReceipt);
+          const sendCalls = prepareSendCalls(mockClient, newGate(), mockWaitForReceipt);
 
           const calls = [{ to: "0x1111111111111111111111111111111111111111" as Address, data: "0xcalldata1" as Hex }];
 
@@ -1124,7 +1298,7 @@ describe("sendCalls", () => {
           // Receipt promise never resolves on its own — watchdog must win.
           mockWaitForReceipt.mockReturnValueOnce(new Promise(() => {}));
 
-          const sendPromise = prepareSendCalls(mockClient, mockWaitForReceipt)(
+          const sendPromise = prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -1169,7 +1343,7 @@ describe("sendCalls", () => {
             .mockResolvedValue({ hash: "0xvisible" });
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", [], "0xvisible" as Hex));
 
-          const sendPromise = prepareSendCalls(mockClient, mockWaitForReceipt)(
+          const sendPromise = prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",
@@ -1194,7 +1368,7 @@ describe("sendCalls", () => {
           mockPublicClient.getTransaction.mockResolvedValue(null);
           mockWaitForReceipt.mockResolvedValueOnce(createMockReceipt("success", [], "0xfast" as Hex));
 
-          const sendPromise = prepareSendCalls(mockClient, mockWaitForReceipt)(
+          const sendPromise = prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)(
             "test",
             1,
             "0x0000000000000000000000000000000000000000",

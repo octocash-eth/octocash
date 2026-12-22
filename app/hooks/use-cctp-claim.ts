@@ -3,7 +3,9 @@ import { useConfig } from "wagmi";
 import { getWalletClient } from "wagmi/actions";
 import { chainIdToDomain, tokenAddresses } from "~/data/cctp-contracts";
 import { type Attestation, executeCCTPMint, retrieveAttestations } from "~/lib/cctp";
+import type { GoOnAnyway } from "~/lib/open-sends";
 import { prepareSendCalls, type SendCallsFn } from "~/lib/send-calls";
+import { claimGate } from "~/lib/send-gate";
 
 const getDestinationChainId = (attestation: Attestation): number => {
   const domain = Number(attestation.decodedMessage.destinationDomain);
@@ -19,7 +21,7 @@ const getDestinationChainId = (attestation: Attestation): number => {
 export function useCCTPClaim() {
   const config = useConfig();
 
-  const claim = async (transactionHash: string, sourceChainId: number, signal?: AbortSignal) => {
+  const claim = async (transactionHash: string, sourceChainId: number, signal?: AbortSignal, answer?: GoOnAnyway) => {
     // Resolved lazily (not via useWalletClient) so the always-mounted
     // manual-claim dialog doesn't keep a wallet-client query subscription
     // alive that refetches over RPC on every remount while closed.
@@ -42,7 +44,10 @@ export function useCCTPClaim() {
     }
     const destinationChainId = destinationChainIds[0];
 
-    const sendCalls: SendCallsFn = prepareSendCalls(walletClient as WalletClient<HttpTransport, Chain, Account>);
+    const sendCalls: SendCallsFn = prepareSendCalls(
+      walletClient as WalletClient<HttpTransport, Chain, Account>,
+      claimGate(answer),
+    );
 
     const tokenOut = {
       token: tokenAddresses[destinationChainId] as `0x${string}`,

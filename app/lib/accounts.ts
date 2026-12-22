@@ -1,4 +1,5 @@
 import type { Address } from "viem";
+import type { TransactionStep } from "./types";
 
 /**
  * Account-kind model. A "wallet" elsewhere in the app is just an `Address`
@@ -19,6 +20,13 @@ import type { Address } from "viem";
  * See https://eips.ethereum.org/EIPS/eip-7702.
  */
 export const EIP7702_DELEGATION_PREFIX = "0xef0100";
+
+/**
+ * ERC-4337 wrapper overhead (EntryPoint handleOps + account signature
+ * verification) on top of the measured inner-call gas, once per bundle.
+ * Conservative; the wallet re-estimates at send time.
+ */
+export const SMART_EXEC_BASE_GAS = 100_000n;
 
 /** A Safe's verified deployment on one chain, per that chain's Transaction Service. */
 export interface SafeChainDeployment {
@@ -131,6 +139,12 @@ export function controlledOn(account: WalletAccount, chainId: number): boolean {
   return account.deployments[chainId] !== undefined;
 }
 
+/** The networks where the person can sign for a Safe. */
+export const controlledChainIds = (safe: SafeAccount): number[] =>
+  Object.keys(safe.deployments)
+    .map(Number)
+    .filter((chainId) => controlledOn(safe, chainId));
+
 /** True when the wallet reports EIP-5792 atomic batching on `chainId`. */
 export function atomicOn(account: WalletAccount, chainId: number): boolean {
   if (account.kind !== "smart") return false;
@@ -150,4 +164,15 @@ export function atomicOn(account: WalletAccount, chainId: number): boolean {
 export function executorFor(accounts: AccountsMap | undefined, wallet: Address): Address {
   const account = accountFor(accounts, wallet);
   return account.kind === "safe" ? account.ownerAddress : wallet;
+}
+
+/**
+ * Who pays a step's gas: the plan-stamped executor for Safe steps (see
+ * `assignSafeExecutors` in planning.ts), otherwise {@link executorFor}'s default —
+ * the owner EOA for a Safe, the wallet itself for an EOA or smart account.
+ */
+export function stepGasPayer(step: TransactionStep, accounts: AccountsMap | undefined): Address {
+  if (step.execution?.via === "safe") return step.execution.executorAddress ?? step.execution.ownerAddress;
+  // Claims of the first version were saved without inputs.
+  return executorFor(accounts, (step.inputTokens[0] ?? step.outputToken).walletAddress);
 }

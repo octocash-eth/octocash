@@ -1,10 +1,10 @@
 import * as React from "react";
 import type { Address } from "viem";
 import { formatUnits, isAddress, zeroAddress } from "viem";
-import { IconCopyButton, IconLinkButton } from "~/components/icon";
+import { IconCopyButton } from "~/components/icon";
 import { useFormatFiat } from "~/context/currency-provider";
-import { supportedChains } from "~/data/supported-chains";
 import { useToken } from "~/hooks/use-token";
+import { formatAdaptiveAmount } from "~/lib/tokens";
 import { cn } from "~/lib/utils";
 import type { Button } from "../ui/button";
 import { TokenIcon } from "./token-icon";
@@ -17,8 +17,6 @@ interface TokenDisplayContextValue {
   decimals: number;
   name?: string;
   iconUrl: string;
-  explorerUrl?: string;
-  tokenUrl?: string;
 }
 
 const TokenDisplayContext = React.createContext<TokenDisplayContextValue | null>(null);
@@ -73,13 +71,6 @@ function TokenDisplayRoot({
     return `https://assets.octo.cash/token/${chainId}/${tokenAddress}`;
   }, [chainId, tokenAddress]);
 
-  // Generate explorer URL
-  const explorerUrl = React.useMemo(() => {
-    const chain = supportedChains.find((c) => c.id === chainId);
-    if (!chain?.explorerUrl) return undefined;
-    return chain.explorerUrl;
-  }, [chainId]);
-
   const contextValue = React.useMemo(
     () => ({
       tokenAddress: tokenAddress as Address,
@@ -88,10 +79,8 @@ function TokenDisplayRoot({
       decimals: resolvedDecimals,
       name: resolvedName,
       iconUrl,
-      explorerUrl,
-      tokenUrl: tokenAddress !== zeroAddress ? `${explorerUrl}/token/${tokenAddress}` : undefined,
     }),
-    [tokenAddress, chainId, resolvedSymbol, resolvedDecimals, resolvedName, iconUrl, explorerUrl],
+    [tokenAddress, chainId, resolvedSymbol, resolvedDecimals, resolvedName, iconUrl],
   );
 
   return (
@@ -155,33 +144,6 @@ interface TokenDisplayAmountProps extends React.ComponentProps<"span"> {
   price?: number;
 }
 
-/**
- * Formats a number with adaptive decimal places based on the value:
- * - >= 1000: 2 decimals
- * - >= 1: 4 decimals
- * - < 1: 6 decimals
- */
-function formatAdaptiveAmount(value: number): string {
-  if (value !== 0 && value < 0.000001) return "<0.000001";
-
-  if (value >= 1000) {
-    return value.toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    });
-  } else if (value >= 1) {
-    return value.toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 4,
-    });
-  } else {
-    return value.toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 6,
-    });
-  }
-}
-
 const TokenDisplayAmount = React.forwardRef<HTMLSpanElement, TokenDisplayAmountProps>(
   ({ amount, price, className, ...props }, ref) => {
     const { decimals } = useTokenDisplay();
@@ -204,35 +166,6 @@ const TokenDisplayAmount = React.forwardRef<HTMLSpanElement, TokenDisplayAmountP
 
 TokenDisplayAmount.displayName = "TokenDisplayAmount";
 
-// Fiat Value Component
-interface TokenDisplayFiatProps extends React.ComponentProps<"span"> {
-  amount: bigint;
-  price?: number;
-}
-
-const TokenDisplayFiat = React.forwardRef<HTMLSpanElement, TokenDisplayFiatProps>(
-  ({ amount, price, className, ...props }, ref) => {
-    const { decimals } = useTokenDisplay();
-    const formatFiat = useFormatFiat();
-
-    const fiat = React.useMemo(() => {
-      if (price === undefined) return null;
-      const value = Number(formatUnits(amount, decimals));
-      return formatFiat(value * price);
-    }, [amount, decimals, price, formatFiat]);
-
-    if (fiat === null) return null;
-
-    return (
-      <span ref={ref} className={cn("truncate text-nowrap", className)} {...props}>
-        {fiat}
-      </span>
-    );
-  },
-);
-
-TokenDisplayFiat.displayName = "TokenDisplayFiat";
-
 // Copy Button Component
 interface TokenDisplayCopyProps extends Omit<React.ComponentProps<typeof Button>, "onCopy"> {}
 
@@ -248,42 +181,10 @@ const TokenDisplayCopy = React.forwardRef<HTMLButtonElement, TokenDisplayCopyPro
 
 TokenDisplayCopy.displayName = "TokenDisplayCopy";
 
-// Link Component
-interface TokenDisplayLinkProps extends React.ComponentProps<typeof Button> {
-  walletAddress?: Address;
-}
-
-const TokenDisplayLink = React.forwardRef<HTMLButtonElement, TokenDisplayLinkProps>(
-  ({ children, walletAddress, ...props }, ref) => {
-    const { explorerUrl, tokenAddress, tokenUrl } = useTokenDisplay();
-
-    if (!explorerUrl || (tokenAddress === zeroAddress && !walletAddress)) {
-      return null;
-    }
-
-    let href = "";
-    if (walletAddress && tokenAddress !== zeroAddress) {
-      href = `${tokenUrl}?a=${walletAddress}`;
-    } else {
-      href = `${explorerUrl}/address/${walletAddress}`;
-    }
-
-    return (
-      <IconLinkButton ref={ref} href={href} linkTitle="View token on block explorer" {...props}>
-        {children}
-      </IconLinkButton>
-    );
-  },
-);
-
-TokenDisplayLink.displayName = "TokenDisplayLink";
-
 export {
   TokenDisplayAmount,
   TokenDisplayCopy,
-  TokenDisplayFiat,
   TokenDisplayIcon,
-  TokenDisplayLink,
   TokenDisplayName,
   TokenDisplayRoot,
   TokenDisplaySymbol,

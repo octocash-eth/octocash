@@ -1,6 +1,8 @@
 import { type Address, formatUnits, getAddress, isAddressEqual, zeroAddress } from "viem";
 import { gnosis, mainnet } from "viem/chains";
+import { SAFES_ENABLED } from "~/data/features";
 import { RAILGUN_SUPPORTED_CHAINS } from "~/data/railgun";
+import { SETTLER_ROUTE_CHAINS } from "~/data/settler";
 import { chains, transports } from "~/data/supported-chains";
 import { USDC as USDC_ADDRESSES } from "~/data/token-contracts";
 import {
@@ -10,8 +12,8 @@ import {
   controlledOn,
   deployedOn,
   EIP7702_DELEGATION_PREFIX,
-  executorFor,
   isSafeAccount,
+  SMART_EXEC_BASE_GAS,
 } from "./accounts";
 import { deloraPriceKey, fetchDeloraPrices } from "./api/delora";
 import { getBridgeFee } from "./cctp";
@@ -31,22 +33,42 @@ import {
   measureOpsGas,
   type OperationType,
   type PlanArtifacts,
+  type RouteDecision,
   type SimOp,
+  simulateRouteSteps,
 } from "./gas-estimation";
-import { flooredDeloraTarget, getGasRefuelQuote } from "./gas-refuel";
+import { planGasFunding } from "./gas-funding";
+import { gapKey, gasRequirements, plannedResults } from "./gas-requirements";
 import { getOmnibridgeMinPerTx, type OmnibridgeTokenPair, resolveOmnibridgeTokenPair } from "./omnibridge";
+import { gatheredAmount, PaymentShortfallError } from "./payment";
 import type { OnPlanningProgress } from "./planning-progress";
 import { getPublicClient } from "./public-client";
 import { decodeRailgunAddress, getShieldedAmountAfterFee, isRailgunAddress } from "./railgun";
+import { routeShapeDestinationGas, routeShapeGasBudget } from "./route-shape-gas";
+import { getOwnQuote, type OwnQuote } from "./routing";
+import { orderRouteLegs, RouteLegConflictError } from "./routing/route-calls";
+import { assertOneScope, holdersForScope, type RunScope } from "./run-scope";
+import { shortAmount } from "./short-amount";
+import {
+  chooseGroupShape,
+  decisionFor,
+  type GasCostInOut,
+  type GroupShape,
+  raceTokens,
+  stageOneWinner,
+  type TokenRace,
+} from "./swap-race";
 import { groupTokensByChainAndWallet } from "./tokens";
-import type { DestinationToken, TokenAmount, TransactionStep } from "./types";
+import type { DestinationToken, RouteEnding, RouteStepData, TokenAmount, TransactionStep } from "./types";
+import { isUnroutableTokenError } from "./unroutable";
+import { formatAddress } from "./utils";
 
 const SUPPORTED_CHAINS = Object.keys(chains).map(Number);
 
 /**
  * Per-(chain, wallet) deficit of native gas. Collected during planning instead of
  * throwing, so a `gas-topup` step can be prepended to refuel the wallet from
- * another source (Gas.zip/Delora refuel or same-chain native transfer).
+ * another source (Gas.zip refuel or same-chain native transfer).
  */
 type GasGap = { chainId: number; walletAddress: Address; deficitWei: bigint };
 type GasGaps = Map<string, GasGap>;
@@ -58,8 +80,31 @@ type GasGaps = Map<string, GasGap>;
  */
 type NativeBalances = Map<string, bigint>;
 
-function gapKey(chainId: number, walletAddress: Address): string {
-  return `${chainId}:${getAddress(walletAddress)}`;
+/** Native coin a wallet already holds for something else, such as a paused payment, which a plan must not touch. */
+export type HeldNative = { chainId: number; walletAddress: Address; wei: bigint };
+
+/** The balance cache, with what is held taken off: planning sees only the rest. */
+async function balancesWithout(held: readonly HeldNative[] | undefined) {
+  const uncovered = new Map<string, bigint>();
+  const balances: NativeBalances = new Map();
+  for (const { chainId, walletAddress, wei } of held ?? []) {
+    const balance = await getCachedNativeBalance(balances, chainId, walletAddress);
+    const key = gapKey(chainId, walletAddress);
+    if (balance < wei) uncovered.set(key, (uncovered.get(key) ?? 0n) + wei - balance);
+    balances.set(key, balance > wei ? balance - wei : 0n);
+  }
+  return { balances, uncovered };
+}
+
+/** What a top-up source may not spend: its own needs, plus what it holds for something else. */
+function withHeld(firm: Map<string, bigint>, held: readonly HeldNative[] | undefined): Map<string, bigint> {
+  if (!held?.length) return firm;
+  const merged = new Map(firm);
+  for (const { chainId, walletAddress, wei } of held) {
+    const key = gapKey(chainId, walletAddress);
+    merged.set(key, (merged.get(key) ?? 0n) + wei);
+  }
+  return merged;
 }
 
 /**
@@ -102,57 +147,25 @@ async function getCachedNativeBalance(balances: NativeBalances, chainId: number,
  * balance covers that is not a gap, even if the budget math said otherwise;
  * a wallet whose measured cost exceeds the budget gets the bigger top-up it
  * actually needs. Must run after {@link attachGasEstimates} and before
- * {@link createGasTopUpSteps}.
+ * {@link planGasFunding}.
  */
 async function reconcileGasGaps(
   steps: TransactionStep[],
   balances: NativeBalances,
+  uncovered: Map<string, bigint>,
   log: (...args: unknown[]) => void,
   accounts?: AccountsMap,
-): Promise<{ gaps: GasGaps; requirements: Map<string, bigint> }> {
+): Promise<{
+  gaps: GasGaps;
+  units: Map<string, bigint>;
+  requirements: Map<string, bigint>;
+  gasOnly: Map<string, bigint>;
+}> {
   const gaps: GasGaps = new Map();
-  // Gas is charged to whoever SIGNS the step: the wallet itself for EOAs, the
-  // owner EOA for Safe steps (execTransaction's msg.sender pays). Native
-  // *value* always comes from the step wallet's own balance, so for Safe
-  // steps the two are tracked under different keys.
-  const groups = new Map<string, { chainId: number; wallet: Address; gasWei: bigint; nativeSpendWei: bigint }>();
-
-  const groupFor = (chainId: number, wallet: Address) => {
-    const key = gapKey(chainId, wallet);
-    let group = groups.get(key);
-    if (!group) {
-      group = { chainId, wallet: getAddress(wallet) as Address, gasWei: 0n, nativeSpendWei: 0n };
-      groups.set(key, group);
-    }
-    return group;
-  };
-
-  for (const step of steps) {
-    if (
-      step.type === "attestation" ||
-      step.type === "gas-topup" ||
-      step.type === "gas-topup-wait" ||
-      step.type === "gnosis-wait"
-    )
-      continue;
-    const wallet = step.inputTokens[0]?.walletAddress;
-    if (!wallet) continue;
-    const gasPayer = stepGasPayer(step, accounts);
-    groupFor(step.chainId, gasPayer).gasWei += step.estimatedGas?.gasCostWei ?? 0n;
-    for (const input of step.inputTokens) {
-      if (
-        isAddressEqual(input.token, zeroAddress) &&
-        input.provenance === undefined &&
-        isAddressEqual(input.walletAddress, wallet)
-      ) {
-        groupFor(step.chainId, wallet).nativeSpendWei += input.amount;
-      }
-    }
-  }
-
+  const { groups, units } = gasRequirements(steps, accounts);
   for (const group of groups.values()) {
     const balance = await getCachedNativeBalance(balances, group.chainId, group.wallet);
-    const required = group.gasWei + group.nativeSpendWei;
+    const required = group.gasWei + group.nativeSpendWei + (uncovered.get(gapKey(group.chainId, group.wallet)) ?? 0n);
     if (balance >= required) continue;
 
     if (isSafeAccount(accounts, group.wallet)) {
@@ -161,8 +174,8 @@ async function reconcileGasGaps(
       // (their native can't be sent with a quick EOA transfer) — hard error.
       const chainName = chains[group.chainId as keyof typeof chains]?.name ?? `chain ${group.chainId}`;
       throw new Error(
-        `PlanningError: Safe ${group.wallet} holds ${formatGasCostNative(balance)} native on ${chainName} but the ` +
-          `plan spends ${formatGasCostNative(group.nativeSpendWei)}. Reduce the selected native amount.`,
+        `PlanningError: Safe ${formatAddress(group.wallet)} holds ${formatGasCostNative(balance)} native on ${chainName}, ` +
+          `less than the plan spends. Enter a smaller amount.`,
       );
     }
 
@@ -172,19 +185,15 @@ async function reconcileGasGaps(
     );
   }
 
+  // `requirements`: everything a wallet needs on a chain. `gasOnly`: its gas alone; in a consolidation the native it
+  // moves can still fund top-ups, because the executor shrinks that at run time.
   const requirements = new Map<string, bigint>();
-  for (const [key, group] of groups) requirements.set(key, group.gasWei + group.nativeSpendWei);
-  return { gaps, requirements };
-}
-
-/**
- * Who pays a step's gas: the plan-stamped executor for Safe steps (see
- * {@link assignSafeExecutors}), otherwise {@link executorFor}'s default —
- * the owner EOA for a Safe, the wallet itself for an EOA or smart account.
- */
-function stepGasPayer(step: TransactionStep, accounts: AccountsMap | undefined): Address {
-  if (step.execution?.via === "safe") return step.execution.executorAddress ?? step.execution.ownerAddress;
-  return executorFor(accounts, step.inputTokens[0].walletAddress);
+  const gasOnly = new Map<string, bigint>();
+  for (const [key, group] of groups) {
+    requirements.set(key, group.gasWei + group.nativeSpendWei);
+    gasOnly.set(key, group.gasWei);
+  }
+  return { gaps, requirements, gasOnly, units };
 }
 
 /**
@@ -290,10 +299,9 @@ function throwNativeAmountTooSmall(chainId: number, walletAddress: Address, amou
   const chainName = chain?.name ?? `chain ${chainId}`;
   const symbol = chain?.nativeCurrency?.symbol ?? "ETH";
   throw new Error(
-    `The ${symbol} amount selected on ${chainName} from ${walletAddress} ` +
-      `(~${formatGasCostNative(amount)} ${symbol}) is smaller than the gas needed to move it ` +
-      `(~${formatGasCostNative(gasCost)} ${symbol}). Topping up gas to consolidate it would cost ` +
-      `more than it's worth. Deselect ${symbol}, increase its amount, or add more ${symbol} to the wallet.`,
+    `The ${symbol} amount selected on ${chainName} from ${formatAddress(walletAddress)} ` +
+      `(~${formatGasCostNative(amount)}) is smaller than the gas needed to move it ` +
+      `(~${formatGasCostNative(gasCost)}). Deselect it, or use more.`,
   );
 }
 
@@ -440,9 +448,9 @@ async function assertOmnibridgeMinPerTx(
   const below = walletAmounts.find((w) => w.amount < min);
   if (below) {
     throw new Error(
-      `PlanningError: The ${route.symbol} amount from ${below.walletAddress} ` +
-        `(${formatUnits(below.amount, route.decimals)} ${route.symbol}) is below the Omnibridge minimum of ` +
-        `${formatUnits(min, route.decimals)} ${route.symbol} per transaction. Add more value from that wallet.`,
+      `PlanningError: The ${route.symbol} amount from ${formatAddress(below.walletAddress)} ` +
+        `(${shortAmount(below.amount, route.decimals, "down")}) is below the Omnibridge minimum of ` +
+        `${shortAmount(min, route.decimals, "up")}. Use more from that wallet.`,
     );
   }
 }
@@ -456,8 +464,9 @@ async function assertOmnibridgeMinPerTx(
  * (ERC-4337 wallet connected as itself) only where its contract code was
  * verified. Unregistered contract addresses are rejected — bridging to them
  * risks stranded funds. The destination wallet only needs this check when
- * it's itself a connected wallet (intermediate-wallet candidate); an
- * arbitrary destination address can be a contract and just receive ERC20.
+ * it's itself a connected wallet (intermediate-wallet candidate) or a Safe of
+ * the person's, also as the `recipient` of a payment; an arbitrary address can
+ * be a contract and just receive ERC20.
  *
  * EIP-7702-delegated EOAs report non-empty bytecode but are still EOAs (same
  * address on every chain, signable by the original key), so we recognize the
@@ -468,17 +477,20 @@ async function assertAccountsUsable(
   destinationToken: DestinationToken,
   connectedWallets: readonly Address[],
   accounts: AccountsMap | undefined,
+  recipient?: Address,
 ): Promise<void> {
   const pairs = new Map<string, { address: Address; chainId: number }>();
   for (const t of sourceTokens) {
     pairs.set(`${t.chainId}:${t.walletAddress.toLowerCase()}`, { address: t.walletAddress, chainId: t.chainId });
   }
-  const destinationIsConnected = connectedWallets.some((w) => isAddressEqual(w, destinationToken.walletAddress));
-  if (destinationIsConnected) {
-    pairs.set(`${destinationToken.chainId}:${destinationToken.walletAddress.toLowerCase()}`, {
-      address: destinationToken.walletAddress,
-      chainId: destinationToken.chainId,
-    });
+  const { chainId: destChainId, walletAddress: destination } = destinationToken;
+  const receivers = [destination, ...(recipient ? [recipient] : [])].filter(
+    (address) =>
+      isSafeAccount(accounts, address) ||
+      (address === destination && connectedWallets.some((w) => isAddressEqual(w, address))),
+  );
+  for (const address of receivers) {
+    pairs.set(`${destChainId}:${address.toLowerCase()}`, { address, chainId: destChainId });
   }
 
   await Promise.all(
@@ -522,7 +534,7 @@ async function assertAccountUsableOnChain(
   if (account.kind === "smart") {
     if (!deployedOn(account, chainId)) {
       throw new Error(
-        `SmartAccountNotDeployedError: Smart wallet ${address} has no verified contract code on ${chainName} — ` +
+        `SmartAccountNotDeployedError: Smart wallet ${formatAddress(address)} has no verified contract code on ${chainName} — ` +
           `it can only send and receive on chains where it is deployed.`,
       );
     }
@@ -531,7 +543,7 @@ async function assertAccountUsableOnChain(
     const code = await getPublicClient(chainId).getCode({ address });
     if (code === undefined || code === "0x") {
       throw new Error(
-        `SmartAccountNotDeployedError: Smart wallet ${address} has no contract code on ${chainName} — refusing to route funds there.`,
+        `SmartAccountNotDeployedError: Smart wallet ${formatAddress(address)} has no contract code on ${chainName} — refusing to route funds there.`,
       );
     }
     return;
@@ -542,9 +554,9 @@ async function assertAccountUsableOnChain(
   const is7702 = hasCode && code.toLowerCase().startsWith(EIP7702_DELEGATION_PREFIX);
   if (hasCode && !is7702) {
     throw new Error(
-      `PlanningError: Smart-account wallets must be detected before use. ${address} is a contract on ${chainName}. ` +
-        `If this is a Gnosis Safe, connect one of its owners and enable it from the Safe accounts panel; ` +
-        `if it's a smart wallet, reconnect it so it can be detected.`,
+      `PlanningError: We don't know the wallet ${formatAddress(address)} on ${chainName}. ` +
+        (SAFES_ENABLED ? "If it's a Safe you can sign for, add it on the Safes page. " : "") +
+        "If it's a smart wallet, connect it again.",
     );
   }
 }
@@ -610,8 +622,8 @@ async function resolveIntermediateWallet(
   gasCtx: GasContext,
   balances: NativeBalances,
   isRailgun = false,
-  accounts?: AccountsMap,
-  safeMode = false,
+  accounts: AccountsMap | undefined,
+  scope: RunScope,
   needsMainnetHub = false,
 ): Promise<Address> {
   const destinationWallet = destinationToken.walletAddress;
@@ -619,62 +631,54 @@ async function resolveIntermediateWallet(
   const chain = chains[destChainId as keyof typeof chains];
   const chainName = chain?.name ?? `chain ${destChainId}`;
 
-  // Safe mode (every source is Safe-held): funds must never be custodied by
-  // an EOA, not even transiently — the intermediate can ONLY be a Safe. The
-  // owner EOA still signs and submits (execTransaction, permissionless
-  // claims), but mint recipients, hub balances, and final swaps all live on a
-  // Safe; an EOA destination receives exactly one final transfer at the end.
-  if (safeMode) {
-    const destinationAccount = accountFor(accounts, destinationWallet);
-    if (!isRailgun && destinationAccount.kind === "safe" && controlledOn(destinationAccount, destChainId)) {
-      await getCachedNativeBalance(balances, destChainId, destinationWallet);
-      return destinationWallet;
+  // A run from a Safe: its funds must never be custodied by another wallet,
+  // not even transiently — the intermediate can ONLY be that Safe. The owner
+  // EOA still signs and submits (execTransaction, permissionless claims), but
+  // mint recipients, hub balances, and final swaps all live on the Safe. The
+  // receiver, another Safe included, only gets the final swap or transfer.
+  if (scope.kind === "safe") {
+    if (!controlledOn(accountFor(accounts, scope.safe), destChainId)) {
+      throw new Error(
+        `PlanningError: Safe ${scope.safe} isn't on ${chainName}, or you can't sign for it there. ` +
+          `Its money never goes through another wallet, so choose a network where you can use this Safe.`,
+      );
     }
-    const sourceSafe = [...new Set(sourceTokens.map((token) => token.walletAddress))].find((wallet) =>
-      controlledOn(accountFor(accounts, wallet), destChainId),
-    );
-    if (sourceSafe) {
-      await getCachedNativeBalance(balances, destChainId, sourceSafe);
-      return sourceSafe;
-    }
-    throw new Error(
-      `PlanningError: None of your Safes is deployed on ${chainName}, so Safe-held funds cannot be safely ` +
-        `received there. Pick a destination chain where a source Safe (or a Safe destination) is deployed.`,
-    );
+    await assertAccountUsableOnChain(scope.safe, destChainId, accounts);
+    await getCachedNativeBalance(balances, destChainId, scope.safe);
+    // Written as in its tokens (all of them are in this Safe), because grouping compares it as written.
+    return sourceTokens[0].walletAddress;
   }
+
+  // Source wallets first, then the other connected ones. Never a Safe, also
+  // when it is the destination: it would have to sign. Then an account gathers
+  // and the Safe receives one final transfer.
+  const holders = holdersForScope(
+    [...new Set([...sourceTokens.map((token) => token.walletAddress), ...connectedWallets])],
+    accounts,
+    scope,
+  );
 
   // A Railgun destination has no public destination wallet (the UI passes a
   // zero-address placeholder), so a connected wallet is always chosen below.
-  const isDestinationConnected =
-    !isRailgun && connectedWallets.some((wallet) => isAddressEqual(wallet, destinationWallet));
+  const isDestinationConnected = !isRailgun && holders.some((wallet) => isAddressEqual(wallet, destinationWallet));
 
   if (isDestinationConnected) {
     // Even if the destination wallet can't cover its own dest-chain gas it is
     // still the intermediate; `reconcileGasGaps` sizes the top-up afterwards
-    // from the drafted steps' measured estimates. A controlled Safe
-    // destination qualifies too (assertAccountsUsable verified its deployment
-    // on the destination chain): the bridge mints straight into it and the
-    // final swap becomes one batched Safe transaction.
+    // from the drafted steps' measured estimates.
     await getCachedNativeBalance(balances, destChainId, destinationWallet);
     return destinationWallet;
   }
 
-  // EOA mode candidate pool:
-  // - Safes are never candidates — an intermediate exists precisely to be a
-  //   cheap same-address relay, and a Safe would cost an N-of-M round per hop.
-  // - ERC-4337 smart wallets ARE candidates (they sign synchronously and are
-  //   often the user's only wallet — including for Railgun shields, which use
-  //   a random ephemeral note key), but only where their code is verified —
-  //   on the destination chain, and on mainnet when the plan routes through
-  //   the Gnosis hub (the hop's claim/deposit steps execute there).
-  const searchOrder = [...new Set([...sourceTokens.map((token) => token.walletAddress), ...connectedWallets])].filter(
-    (wallet) => {
-      const account = accountFor(accounts, wallet);
-      if (account.kind === "eoa") return true;
-      if (account.kind === "safe") return false;
-      return deployedOn(account, destChainId) && (!needsMainnetHub || deployedOn(account, mainnet.id));
-    },
-  );
+  // ERC-4337 smart wallets ARE candidates (they sign synchronously and are
+  // often the user's only wallet — including for Railgun shields, which use
+  // a random ephemeral note key), but only where their code is verified —
+  // on the destination chain, and on mainnet when the plan routes through
+  // the Gnosis hub (the hop's claim/deposit steps execute there).
+  const searchOrder = holders.filter((wallet) => {
+    const account = accountFor(accounts, wallet);
+    return deployedOn(account, destChainId) && (!needsMainnetHub || deployedOn(account, mainnet.id));
+  });
 
   // Find first wallet whose destination-chain balance covers its predicted ops
   // (each candidate may need a different op shape — e.g. one holds extra
@@ -697,7 +701,7 @@ async function resolveIntermediateWallet(
   }
 
   throw new Error(
-    `PlanningError: Destination wallet ${destinationWallet} is not connected and no connected wallet found for ${chainName}`,
+    `PlanningError: Destination wallet ${formatAddress(destinationWallet)} is not connected and no connected wallet found for ${chainName}`,
   );
 }
 
@@ -795,23 +799,125 @@ function validateInputs(
 
 /**
  * One quoted same-address swap group awaiting step creation: the inputs it
- * consumes, the summed quote output (no provenance yet), and the retained
- * Delora legs for gas simulation.
+ * consumes, the summed output of the provider that won it (no provenance
+ * yet), and that provider's quote — Delora legs for gas simulation, or our
+ * own Settler route.
  */
 interface QuotedSwapGroup {
   group: TokenAmount[];
   output: TokenAmount;
+  /** Delora legs; empty when `provider` is "own". */
   legs: DeloraSwapLeg[];
+  provider: "own" | "delora";
+  /** Present when `provider` is "own". */
+  own?: OwnQuote;
+}
+
+/** How a (chain, wallet) group's swaps race and which onward bridge they feed. */
+interface RaceOptions {
+  maxFeePerGas: bigint;
+  /** The destination chain's gas price, for the extra CCTP mints a per-token-burn group pays there. */
+  destinationMaxFeePerGas: bigint;
+  account: "eoa" | "safe" | "smart-atomic" | "smart-nonatomic";
+  /** Where the group's value goes next (the CCTP destination, or this chain). */
+  destinationChainId: number;
+  bridge: "cctp" | "none";
+}
+
+/** Whether the account kind can run route legs as one atomic batch. */
+const isAtomicAccount = (kind: RaceOptions["account"]): boolean => kind === "safe" || kind === "smart-atomic";
+
+/** Account kind for shape selection: only Safes and atomic smart wallets batch atomically. */
+function routeAccountKind(accounts: AccountsMap | undefined, wallet: Address, chainId: number): RaceOptions["account"] {
+  const account = accountFor(accounts, wallet);
+  if (account.kind === "safe") return "safe";
+  if (account.kind === "smart") return atomicOn(account, chainId) ? "smart-atomic" : "smart-nonatomic";
+  return "eoa";
 }
 
 /**
- * Quotes a list of tokens toward `targetToken`, one Delora request per
- * on-chain token address (Delora quotes are single-input). A group can
- * contain multiple `TokenAmount`s for the same address (different
- * `provenance`, e.g. the user's pre-existing USDC plus a CCTP claim output) —
- * those legitimately share a quote. A token that Delora can't route to
- * `targetToken` is skipped (logged, and recorded in `artifacts.unroutable`)
- * so the rest of the wallet can still be consolidated; any other failure propagates so the plan fails loudly.
+ * Values gas spent on `gasChainId` in the output token: units × maxFeePerGas,
+ * converted through Delora's USD prices for that chain's native coin and the
+ * output token (on its own chain). Without either price it returns 0, so the
+ * race scores on outputs alone.
+ */
+async function gasCostInOutFor(
+  gasChainId: number,
+  target: Omit<TokenAmount, "amount">,
+  maxFeePerGas: bigint,
+): Promise<GasCostInOut> {
+  const zero: GasCostInOut = () => 0n;
+  if (!maxFeePerGas) return zero;
+  const prices = await fetchDeloraPrices([
+    { chainId: gasChainId, token: zeroAddress },
+    { chainId: target.chainId, token: target.token },
+  ]).catch(() => new Map<string, number>());
+  const nativeUsd = prices.get(deloraPriceKey(gasChainId, zeroAddress));
+  const outUsd = prices.get(deloraPriceKey(target.chainId, target.token));
+  if (!nativeUsd || !outUsd) return zero;
+  const nativeDecimals = chains[gasChainId as keyof typeof chains]?.nativeCurrency.decimals ?? 18;
+  const RATIO_SCALE = 10n ** 18n;
+  const ratio = BigInt(Math.round((nativeUsd / outUsd) * 1e18));
+  return (gasUnits) =>
+    (gasUnits * maxFeePerGas * ratio * 10n ** BigInt(target.decimals)) / (10n ** BigInt(nativeDecimals) * RATIO_SCALE);
+}
+
+/** The quote a race's chosen provider gives, as a step-ready group. */
+function quotedFromRace(
+  race: TokenRace,
+  provider: "own" | "delora",
+  target: Omit<TokenAmount, "amount">,
+): QuotedSwapGroup {
+  if (provider === "own" && race.own) {
+    // Our route pays out to the target wallet (or burns toward it), like Delora's quote does.
+    return {
+      group: race.group,
+      output: { ...race.own.output, walletAddress: target.walletAddress },
+      legs: [],
+      provider: "own",
+      own: race.own,
+    };
+  }
+  if (!race.delora) throw new Error("Race has no Delora quote for the chosen provider");
+  return { group: race.group, output: race.delora.output, legs: race.delora.legs, provider: "delora" };
+}
+
+/** Why a raced token has no own route: a failed Settler guard, or no route found. */
+const noOwnReason = (r: TokenRace): RouteDecision["reason"] =>
+  r.settlerUnavailable ? "settler-unavailable" : "no-own-route";
+
+/**
+ * One `console.info` line per plan with every token's route decision, amounts
+ * as strings, so a plan's routing can be read back from the console.
+ */
+function logRouteDecisions(decisions: RouteDecision[]): void {
+  if (decisions.length === 0) return;
+  console.info(
+    "[routing] decisions",
+    decisions.map(({ ownOut, deloraOut, ...d }) => ({
+      ...d,
+      ...(ownOut !== undefined ? { ownOut: ownOut.toString() } : {}),
+      ...(deloraOut !== undefined ? { deloraOut: deloraOut.toString() } : {}),
+    })),
+  );
+}
+
+/**
+ * Quotes a list of tokens toward `targetToken`, one quote per on-chain token
+ * address (quotes are single-input). A group can contain multiple
+ * `TokenAmount`s for the same address (different `provenance`, e.g. the
+ * user's pre-existing USDC plus a CCTP claim output) — those legitimately
+ * share a quote.
+ *
+ * With `race`, each group is quoted by our own Settler router and by Delora
+ * ({@link raceTokens}); `chooseGroupShape` then picks every token's provider
+ * and the group's execution shape, and each choice is logged in
+ * `artifacts.routeDecisions`. Chains without Settler routes (Gnosis), and
+ * callers without `race` (the Omnibridge legs), quote Delora only, as before.
+ *
+ * A token no provider can route to `targetToken` is skipped (logged, and
+ * recorded in `artifacts.unroutable`) so the rest of the wallet can still be
+ * consolidated; any other failure propagates so the plan fails loudly.
  *
  * Quoting is separated from step creation so planning can MEASURE the gas of
  * the quoted calls (via `eth_simulateV1`) and cap/drop native inputs before
@@ -822,9 +928,10 @@ async function fetchSwapQuoteGroups(
   targetToken: Omit<TokenAmount, "amount">,
   artifacts: PlanArtifacts,
   log: (...args: unknown[]) => void,
-): Promise<QuotedSwapGroup[]> {
+  race?: RaceOptions,
+): Promise<{ quoted: QuotedSwapGroup[]; shape: GroupShape }> {
   const quoted: QuotedSwapGroup[] = [];
-  if (tokensToSwap.length === 0) return quoted;
+  if (tokensToSwap.length === 0) return { quoted, shape: "mixed" };
 
   // Group same-address entries (EIP-55 normalised) into a single quote/step.
   const groups = new Map<Address, TokenAmount[]>();
@@ -838,30 +945,107 @@ async function fetchSwapQuoteGroups(
     }
   }
 
-  for (const group of groups.values()) {
-    try {
-      const { output, legs } = await getSwapQuoteWithLegs(group, targetToken);
-      quoted.push({ group, output, legs });
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : "quote failed";
-      if (isUnroutableTokenError(error)) {
-        log(
-          `⚠️ [DEBUG] Skipping unroutable token ${group[0].symbol ?? group[0].token} -> ${targetToken.symbol}: ${reason}`,
-        );
-        artifacts.unroutable.push(...group);
-        continue;
+  const skipUnroutable = (group: TokenAmount[], reason: string) => {
+    log(`⚠️ [DEBUG] Skipping unroutable token ${group[0].symbol ?? group[0].token} -> ${targetToken.symbol}: ${reason}`);
+    artifacts.unroutable.push(...group);
+  };
+  const { chainId, walletAddress } = tokensToSwap[0];
+
+  if (!race || !SETTLER_ROUTE_CHAINS.includes(targetToken.chainId)) {
+    for (const group of groups.values()) {
+      try {
+        const { output, legs } = await getSwapQuoteWithLegs(group, targetToken);
+        quoted.push({ group, output, legs, provider: "delora" });
+        if (race) {
+          artifacts.routeDecisions.push({
+            chainId,
+            wallet: walletAddress,
+            token: group[0].token,
+            provider: "delora",
+            deloraOut: output.amount,
+            reason: "chain-unsupported",
+          });
+        }
+      } catch (error) {
+        if (isUnroutableTokenError(error)) {
+          skipUnroutable(group, error instanceof Error ? error.message : "quote failed");
+          if (race) {
+            artifacts.routeDecisions.push({
+              chainId,
+              wallet: walletAddress,
+              token: group[0].token,
+              provider: "none",
+              reason: "chain-unsupported",
+            });
+          }
+          continue;
+        }
+        throw error;
       }
-      throw error;
     }
+    return { quoted, shape: "mixed" };
   }
 
-  return quoted;
+  const races = await raceTokens([...groups.values()], targetToken, { maxFeePerGas: race.maxFeePerGas });
+  const routable: TokenRace[] = [];
+  for (const r of races) {
+    if (r.own || r.delora) {
+      routable.push(r);
+      continue;
+    }
+    skipUnroutable(r.group, r.ownError ?? "no route from either provider");
+    artifacts.routeDecisions.push(decisionFor(r, chainId, walletAddress, "none", noOwnReason(r)));
+  }
+  if (routable.length === 0) return { quoted, shape: "mixed" };
+
+  const gasCostInOut = routable.some((r) => r.own)
+    ? await gasCostInOutFor(targetToken.chainId, targetToken, race.maxFeePerGas)
+    : () => 0n;
+  // Extra CCTP mints only matter when an EOA-like group could burn per token.
+  const destinationGasCostInOut =
+    race.bridge === "cctp" && !isAtomicAccount(race.account) && routable.length > 1 && routable.every((r) => r.own)
+      ? await gasCostInOutFor(race.destinationChainId, targetToken, race.destinationMaxFeePerGas)
+      : () => 0n;
+  const { shape, perToken } = chooseGroupShape({
+    races: routable,
+    account: race.account,
+    chainId: targetToken.chainId,
+    destinationChainId: race.destinationChainId,
+    bridge: race.bridge,
+    gasCostInOut,
+    gasBudget: routeShapeGasBudget({
+      bridge: race.bridge,
+      gasCostInOut,
+      atomicAccount: isAtomicAccount(race.account),
+    }),
+    destinationGasBudget: routeShapeDestinationGas(race.bridge),
+    destinationGasCostInOut,
+  });
+
+  routable.forEach((r, i) => {
+    const chosen = perToken[i];
+    const stageOne = stageOneWinner(r, gasCostInOut);
+    const reason: RouteDecision["reason"] = !r.own
+      ? noOwnReason(r)
+      : chosen !== stageOne
+        ? "group-shape"
+        : chosen === "own"
+          ? "own-better"
+          : "delora-better";
+    artifacts.routeDecisions.push(decisionFor(r, chainId, walletAddress, chosen, reason));
+    quoted.push(quotedFromRace(r, chosen, targetToken));
+  });
+  log(
+    `🔍 [DEBUG] Route race on chain ${chainId} for ${walletAddress}: shape=${shape}, providers=${perToken.join(",")}`,
+  );
+
+  return { quoted, shape };
 }
 
 /**
- * Turns quoted swap groups into swap steps, retaining each step's Delora legs
- * in {@link PlanArtifacts} so `attachGasEstimates` can batch-simulate the
- * approval + verbatim quote calldata.
+ * Turns Delora-quoted swap groups into swap steps, retaining each step's
+ * Delora legs in {@link PlanArtifacts} so `attachGasEstimates` can
+ * batch-simulate the approval + verbatim quote calldata.
  *
  * @returns Output tokens (provenance-tagged) of the created steps
  */
@@ -900,13 +1084,318 @@ function createSwapStepsFromQuotes(
   return outputTokens;
 }
 
+/** CCTP burn target of a route step that ends in a burn. */
+type RouteBurn = { destinationChainId: number; mintRecipient: Address };
+
+/** The own-quoted groups one route step will carry, and how it runs and ends. */
+interface RouteUnit {
+  entries: QuotedSwapGroup[];
+  mode: RouteStepData["mode"];
+  burn: RouteBurn | null;
+}
+
+/** A route step drafted from a {@link RouteUnit}, not yet numbered or added to the plan. */
+type DraftRouteStep = TransactionStep & { route: RouteStepData };
+
+/**
+ * Drafts one `route` step over own-quoted groups (several only in `atomic`
+ * mode, one leg per input token). A burn ending outputs the destination-chain
+ * USDC after the CCTP fee, shaped like a bridge step's output so the
+ * attestation and claim consume it the same way; a payout ending outputs the
+ * route's output at the target wallet. {@link commitRouteStep} numbers it.
+ */
+async function draftRouteStep({ entries, mode, burn }: RouteUnit): Promise<DraftRouteStep> {
+  const own = entries[0].own;
+  if (!own) throw new Error("Route step needs an own quote");
+  const chainId = entries[0].output.chainId;
+  const total = entries.reduce((sum, q) => sum + q.output.amount, 0n);
+
+  const legs: RouteStepData["legs"] = entries.map((q) => {
+    if (!q.own) throw new Error("Route step needs an own quote");
+    // Same-token entries (different provenance) share one leg quoted for their sum.
+    const { provenance: _provenance, ...input } = q.group[0];
+    return { input: { ...input, amount: q.group.reduce((sum, t) => sum + t.amount, 0n) }, route: q.own.route };
+  });
+
+  let outputToken: TokenAmount;
+  let ending: RouteEnding;
+  if (burn) {
+    const bridgeFee = await getBridgeFee(total, chainId, burn.destinationChainId);
+    outputToken = {
+      token: USDC_ADDRESSES[burn.destinationChainId as keyof typeof USDC_ADDRESSES] as Address,
+      amount: total - bridgeFee,
+      chainId: burn.destinationChainId,
+      walletAddress: burn.mintRecipient,
+      symbol: "USDC",
+      decimals: 6,
+    };
+    ending = { kind: "burn", ...burn };
+  } else {
+    const { provenance: _provenance, ...output } = entries[0].output;
+    outputToken = { ...output, amount: total };
+    ending = { kind: "payout", recipient: entries[0].output.walletAddress };
+  }
+
+  return {
+    id: "",
+    type: "route",
+    status: "pending",
+    chainId,
+    inputTokens: entries.flatMap((q) => q.group) as [TokenAmount, ...TokenAmount[]],
+    outputToken,
+    quotedAt: Date.now(),
+    route: { mode, settler: own.settler, legs, outputToken: own.route.tokenOut, ending },
+  };
+}
+
+/** Numbers a drafted route step, tags its output's provenance and adds it to the plan. */
+function commitRouteStep(
+  draft: DraftRouteStep,
+  steps: TransactionStep[],
+  log: (...args: unknown[]) => void,
+): TokenAmount {
+  const stepId = `step-${steps.length + 1}`;
+  const outputToken = { ...draft.outputToken, provenance: stepId };
+  steps.push({ ...draft, id: stepId, outputToken });
+  const { mode, ending } = draft.route;
+  log(
+    `🔍 [DEBUG] Added ${mode} route step ${stepId} (${ending.kind}) for ${draft.inputTokens.map((t) => t.symbol ?? t.token).join(", ")} -> ${outputToken.symbol}`,
+  );
+  return outputToken;
+}
+
+/**
+ * Splits own-quoted groups bound for one atomic step so every step can order
+ * its legs ({@link orderRouteLegs}): legs that route through each other's
+ * input tokens move to their own single-leg atomic steps.
+ */
+function splitConflictingLegs(entries: QuotedSwapGroup[], log: (...args: unknown[]) => void): QuotedSwapGroup[][] {
+  let rest = entries;
+  const standalone: QuotedSwapGroup[][] = [];
+  while (rest.length > 1) {
+    try {
+      orderRouteLegs(rest.map((q) => ({ token: q.group[0].token, hops: q.own?.route.hops ?? [] })));
+      break;
+    } catch (error) {
+      if (!(error instanceof RouteLegConflictError)) throw error;
+      const conflicting = (q: QuotedSwapGroup) => error.tokens.some((t) => isAddressEqual(t, q.group[0].token));
+      log(`⚠️ [DEBUG] Atomic route legs conflict over ${error.tokens.join(", ")}; giving them their own route steps`);
+      standalone.push(...rest.filter(conflicting).map((q) => [q]));
+      rest = rest.filter((q) => !conflicting(q));
+    }
+  }
+  return [...(rest.length > 0 ? [rest] : []), ...standalone];
+}
+
+/**
+ * Checks the planned route steps by simulation before they join the plan: a
+ * token that quotes but can't execute through Settler (transfer taxes,
+ * transfer rules) is re-raced on Delora alone ({@link rerouteThroughDelora}).
+ * A multi-leg step that reverts is simulated leg by leg, and only the legs
+ * that revert alone leave it; if the rest still reverts together, each keeps a
+ * single-leg step (each simulated fine alone). An RPC without `eth_simulateV1`
+ * leaves the steps as planned.
+ *
+ * @returns The units with their drafts, reverting legs removed
+ */
+async function verifyRouteUnits(
+  units: RouteUnit[],
+  quoted: QuotedSwapGroup[],
+  artifacts: PlanArtifacts,
+  log: (...args: unknown[]) => void,
+): Promise<{ unit: RouteUnit; draft: DraftRouteStep }[]> {
+  if (units.length === 0) return [];
+  const drafts = await Promise.all(units.map(draftRouteStep));
+  const results = await simulateRouteSteps(drafts);
+
+  const verified: { unit: RouteUnit; draft: DraftRouteStep }[] = [];
+  const reverting: QuotedSwapGroup[] = [];
+  for (const [i, unit] of units.entries()) {
+    if (results[i] !== "reverted") {
+      verified.push({ unit, draft: drafts[i] });
+      continue;
+    }
+    if (unit.entries.length === 1) {
+      reverting.push(unit.entries[0]);
+      continue;
+    }
+    const singles = unit.entries.map((q): RouteUnit => ({ ...unit, entries: [q] }));
+    const singleDrafts = await Promise.all(singles.map(draftRouteStep));
+    const singleResults = await simulateRouteSteps(singleDrafts);
+    reverting.push(...unit.entries.filter((_, j) => singleResults[j] === "reverted"));
+    const kept = singles.flatMap((single, j) =>
+      singleResults[j] === "reverted" ? [] : [{ unit: single, draft: singleDrafts[j] }],
+    );
+    if (kept.length > 1) {
+      const together: RouteUnit = { ...unit, entries: kept.map(({ unit: u }) => u.entries[0]) };
+      const draft = await draftRouteStep(together);
+      const [result] = await simulateRouteSteps([draft]);
+      if (result !== "reverted") {
+        verified.push({ unit: together, draft });
+        continue;
+      }
+      log("⚠️ [DEBUG] Atomic route legs revert only together; giving each its own route step");
+    }
+    verified.push(...kept);
+  }
+
+  for (const entry of reverting) await rerouteThroughDelora(entry, quoted, artifacts, log);
+  return verified;
+}
+
+/**
+ * Re-races an own-quoted group whose route reverted in simulation on Delora
+ * alone, replacing it in `quoted` (or dropping it as unroutable), and records
+ * the token's decision as `own-sim-reverted`. A transient Delora failure also
+ * drops the token (as `unquoted`, with a try-again warning) instead of failing the plan.
+ */
+async function rerouteThroughDelora(
+  entry: QuotedSwapGroup,
+  quoted: QuotedSwapGroup[],
+  artifacts: PlanArtifacts,
+  log: (...args: unknown[]) => void,
+): Promise<void> {
+  const index = quoted.indexOf(entry);
+  const first = entry.group[0];
+  const { amount: _amount, provenance: _provenance, ...target } = entry.output;
+  log(`⚠️ [DEBUG] Own route for ${first.symbol ?? first.token} reverts in simulation; re-quoting through Delora`);
+  const decision = [...artifacts.routeDecisions]
+    .reverse()
+    .find(
+      (d) =>
+        d.chainId === first.chainId &&
+        isAddressEqual(d.wallet, first.walletAddress) &&
+        isAddressEqual(d.token, first.token) &&
+        d.provider === "own",
+    );
+  const record = (provider: RouteDecision["provider"], deloraOut?: bigint) => {
+    const update = { provider, reason: "own-sim-reverted" as const, ...(deloraOut !== undefined ? { deloraOut } : {}) };
+    if (decision) Object.assign(decision, update);
+    else {
+      artifacts.routeDecisions.push({
+        chainId: first.chainId,
+        wallet: first.walletAddress,
+        token: first.token,
+        ownOut: entry.output.amount,
+        ...update,
+      });
+    }
+  };
+  try {
+    const { output, legs } = await getSwapQuoteWithLegs(entry.group, target);
+    quoted[index] = { group: entry.group, output, legs, provider: "delora" };
+    record("delora", output.amount);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "quote failed";
+    if (isUnroutableTokenError(error)) {
+      log(
+        `⚠️ [DEBUG] Skipping unroutable token ${first.symbol ?? first.token} -> ${target.symbol}: own route reverts, Delora: ${reason}`,
+      );
+      artifacts.unroutable.push(...entry.group);
+    } else {
+      // A transient Delora failure (5xx, rate limit) here would otherwise fail
+      // the whole plan over one token our route can't execute anyway. It isn't
+      // a liquidity problem, so the user is told to retry instead.
+      console.warn(
+        `[routing] Dropping ${first.symbol ?? first.token} on chain ${first.chainId}: own route reverts in simulation and the Delora re-quote failed`,
+        reason,
+      );
+      artifacts.unquoted.push(...entry.group);
+    }
+    quoted.splice(index, 1);
+    record("none");
+  }
+}
+
+/**
+ * Creates a (chain, wallet) group's steps in its chosen shape:
+ * - `atomic`: one atomic route step over every own-quoted token.
+ * - `per-token-burn`: one allowance-holder route step per token, each burning.
+ * - `swap-then-bridge` / `mixed`: own winners pay out to the wallet, Delora
+ *   winners become swap steps. On an atomic account (`atomicAccount`) the own
+ *   winners share one atomic payout step; otherwise each gets an
+ *   allowance-holder route step.
+ * Delora-quoted groups always become swap steps (a capped native can fall
+ * back to Delora even inside an all-own shape). `burn` is the CCTP target
+ * for the burning shapes, or null when the value stays on this chain.
+ *
+ * An atomic step's legs that route through each other's inputs get their own
+ * single-leg steps ({@link splitConflictingLegs}), and every route step is
+ * simulated first ({@link verifyRouteUnits}): an own route that reverts moves
+ * to Delora.
+ *
+ * @returns Output tokens (provenance-tagged) of the created steps
+ */
+async function createStepsFromQuotes(
+  quoted: QuotedSwapGroup[],
+  shape: GroupShape,
+  burn: RouteBurn | null,
+  atomicAccount: boolean,
+  steps: TransactionStep[],
+  artifacts: PlanArtifacts,
+  log: (...args: unknown[]) => void,
+): Promise<TokenAmount[]> {
+  const atomicShape = shape === "atomic" || (shape === "mixed" && atomicAccount);
+  const ownQuoted = quoted.filter((q) => q.provider === "own");
+  const units: RouteUnit[] = atomicShape
+    ? splitConflictingLegs(ownQuoted, log).map((entries) => ({
+        entries,
+        mode: "atomic",
+        burn: shape === "atomic" ? burn : null,
+      }))
+    : ownQuoted.map((q) => ({
+        entries: [q],
+        mode: "allowance-holder",
+        burn: shape === "per-token-burn" ? burn : null,
+      }));
+  const verified = await verifyRouteUnits(units, quoted, artifacts, log);
+
+  const outputs: TokenAmount[] = [];
+  if (atomicShape) {
+    for (const { draft } of verified) outputs.push(commitRouteStep(draft, steps, log));
+    outputs.push(
+      ...createSwapStepsFromQuotes(
+        quoted.filter((q) => q.provider === "delora"),
+        steps,
+        artifacts,
+        log,
+      ),
+    );
+    return outputs;
+  }
+  for (const q of quoted) {
+    if (q.provider === "own") {
+      const route = verified.find(({ unit }) => unit.entries[0] === q);
+      if (route) outputs.push(commitRouteStep(route.draft, steps, log));
+    } else {
+      outputs.push(...createSwapStepsFromQuotes([q], steps, artifacts, log));
+    }
+  }
+  return outputs;
+}
+
+/**
+ * Sim ops for a quoted group, for native-capping gas measurement. Own routes
+ * have no calldata at planning time, so they resolve through the budget
+ * ladder, on the same `settler-route` budget execution reserves.
+ */
+function quotedSimOps(q: QuotedSwapGroup): SimOp[] {
+  if (q.provider === "delora") return buildSwapLegSimOps(q.legs);
+  return [
+    ...(isAddressEqual(q.group[0].token, zeroAddress) ? [] : [{ op: "erc20-approval" as const }]),
+    { op: "settler-route" },
+  ];
+}
+
 /**
  * Applies the measured-gas native capping policy to a wallet's quoted swap
  * groups, mutating `quoted` in place:
  * - balance covers gas: cap the native input to `balance − measuredGas` when
  *   the selected amount would eat into the reserve, re-quoting that single
- *   leg once (gas units for the same route are amount-insensitive, so the
- *   measured cost is NOT re-simulated — the unit buffer absorbs the delta).
+ *   leg once with the provider that won it (gas units for the same route are
+ *   amount-insensitive, so the measured cost is NOT re-simulated — the unit
+ *   buffer absorbs the delta). An own route that no longer quotes at the
+ *   capped amount falls back to Delora.
  * - balance can't cover gas: refuse when the native is worthless dust and the
  *   wallet's only value ({@link throwNativeAmountTooSmall}); drop the dust
  *   when other value is present; keep the user's full amount otherwise —
@@ -921,6 +1410,8 @@ async function capNativeQuoteForGas(
   measuredGasWei: bigint,
   nativeBalance: bigint,
   hasOtherValue: boolean,
+  maxFeePerGas: bigint,
+  artifacts: PlanArtifacts,
   log: (...args: unknown[]) => void,
 ): Promise<TokenAmount | null> {
   const nativeIdx = quoted.findIndex((q) => q.group.some((t) => isAddressEqual(t.token, zeroAddress)));
@@ -960,9 +1451,37 @@ async function capNativeQuoteForGas(
     `🔍 [DEBUG] Adjusting native token on chain ${chainId}: selected=${nativeToken.amount.toString()}, maxAffordable=${maxAffordable.toString()}, gasCost=${measuredGasWei.toString()}`,
   );
   const cappedToken = { ...nativeToken, amount: maxAffordable };
+  if (entry.provider === "own") {
+    const own = await getOwnQuote(cappedToken, targetToken, { maxFeePerGas }).catch(() => null);
+    if (own) {
+      quoted[nativeIdx] = {
+        group: [cappedToken],
+        output: { ...own.output, walletAddress: targetToken.walletAddress },
+        legs: [],
+        provider: "own",
+        own,
+      };
+      return cappedToken;
+    }
+    log(`⚠️ [DEBUG] Capped native amount has no own route on chain ${chainId}; re-quoting through Delora`);
+  }
+  // The race logged our route for this token; correct the log when it falls back.
+  const decision =
+    entry.provider === "own"
+      ? [...artifacts.routeDecisions]
+          .reverse()
+          .find(
+            (d) =>
+              d.chainId === chainId &&
+              isAddressEqual(d.wallet, walletAddress) &&
+              isAddressEqual(d.token, zeroAddress) &&
+              d.provider === "own",
+          )
+      : undefined;
   try {
     const { output, legs } = await getSwapQuoteWithLegs([cappedToken], targetToken);
-    quoted[nativeIdx] = { group: [cappedToken], output, legs };
+    quoted[nativeIdx] = { group: [cappedToken], output, legs, provider: "delora" };
+    if (decision) Object.assign(decision, { provider: "delora", reason: "no-own-route" });
     return cappedToken;
   } catch (error) {
     if (isUnroutableTokenError(error)) {
@@ -970,27 +1489,11 @@ async function capNativeQuoteForGas(
       // treat like dust and drop it.
       log(`⚠️ [DEBUG] Capped native amount unroutable on chain ${chainId}; dropping native from the swap`);
       quoted.splice(nativeIdx, 1);
+      if (decision) Object.assign(decision, { provider: "none", reason: "no-own-route" });
       return null;
     }
     throw error;
   }
-}
-
-/**
- * Whether a Delora quote error means the token genuinely has no route to the
- * target, as opposed to a transient/server failure. Only the former is safe
- * to skip; the latter must propagate.
- *
- * Delora reports "no route" as HTTP 500 with `code: "UNKNOWN"` and message
- * "No adapters available for this request" (verified live), so the HTTP
- * status can't discriminate — we match on the message/code text embedded in
- * the error instead. `NO_AVAILABLE_QUOTES` is the documented code for the
- * same condition. If Delora ever rewords these, unroutable tokens will fail
- * plans loudly instead of being silently dropped — the safe direction.
- */
-function isUnroutableTokenError(error: unknown): boolean {
-  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
-  return msg.includes("no adapters available") || msg.includes("no_available_quotes");
 }
 
 /**
@@ -1005,9 +1508,8 @@ function isUnroutableTokenError(error: unknown): boolean {
  * @param targetToken - Target token specification including wallet address
  * @param steps - Existing steps array to append to
  * @param log - Logging function for debug output
+ * @param quotedSwaps - The tokens' quoted swap groups and the shape chosen for them
  * @returns Array of output tokens (swapped + transferred + staying)
- *
- * @throws {Error} ExternalAPIError if any swap quote fails
  */
 async function createSwapsAndTransfers(
   tokens: TokenAmount[],
@@ -1015,22 +1517,21 @@ async function createSwapsAndTransfers(
   steps: TransactionStep[],
   artifacts: PlanArtifacts,
   log: (...args: unknown[]) => void,
-  quotedSwaps?: QuotedSwapGroup[],
+  quotedSwaps: { quoted: QuotedSwapGroup[]; shape: GroupShape; atomicAccount: boolean },
 ): Promise<TokenAmount[]> {
   const outputTokens: TokenAmount[] = [];
 
-  // Separate tokens that need swapping from those already at destination token
-  const tokensToSwap = tokens.filter((token) => !isAddressEqual(token.token, targetToken.token));
+  // Tokens already at the destination token; the rest were quoted (and
+  // gas-capped) by the caller.
   const alreadyTargetToken = tokens.filter((token) => isAddressEqual(token.token, targetToken.token));
 
-  // Swap tokens to target token (quotes may have been pre-fetched by the
-  // caller for gas measurement/capping — reuse them instead of re-quoting)
-  const quoted = quotedSwaps ?? (await fetchSwapQuoteGroups(tokensToSwap, targetToken, artifacts, log));
+  const { quoted, shape, atomicAccount } = quotedSwaps;
   if (quoted.length > 0) {
     log(
       `🔍 [DEBUG] Creating swap steps for ${quoted.length} token groups to ${targetToken.symbol} at wallet ${targetToken.walletAddress}`,
     );
-    outputTokens.push(...createSwapStepsFromQuotes(quoted, steps, artifacts, log));
+    // The value stays on this chain: own routes pay out to the target wallet.
+    outputTokens.push(...(await createStepsFromQuotes(quoted, shape, null, atomicAccount, steps, artifacts, log)));
   }
 
   // Handle tokens already at target token
@@ -1074,6 +1575,11 @@ async function createSwapsAndTransfers(
  *    USDC by default (CCTP), or the destination token's Omnibridge twin on a
  *    direct Gnosis route (`bridgeTargets` override)
  * 2. Collects tokens already at the bridge target
+ *
+ * On CCTP legs the swaps race our own Settler routes against Delora. The
+ * winning shape may burn inside the route (`atomic`, `per-token-burn`): those
+ * route steps output USDC already on the CCTP destination chain, so
+ * `createBridgeSteps` passes them straight to the attestation.
  *
  * This function orchestrates the first phase of consolidation where tokens are
  * swapped to the bridgeable token before bridging.
@@ -1163,22 +1669,44 @@ async function processChainWalletSwaps(
     if (!isDestChain && tokensToSwapToBridgeTarget.length > 0) {
       const bridgeTargetToken: Omit<TokenAmount, "amount"> = { ...bridgeTarget, walletAddress };
 
-      const quoted = await fetchSwapQuoteGroups(tokensToSwapToBridgeTarget, bridgeTargetToken, artifacts, log);
+      // Omnibridge legs (Gnosis sources, and mainnet sources feeding a
+      // Gnosis destination) relay through the Omnibridge, not CCTP.
+      const isOmnibridgeLeg =
+        chainId === gnosis.id || (chainId === mainnet.id && destinationToken.chainId === gnosis.id);
+      // CCTP carries the value to the destination chain, or to the mainnet
+      // hub when the destination is Gnosis.
+      const cctpDestinationChainId = destinationToken.chainId === gnosis.id ? mainnet.id : destinationToken.chainId;
+      // Own routes race Delora on CCTP legs. The mainnet swaps feeding the
+      // Omnibridge stay on Delora; Gnosis itself has no Settler routes (and
+      // logs as such).
+      const race: RaceOptions | undefined =
+        isOmnibridgeLeg && chainId !== gnosis.id
+          ? undefined
+          : {
+              maxFeePerGas: gasCtx.maxFeePerGas[chainId] ?? 0n,
+              destinationMaxFeePerGas: gasCtx.maxFeePerGas[cctpDestinationChainId] ?? 0n,
+              account: routeAccountKind(accounts, walletAddress, chainId),
+              destinationChainId: cctpDestinationChainId,
+              bridge: "cctp",
+            };
+      const { quoted, shape } = await fetchSwapQuoteGroups(
+        tokensToSwapToBridgeTarget,
+        bridgeTargetToken,
+        artifacts,
+        log,
+        race,
+      );
 
       // Native capping runs on MEASURED gas: simulate the quoted swap calls
       // plus the upcoming bridge deposit (its amount is the quoted total) in
       // one eth_simulateV1 batch instead of trusting static budgets.
       const hasNative = quoted.some((q) => q.group.some((t) => isAddressEqual(t.token, zeroAddress)));
       if (hasNative) {
-        const simOps: SimOp[] = quoted.flatMap((q) => buildSwapLegSimOps(q.legs));
+        const simOps: SimOp[] = quoted.flatMap(quotedSimOps);
         const totalBridged =
           quoted.reduce((sum, q) => sum + q.output.amount, 0n) +
           bridgeTargetAlreadyHere.reduce((sum, t) => sum + t.amount, 0n);
         if (totalBridged > 0n) {
-          // Omnibridge legs (Gnosis sources, and mainnet sources feeding a
-          // Gnosis destination) relay through the Omnibridge, not CCTP.
-          const isOmnibridgeLeg =
-            chainId === gnosis.id || (chainId === mainnet.id && destinationToken.chainId === gnosis.id);
           simOps.push(
             ...(isOmnibridgeLeg
               ? buildOmnibridgeSimOps(chainId, destinationToken.walletAddress, totalBridged, bridgeTarget.token)
@@ -1193,12 +1721,36 @@ async function processChainWalletSwaps(
           : await measureOpsGas(chainId, walletAddress, simOps, gasCtx.maxFeePerGas[chainId]);
         const nativeBalance = await getCachedNativeBalance(balances, chainId, walletAddress);
         const hasOtherValue = quoted.length > 1 || bridgeTargetAlreadyHere.length > 0;
-        await capNativeQuoteForGas(quoted, bridgeTargetToken, gasReserveWei, nativeBalance, hasOtherValue, log);
+        await capNativeQuoteForGas(
+          quoted,
+          bridgeTargetToken,
+          gasReserveWei,
+          nativeBalance,
+          hasOtherValue,
+          gasCtx.maxFeePerGas[chainId] ?? 0n,
+          artifacts,
+          log,
+        );
       }
       // Wallets that can't cover their gas (native or not) are handled by
       // reconcileGasGaps after estimates are attached.
 
-      const swapOutputs = createSwapStepsFromQuotes(quoted, steps, artifacts, log);
+      // Burning shapes send the value straight to the CCTP destination, where
+      // the outputs skip createBridgeSteps and join the attestation; the other
+      // shapes leave it here for the wallet's bridge step.
+      const burn: RouteBurn | null =
+        shape === "atomic" || shape === "per-token-burn"
+          ? { destinationChainId: cctpDestinationChainId, mintRecipient: destinationToken.walletAddress }
+          : null;
+      const swapOutputs = await createStepsFromQuotes(
+        quoted,
+        shape,
+        burn,
+        race ? isAtomicAccount(race.account) : false,
+        steps,
+        artifacts,
+        log,
+      );
       swappedTokens.push(...swapOutputs);
     }
   }
@@ -1295,6 +1847,11 @@ async function createBridgeSteps(
   return { steps, tokens: [...bridgedTokens, ...destinationChainTokens] };
 }
 
+/** Whether a step sends a CCTP message: a bridge step, or a route step ending in a burn. */
+function isCctpBurnStep(step: TransactionStep): boolean {
+  return step.type === "bridge" || (step.type === "route" && step.route?.ending.kind === "burn");
+}
+
 /**
  * Creates CCTP attestation and claim steps for bridged USDC
  *
@@ -1319,7 +1876,8 @@ function createAttestationAndClaimSteps(
   tokens: TokenAmount[],
   destinationToken: DestinationToken,
 ): { steps: TransactionStep[]; tokens: TokenAmount[] } {
-  const bridgeSteps = steps.filter((s) => s.type === "bridge");
+  // Burn-ending route steps send their own CCTP message, exactly like a bridge step.
+  const bridgeSteps = steps.filter(isCctpBurnStep);
 
   if (bridgeSteps.length === 0) {
     return { steps, tokens };
@@ -1376,6 +1934,32 @@ function createAttestationAndClaimSteps(
     (t) => t.chainId === destinationToken.chainId && !bridgeStepProvenance.has(t.provenance || ""),
   );
   return { steps, tokens: [...destinationChainTokens, claimOutput] };
+}
+
+/**
+ * Sends everything that can already go before the first wait, so that the waits run at the same time: all swaps and
+ * bridges, then the waits, then their claims. What needs a claim comes after it, in the same way.
+ */
+function bridgeBeforeWaiting(steps: TransactionStep[]): TransactionStep[] {
+  const isWait = ({ type }: TransactionStep) => type === "attestation" || type === "gnosis-wait";
+  const isClaim = ({ type }: TransactionStep) => type === "claim" || type === "gnosis-claim";
+  // A claim has the same inputs as its wait, so it is never ready before it. Waits go first.
+  const rounds = [(step: TransactionStep) => !isWait(step) && !isClaim(step), isWait, isClaim];
+
+  const ordered: TransactionStep[] = [];
+  const left = new Map(steps.map((step) => [step.id, step]));
+  while (left.size > 0) {
+    const before = left.size;
+    for (const belongs of rounds) {
+      for (const step of [...left.values()]) {
+        if (!belongs(step) || step.inputTokens.some(({ provenance }) => provenance && left.has(provenance))) continue;
+        ordered.push(step);
+        left.delete(step.id);
+      }
+    }
+    if (left.size === before) throw new Error("PlanningError: Steps depend on each other");
+  }
+  return ordered;
 }
 
 /**
@@ -1545,7 +2129,7 @@ async function createGnosisIngressSteps(
   const usdcWalletGroups = groupTokensByChainAndWallet(usdcToHubSwap);
   const walletCount = new Set(mainnetTokens.map((t) => getAddress(t.walletAddress))).size;
 
-  const hadCctpBridges = steps.some((s) => s.type === "bridge");
+  const hadCctpBridges = steps.some(isCctpBurnStep);
   const hopOps: OperationType[] = [
     ...(hadCctpBridges ? (["cctp-claim"] as OperationType[]) : []),
     ...usdcWalletGroups.flatMap(() => ["erc20-approval", "swap"] as OperationType[]),
@@ -1594,7 +2178,8 @@ async function createGnosisIngressSteps(
         chainId: mainnet.id,
         walletAddress: walletTokens[0].walletAddress,
       };
-      const quoted = await fetchSwapQuoteGroups(walletTokens, target, artifacts, log);
+      // The hub swap feeds the Omnibridge: Delora only, as before.
+      const { quoted } = await fetchSwapQuoteGroups(walletTokens, target, artifacts, log);
       if (quoted.length === 0) {
         throw new Error(
           `PlanningError: No route to swap the bridged USDC to ${route.symbol} on Ethereum mainnet. Please try again later.`,
@@ -1757,7 +2342,15 @@ async function createFinalSwaps(
     const shieldsHere = needsShield && isIntermediateWallet;
 
     const tokensToSwap = tokensToProcess.filter((t) => !isAddressEqual(t.token, destinationToken.token));
-    const quoted = await fetchSwapQuoteGroups(tokensToSwap, destinationToken, artifacts, log);
+    // Own routes race Delora here too, paying out to the destination wallet.
+    const account = routeAccountKind(accounts, walletAddress, destChainId);
+    const { quoted, shape } = await fetchSwapQuoteGroups(tokensToSwap, destinationToken, artifacts, log, {
+      maxFeePerGas: gasCtx.maxFeePerGas[destChainId] ?? 0n,
+      destinationMaxFeePerGas: gasCtx.maxFeePerGas[destChainId] ?? 0n,
+      account,
+      destinationChainId: destChainId,
+      bridge: "none",
+    });
 
     const hasNativeToCap =
       !destIsNative && quoted.some((q) => q.group.some((t) => isAddressEqual(t.token, zeroAddress)));
@@ -1771,7 +2364,7 @@ async function createFinalSwaps(
       if (isIntermediateWallet && steps.some((s) => s.type === "gnosis-claim" && s.chainId === destChainId)) {
         simOps.push({ op: "omnibridge-claim" });
       }
-      simOps.push(...quoted.flatMap((q) => buildSwapLegSimOps(q.legs)));
+      simOps.push(...quoted.flatMap(quotedSimOps));
       if (needsFinalTransfer && isIntermediateWallet) {
         simOps.push({ op: destIsNative ? "transfer-native" : "transfer-erc20" });
       }
@@ -1792,6 +2385,8 @@ async function createFinalSwaps(
         gasReserveWei,
         nativeBalance,
         hasOtherValue,
+        gasCtx.maxFeePerGas[destChainId] ?? 0n,
+        artifacts,
         log,
       );
 
@@ -1808,14 +2403,11 @@ async function createFinalSwaps(
     }
 
     // Use shared logic to create swaps and transfers
-    const walletOutputs = await createSwapsAndTransfers(
-      tokensToProcess,
-      destinationToken,
-      steps,
-      artifacts,
-      log,
+    const walletOutputs = await createSwapsAndTransfers(tokensToProcess, destinationToken, steps, artifacts, log, {
       quoted,
-    );
+      shape,
+      atomicAccount: isAtomicAccount(account),
+    });
 
     allOutputTokens.push(...walletOutputs);
   }
@@ -1890,6 +2482,105 @@ async function createFinalTransfer(
   return { steps, tokens: [transferOutput] };
 }
 
+/** What a payment asks of planning: who gets paid and how much. */
+export type PaymentRequest = { recipient: Address; amount: bigint };
+
+/**
+ * Refuses a payment that can't be planned safely: it gathers where its money comes from (the same Safe, or a connected
+ * wallet that isn't one), never at the recipient, and pays a public address.
+ */
+function assertPaymentUsable(
+  scope: RunScope,
+  destinationToken: DestinationToken,
+  connectedWallets: readonly Address[],
+  accounts: AccountsMap | undefined,
+  payment: PaymentRequest,
+): void {
+  const holding = destinationToken.walletAddress;
+  if (payment.amount <= 0n) throw new Error("PlanningError: The payment amount must be greater than 0.");
+  if (destinationToken.railgunAddress !== undefined) {
+    throw new Error("PlanningError: A payment can't go to a Railgun (0zk) address.");
+  }
+  if (isAddressEqual(payment.recipient, zeroAddress)) {
+    throw new Error("PlanningError: Choose a recipient for this payment.");
+  }
+  if (isAddressEqual(payment.recipient, holding)) {
+    throw new Error("PlanningError: Choose a different recipient. This is already your wallet.");
+  }
+  if (scope.kind === "safe") {
+    if (!isAddressEqual(holding, scope.safe)) {
+      throw new Error(`PlanningError: A payment from Safe ${scope.safe} can only gather in that Safe.`);
+    }
+    return;
+  }
+  if (isSafeAccount(accounts, holding)) {
+    throw new Error("PlanningError: A payment from your wallets can't gather in a Safe.");
+  }
+  if (!connectedWallets.some((w) => isAddressEqual(w, holding))) {
+    throw new Error(`PlanningError: The wallet that gathers the payment (${holding}) is not connected.`);
+  }
+}
+
+/**
+ * Appends the payment: one transfer of exactly `payment.amount` from the holding wallet to the recipient. Its inputs
+ * are everything gathered into the holding wallet for that token on that chain, so what's left over stays there.
+ * Throws {@link PaymentShortfallError} when that falls short; the amount is never lowered to fit (native coins with
+ * something gathered: see planConsolidation, after gas estimates). `nativeFee` is what sending a native coin costs.
+ */
+async function createPaymentStep(
+  steps: TransactionStep[],
+  tokens: TokenAmount[],
+  destinationToken: DestinationToken,
+  payment: PaymentRequest,
+  nativeFee: () => Promise<bigint>,
+  log: (...args: unknown[]) => void,
+): Promise<TransactionStep> {
+  const { token, chainId, symbol, decimals, walletAddress: holding } = destinationToken;
+  const gathered = tokens.filter(
+    (t) => t.chainId === chainId && isAddressEqual(t.token, token) && isAddressEqual(t.walletAddress, holding),
+  );
+  const elsewhere = tokens.filter((t) => !gathered.includes(t));
+  if (elsewhere.length > 0) {
+    log("⚠️ [DEBUG] Payment: tokens that didn't reach the holding wallet aren't counted:", elsewhere);
+  }
+  if (gathered.length === 0) {
+    // Nothing arrived: all of it is missing, and for a native coin the fee for sending it too.
+    const fee = isAddressEqual(token, zeroAddress) ? await nativeFee() : 0n;
+    throw new PaymentShortfallError(payment.amount + fee, { symbol, decimals, chainId });
+  }
+
+  const stepId = `step-${steps.length + 1}`;
+  const step: TransactionStep = {
+    id: stepId,
+    type: "transfer",
+    status: "pending",
+    chainId,
+    inputTokens: gathered as [TokenAmount, ...TokenAmount[]],
+    outputToken: {
+      token,
+      chainId,
+      symbol,
+      decimals,
+      ...(destinationToken.name === undefined ? {} : { name: destinationToken.name }),
+      amount: payment.amount,
+      walletAddress: payment.recipient,
+      provenance: stepId,
+    },
+    exactAmount: payment.amount,
+  };
+  const have = gatheredAmount(step, plannedResults(steps), steps);
+  // A native payment also needs the fee for sending it; that's checked once the fee is measured, so the missing
+  // amount is said once and in full.
+  if (!isAddressEqual(token, zeroAddress) && have < payment.amount) {
+    throw new PaymentShortfallError(payment.amount - have, { symbol, decimals, chainId });
+  }
+  steps.push(step);
+  log(
+    `🔍 [DEBUG] Added payment ${stepId}: ${payment.amount.toString()} from ${holding} to ${payment.recipient}, gathered ${have.toString()}`,
+  );
+  return step;
+}
+
 /**
  * Appends the final Railgun shield step: deposits the consolidated ERC20 held
  * by the intermediate wallet into the RailgunSmartWallet, credited to
@@ -1947,299 +2638,10 @@ function createShieldStep(
   return { steps, tokens: [shieldOutput] };
 }
 
-/**
- * Builds gas-topup (and optional gas-topup-wait) steps that refuel wallets which
- * couldn't cover their own gas during pipeline construction.
- *
- * Funding source preference:
- *   1. Destination wallet on the destination chain (if it has enough native).
- *   2. Otherwise the richest source across ALL supported chains × executor wallets.
- *
- * Per gap, we get a refuel quote (Gas.zip, Delora fallback) sized to deliver exactly
- * the deficit (cross-chain),
- * or schedule a same-chain native transfer (when source and gap share a chain).
- *
- * @returns Empty array when there are no gaps; one or two steps otherwise.
- */
-async function createGasTopUpSteps(
-  gaps: GasGaps,
-  intermediateWallet: Address,
-  destinationToken: DestinationToken,
-  executorAddresses: Set<Address>,
-  log: (...args: unknown[]) => void,
-  accounts?: AccountsMap,
-): Promise<TransactionStep[]> {
-  if (gaps.size === 0) return [];
-
-  const gapEntries = [...gaps.values()];
-
-  // Try a sequence of source candidates in priority order. For each candidate we
-  // get the actual refuel quotes (they include provider fees and cross-token rates)
-  // and accept the candidate only if its usable balance covers the total deposit.
-  const destChainId = destinationToken.chainId;
-  const destChain = chains[destChainId as keyof typeof chains];
-  const candidates: { chainId: number; address: Address; balance: bigint; label: string }[] = [];
-
-  // A Safe can't fund top-ups: the gas-topup step sends native via a plain
-  // EOA transaction, and routing it through an N-of-M round isn't worth it.
-  if (destChain && !isSafeAccount(accounts, intermediateWallet)) {
-    const destBalance = await getNativeBalance(
-      destChain,
-      intermediateWallet,
-      transports?.[destChainId as keyof typeof transports],
-    );
-    candidates.push({
-      chainId: destChainId,
-      address: getAddress(intermediateWallet) as Address,
-      balance: destBalance,
-      label: `destination wallet ${intermediateWallet} on ${destChain.name}`,
-    });
-  }
-
-  // Build the full fallback candidate set from on-chain native balances. We
-  // sort non-L1 pairs by USD value of the native balance — comparing raw wei
-  // across chains is wrong because natives have wildly different prices and
-  // decimals: e.g. 5 POL (5e18 wei ≈ $1) would otherwise outrank 0.5 ETH
-  // (5e17 wei ≈ $1500). Mainnet pairs sort to the bottom regardless, because
-  // bridging gas *out of* L1 is expensive. When Delora has no price for a chain
-  // (or the fetch fails), that pair gets `usd = 0` and tie-breaks by raw
-  // balance, matching the previous behavior so the sort never makes things
-  // worse.
-  const executorPairs = [...executorAddresses].flatMap((addr) =>
-    SUPPORTED_CHAINS.map((c) => [c, addr] as [number, Address]),
-  );
-  const fallbackBalances = (
-    await Promise.all(
-      executorPairs.map(async ([chainId, address]) => {
-        const chain = chains[chainId as keyof typeof chains];
-        if (!chain) return null;
-        const balance = await getNativeBalance(chain, address, transports?.[chainId as keyof typeof transports]);
-        return balance > 0n ? { chainId, address: getAddress(address) as Address, balance, chain } : null;
-      }),
-    )
-  ).filter(<T>(x: T | null): x is T => x !== null);
-
-  const uniqueChains = [...new Set(fallbackBalances.map((b) => b.chainId))];
-  const priceMap = await fetchDeloraPrices(uniqueChains.map((chainId) => ({ chainId, token: zeroAddress })));
-
-  const sortedFallbacks = fallbackBalances
-    .map((b) => {
-      const priceUsd = priceMap.get(deloraPriceKey(b.chainId, zeroAddress)) ?? 0;
-      const usd = priceUsd * Number(formatUnits(b.balance, b.chain.nativeCurrency.decimals));
-      return { ...b, usd, isMainnet: b.chainId === mainnet.id };
-    })
-    .sort((a, b) => {
-      if (a.isMainnet !== b.isMainnet) return a.isMainnet ? 1 : -1;
-      if (a.usd !== b.usd) return b.usd - a.usd;
-      return a.balance > b.balance ? -1 : a.balance < b.balance ? 1 : 0;
-    });
-
-  for (const fallback of sortedFallbacks) {
-    const isDup = candidates.some((c) => c.chainId === fallback.chainId && isAddressEqual(c.address, fallback.address));
-    if (isDup) continue;
-    candidates.push({
-      chainId: fallback.chainId,
-      address: fallback.address,
-      balance: fallback.balance,
-      label: `richest source ${fallback.address} on ${fallback.chain.name}`,
-    });
-  }
-
-  if (candidates.length === 0) {
-    throw new Error("PlanningError: No wallet with native balance found to fund gas top-up");
-  }
-
-  let resolved: {
-    source: { chainId: number; address: Address; balance: bigint };
-    sourceChain: (typeof chains)[keyof typeof chains];
-    destinations: { chainId: number; address: Address; amountWei: string; depositRequired: bigint }[];
-    totalDeposit: bigint;
-  } | null = null;
-  let lastError: Error | null = null;
-
-  for (const candidate of candidates) {
-    const sourceChain = chains[candidate.chainId as keyof typeof chains];
-    if (!sourceChain) continue;
-
-    const sourceOwnGap = gaps.get(gapKey(candidate.chainId, candidate.address))?.deficitWei ?? 0n;
-    const sourceUsableBalance = candidate.balance > sourceOwnGap ? candidate.balance - sourceOwnGap : 0n;
-
-    // Cheap lower bound BEFORE any quotes: a cross-chain refuel is never
-    // quoted below the destination chain's Delora floor, and the deposit
-    // always exceeds the delivered amount. When source and destination share
-    // a native currency that floor is directly comparable to the candidate's
-    // balance, so a dust candidate is skipped without spending two quote
-    // requests per gap to learn what the floor already told us. Pairs with
-    // different natives (e.g. POL→ETH) aren't comparable and still quote.
-    const sourceSymbol = sourceChain.nativeCurrency.symbol;
-    let comparableDepositFloor = 0n;
-    for (const gap of gapEntries) {
-      if (gap.chainId === candidate.chainId) {
-        if (!isAddressEqual(gap.walletAddress, candidate.address)) comparableDepositFloor += gap.deficitWei;
-        continue;
-      }
-      const gapChain = chains[gap.chainId as keyof typeof chains];
-      if (gapChain && gapChain.nativeCurrency.symbol === sourceSymbol) {
-        comparableDepositFloor += flooredDeloraTarget(gap.chainId, gap.deficitWei);
-      }
-    }
-    if (sourceUsableBalance < comparableDepositFloor) {
-      log(
-        `🔍 [DEBUG] Gas top-up: ${candidate.label} can't reach the refuel floor (${comparableDepositFloor.toString()} wei), skipping without quoting`,
-      );
-      lastError = new Error(
-        `PlanningError: Insufficient funds for gas top-up. Wallet ${candidate.address} on ${sourceChain.name} cannot cover the minimum refuel amount.`,
-      );
-      continue;
-    }
-
-    const destinations: { chainId: number; address: Address; amountWei: string; depositRequired: bigint }[] = [];
-
-    let candidateError: Error | null = null;
-    for (const gap of gapEntries) {
-      if (gap.chainId === candidate.chainId && isAddressEqual(gap.walletAddress, candidate.address)) {
-        continue;
-      }
-
-      if (gap.chainId === candidate.chainId) {
-        destinations.push({
-          chainId: gap.chainId,
-          address: gap.walletAddress,
-          amountWei: gap.deficitWei.toString(),
-          depositRequired: gap.deficitWei,
-        });
-        continue;
-      }
-
-      try {
-        const quote = await getGasRefuelQuote(
-          candidate.chainId,
-          gap.chainId,
-          gap.deficitWei,
-          candidate.address,
-          gap.walletAddress,
-        );
-        destinations.push({
-          chainId: gap.chainId,
-          address: gap.walletAddress,
-          amountWei: gap.deficitWei.toString(),
-          depositRequired: quote.depositWei,
-        });
-      } catch (error) {
-        const gapChain = chains[gap.chainId as keyof typeof chains];
-        const chainName = gapChain ? (gapChain as { name: string }).name : String(gap.chainId);
-        candidateError = new Error(
-          `PlanningError: You don't have enough gas on ${chainName} and no gas refuel route (Gas.zip or Delora) is available right now. Please try again later or manually top up gas on that network. (${error instanceof Error ? error.message : String(error)})`,
-        );
-        break;
-      }
-    }
-
-    if (candidateError) {
-      lastError = candidateError;
-      continue;
-    }
-
-    if (destinations.length === 0) {
-      // All gaps were for the candidate itself. The candidate can't fund its own
-      // deficit (the gap exists precisely because it lacks the funds), so try the
-      // next candidate.
-      log(`🔍 [DEBUG] Gas top-up: ${candidate.label} can only fund itself, trying next candidate`);
-      continue;
-    }
-
-    const totalDeposit = destinations.reduce((sum, d) => sum + d.depositRequired, 0n);
-
-    if (sourceUsableBalance < totalDeposit) {
-      const symbol = sourceChain.nativeCurrency.symbol;
-      const decimals = sourceChain.nativeCurrency.decimals;
-      const balanceFormatted = formatUnits(sourceUsableBalance, decimals);
-      const neededFormatted = formatUnits(totalDeposit, decimals);
-      lastError = new Error(
-        `PlanningError: Insufficient funds for gas top-up. Wallet ${candidate.address} on ${sourceChain.name} has ${balanceFormatted} ${symbol} available but needs ${neededFormatted} ${symbol}.`,
-      );
-      log(`🔍 [DEBUG] Gas top-up: ${candidate.label} can't cover total deposit, trying next candidate`);
-      continue;
-    }
-
-    log(`🔍 [DEBUG] Gas top-up: funding from ${candidate.label}`);
-    resolved = {
-      source: { chainId: candidate.chainId, address: candidate.address, balance: candidate.balance },
-      sourceChain,
-      destinations,
-      totalDeposit,
-    };
-    break;
-  }
-
-  if (!resolved) {
-    throw lastError ?? new Error("PlanningError: No funding source available for gas top-up");
-  }
-
-  const { source, sourceChain, destinations, totalDeposit } = resolved;
-
-  const gasTopUpStepId = "step-gas-topup";
-  const gasTopUpWaitStepId = "step-gas-topup-wait";
-
-  const inputToken: TokenAmount = {
-    token: zeroAddress,
-    amount: totalDeposit,
-    chainId: source.chainId,
-    walletAddress: source.address,
-    symbol: sourceChain.nativeCurrency.symbol,
-    decimals: sourceChain.nativeCurrency.decimals,
-  };
-
-  const outputToken: TokenAmount = {
-    ...inputToken,
-    provenance: gasTopUpStepId,
-  };
-
-  const gasTopUpDestinations = destinations.map((d) => ({
-    chainId: d.chainId,
-    address: d.address,
-    amountWei: d.amountWei,
-  }));
-
-  const gasTopUpStep: TransactionStep = {
-    id: gasTopUpStepId,
-    type: "gas-topup",
-    status: "pending",
-    chainId: source.chainId,
-    inputTokens: [inputToken],
-    outputToken,
-    gasTopUpDestinations,
-  };
-
-  const hasCrossChain = destinations.some((d) => d.chainId !== source.chainId);
-
-  if (!hasCrossChain) {
-    log(
-      `🔍 [DEBUG] Gas top-up: created 1 step (same-chain only) for ${destinations.length} destinations, total deposit: ${totalDeposit.toString()} wei`,
-    );
-    return [gasTopUpStep];
-  }
-
-  const gasTopUpWaitStep: TransactionStep = {
-    id: gasTopUpWaitStepId,
-    type: "gas-topup-wait",
-    status: "pending",
-    chainId: source.chainId,
-    inputTokens: [outputToken],
-    outputToken: { ...outputToken, provenance: gasTopUpWaitStepId },
-    gasTopUpDestinations,
-  };
-
-  log(
-    `🔍 [DEBUG] Gas top-up: created steps for ${destinations.length} destinations, total deposit: ${totalDeposit.toString()} wei`,
-  );
-
-  return [gasTopUpStep, gasTopUpWaitStep];
-}
-
 /** Step types whose calls the step wallet itself signs (Safe path candidates). */
 const SAFE_EXECUTABLE_TYPES = new Set<TransactionStep["type"]>([
   "swap",
+  "route",
   "bridge",
   "transfer",
   "gnosis-bridge",
@@ -2254,13 +2656,6 @@ const SAFE_EXECUTABLE_TYPES = new Set<TransactionStep["type"]>([
  */
 const SAFE_EXEC_BASE_GAS = 45_000n;
 const SAFE_EXEC_PER_SIGNATURE_GAS = 8_000n;
-
-/**
- * ERC-4337 wrapper overhead (EntryPoint handleOps + account signature
- * verification) on top of the measured inner-call gas, once per bundle.
- * Conservative; the wallet re-estimates at send time.
- */
-const SMART_EXEC_BASE_GAS = 100_000n;
 
 /**
  * Tags steps whose input wallet is a Safe or an ERC-4337 smart wallet with
@@ -2282,7 +2677,7 @@ const SMART_EXEC_BASE_GAS = 100_000n;
  * the send-calls layer regardless of tags — the account signs synchronously,
  * so there's no ceremony to skip.)
  */
-function tagExecutionSteps(steps: TransactionStep[], accounts: AccountsMap | undefined): void {
+export function tagExecutionSteps(steps: TransactionStep[], accounts: AccountsMap | undefined): void {
   if (!accounts) return;
 
   type BatchGroup = { batchId: string; chainId: number; wallet: string; memberIds: Set<string> };
@@ -2301,12 +2696,15 @@ function tagExecutionSteps(steps: TransactionStep[], accounts: AccountsMap | und
     // Only swaps and transfers share a batch: their calls are pure and their
     // outputs attributable from one receipt's logs. Bridge and Omnibridge
     // steps persist per-step side effects (burn tx hashes feeding the
-    // attestation, delivery baselines) and shield is gated off — each gets a
-    // singleton group. (Final swaps never feed a transfer: they pay out
+    // attestation, delivery baselines), route steps are one Settler
+    // transaction each (an atomic one is already the whole group's batch),
+    // and shield is gated off — each gets a singleton group. (Final swaps never feed a transfer: they pay out
     // directly to the destination wallet, so intra-group dependencies simply
     // don't arise between swaps and transfers.)
     const atomicCapable = account.kind === "safe" || atomicOn(account, step.chainId);
-    const canShareGroup = (step.type === "swap" || step.type === "transfer") && atomicCapable;
+    // A payment is always sent on its own.
+    const canShareGroup =
+      (step.type === "swap" || step.type === "transfer") && atomicCapable && step.exactAmount === undefined;
     const current: BatchGroup | null = openGroup;
     const dependsOnOpenGroup =
       current !== null &&
@@ -2415,9 +2813,37 @@ function assertAccountChainConsistency(steps: TransactionStep[], accounts: Accou
 }
 
 /**
+ * Final invariant over the drafted plan: every step spends from a wallet of the run's scope, and what it brings stays
+ * in one or goes to the `receiver`. So a Safe's money never rests in another wallet, and a Safe never works for
+ * accounts. Gas top-ups are left out: they move an account's own coin to pay fees.
+ */
+function assertStaysInScope(
+  steps: TransactionStep[],
+  accounts: AccountsMap | undefined,
+  scope: RunScope,
+  receiver: Address,
+): void {
+  const isHolder = (wallet: Address) => holdersForScope([wallet], accounts, scope).length > 0;
+  for (const step of steps) {
+    if (step.type === "gas-topup" || step.type === "gas-topup-wait") continue;
+    const { walletAddress: to } = step.outputToken;
+    const outside =
+      step.inputTokens.find((t) => !isHolder(t.walletAddress))?.walletAddress ??
+      (isHolder(to) || isAddressEqual(to, receiver) ? undefined : to);
+    if (outside) {
+      throw new Error(
+        scope.kind === "safe"
+          ? `PlanningError: Plan step ${step.id} would use ${outside}, but money from Safe ${scope.safe} can't go through another wallet.`
+          : `PlanningError: Plan step ${step.id} would use Safe ${outside}, which can only receive in this run.`,
+      );
+    }
+  }
+}
+
+/**
  * Fast path for plans whose every source token is already the destination token
  * on the destination chain — used only when there's a single source wallet or
- * the destination wallet is connected (multi-source non-connected destinations
+ * the destination wallet is connected and not a Safe (other multi-source plans
  * still need the intermediate-wallet aggregation handled by the general
  * pipeline).
  *
@@ -2431,15 +2857,17 @@ async function planTransferOnly(
   destinationToken: DestinationToken,
   connectedWallets: readonly Address[],
   log: (...args: unknown[]) => void,
-  accounts?: AccountsMap,
+  accounts: AccountsMap | undefined,
+  scope: RunScope,
   onProgress?: OnPlanningProgress,
+  held?: readonly HeldNative[],
 ): Promise<TransactionStep[]> {
   const destChainId = destinationToken.chainId;
   const destIsNative = isAddressEqual(destinationToken.token, zeroAddress);
   const transferOp: OperationType = destIsNative ? "transfer-native" : "transfer-erc20";
   onProgress?.("gas-data");
   const gasCtx = await buildGasContext([destChainId]);
-  const balances: NativeBalances = new Map();
+  const { balances, uncovered } = await balancesWithout(held);
   const steps: TransactionStep[] = [];
 
   // One transfer step per source row (mirrors createSwapsAndTransfers). Group
@@ -2514,7 +2942,7 @@ async function planTransferOnly(
   onProgress?.("gas-estimation");
   await attachGasEstimates(steps, gasCtx);
   addExecutionGasOverhead(steps);
-  let { gaps, requirements } = await reconcileGasGaps(steps, balances, log, accounts);
+  let { gaps, requirements, gasOnly, units } = await reconcileGasGaps(steps, balances, uncovered, log, accounts);
 
   // Same preference as planConsolidation: a funded connected EOA submits the
   // Safe's execTransaction before any refuel is considered.
@@ -2522,32 +2950,27 @@ async function planTransferOnly(
     gaps.size > 0 &&
     (await assignSafeExecutors(steps, gaps, requirements, connectedWallets, accounts, balances, log))
   ) {
-    ({ gaps } = await reconcileGasGaps(steps, balances, log, accounts));
+    ({ gaps, requirements, gasOnly, units } = await reconcileGasGaps(steps, balances, uncovered, log, accounts));
   }
 
   let finalSteps = steps;
   if (gaps.size > 0) {
     onProgress?.("gas-topups");
-    const executorAddresses = new Set<Address>();
-    executorAddresses.add(getAddress(executorFor(accounts, destinationToken.walletAddress)) as Address);
-    for (const step of steps) {
-      if (step.inputTokens[0]?.walletAddress) {
-        executorAddresses.add(getAddress(stepGasPayer(step, accounts)) as Address);
-      }
-    }
-    const gasTopUpSteps = await createGasTopUpSteps(
+    const gasTopUpSteps = await planGasFunding({
       gaps,
-      destinationToken.walletAddress,
-      destinationToken,
-      executorAddresses,
-      log,
+      units,
+      gasOnly,
+      requirements: withHeld(requirements, held),
+      firm: withHeld(gasOnly, held),
+      connectedWallets,
+      gasCtx,
       accounts,
-    );
-    await attachGasEstimates(gasTopUpSteps, gasCtx);
+    });
     finalSteps = [...gasTopUpSteps, ...steps];
   }
 
   assertAccountChainConsistency(finalSteps, accounts);
+  assertStaysInScope(finalSteps, accounts, scope, destinationToken.walletAddress);
   return finalSteps;
 }
 
@@ -2605,27 +3028,22 @@ export async function planConsolidation(
   accounts?: AccountsMap,
   warnings?: string[],
   onProgress?: OnPlanningProgress,
+  payment?: PaymentRequest,
+  held?: readonly HeldNative[],
 ): Promise<TransactionStep[]> {
   onProgress?.("gas-data");
 
-  // Validate inputs
-  validateInputs(sourceTokens, destinationToken, connectedWallets, log);
-  await assertAccountsUsable(sourceTokens, destinationToken, connectedWallets, accounts);
+  // One Safe per run, or accounts only. Screens keep them apart too, but
+  // planning doesn't count on it. ERC-4337 smart wallets mix freely with EOAs:
+  // they're the same user's connected, synchronously-signing wallets; their
+  // only hard rule is deployed-chains-only, enforced per address.
+  const scope = assertOneScope(sourceTokens, accounts);
+  const safeMode = scope.kind === "safe";
 
-  // Source-kind exclusivity applies to SAFES only: their custody rules
-  // (funds never transit an EOA) and asynchronous co-signing make mixed plans
-  // incoherent — the Addresses / Safes tabs enforce this in the UI, planning
-  // re-checks as defense in depth. ERC-4337 smart wallets mix freely with
-  // EOAs: they're the same user's connected, synchronously-signing wallets;
-  // their only hard rule is deployed-chains-only, enforced per address.
-  const sourceKinds = new Set(sourceTokens.map((t) => accountFor(accounts, t.walletAddress).kind));
-  if (sourceKinds.has("safe") && sourceKinds.size > 1) {
-    throw new Error(
-      "PlanningError: Safe-held and address-held tokens must be consolidated in separate runs. " +
-        "Use the Addresses and Safes tabs to select one kind at a time.",
-    );
-  }
-  const safeMode = sourceKinds.has("safe");
+  // Validate inputs
+  if (payment) assertPaymentUsable(scope, destinationToken, connectedWallets, accounts, payment);
+  validateInputs(sourceTokens, destinationToken, connectedWallets, log);
+  await assertAccountsUsable(sourceTokens, destinationToken, connectedWallets, accounts, payment?.recipient);
 
   // Railgun (0zk) destination: everything consolidates to an intermediate
   // connected wallet first, then a final `shield` step deposits the token into
@@ -2644,20 +3062,24 @@ export async function planConsolidation(
   // wallet on the destination chain.
   //
   // We still defer to the general pipeline when destination is not connected
-  // AND there are multiple source wallets: in that case the intermediate-wallet
+  // (or a Safe, which only receives) AND there are multiple source wallets: in that case the intermediate-wallet
   // step is what aggregates funds to a single final transfer, which is the
   // existing UX. Railgun destinations always need the general pipeline (the
   // plan must end with a shield step, never plain transfers).
+  // A payment always takes the general pipeline: this shortcut plans no step for money already in place.
   const isTransferOnly =
+    !payment &&
     !isRailgun &&
     sourceTokens.every(
       (t) => t.chainId === destinationToken.chainId && isAddressEqual(t.token, destinationToken.token),
     );
   if (isTransferOnly) {
     const sourceWalletSet = new Set(sourceTokens.map((t) => getAddress(t.walletAddress)));
-    const destConnected = connectedWallets.some((w) => isAddressEqual(w, destinationToken.walletAddress));
+    const destConnected = holdersForScope(connectedWallets, accounts, scope).some((w) =>
+      isAddressEqual(w, destinationToken.walletAddress),
+    );
     if (sourceWalletSet.size === 1 || destConnected) {
-      return planTransferOnly(sourceTokens, destinationToken, connectedWallets, log, accounts, onProgress);
+      return planTransferOnly(sourceTokens, destinationToken, connectedWallets, log, accounts, scope, onProgress, held);
     }
   }
 
@@ -2744,7 +3166,7 @@ export async function planConsolidation(
 
   // Native balances observed while drafting (reused by reconcileGasGaps) and
   // planning-side simulation artifacts (Delora quote calldata per swap step).
-  const balances: NativeBalances = new Map();
+  const { balances, uncovered } = await balancesWithout(held);
   const artifacts = emptyPlanArtifacts();
 
   // Find a suitable intermediate wallet using gas estimation
@@ -2757,7 +3179,7 @@ export async function planConsolidation(
     balances,
     isRailgun,
     accounts,
-    safeMode,
+    scope,
     needsMainnetHub,
   );
 
@@ -2768,9 +3190,8 @@ export async function planConsolidation(
 
   // The Omnibridge hop's mainnet steps (claim/deposit/burn) are signed by the
   // intermediate wallet on mainnet — a chain assertAccountsUsable may not
-  // cover. A Safe intermediate (i.e. a Safe destination acting as its own
-  // intermediate) must therefore be controlled on mainnet too, or the route
-  // is rejected with an actionable error.
+  // cover. A Safe whose money this is must therefore be controlled on mainnet
+  // too, or the route is rejected with an actionable error.
   if (needsMainnetHub) {
     await assertAccountUsableOnChain(intermediateWallet, mainnet.id, accounts).catch((error) => {
       const kind = accountFor(accounts, intermediateWallet).kind;
@@ -2778,7 +3199,10 @@ export async function planConsolidation(
         const label = kind === "safe" ? "Safe" : "smart wallet";
         throw new Error(
           `PlanningError: This route needs an Ethereum mainnet hop, but ${label} ${intermediateWallet} isn't ` +
-            `deployed (or controlled by your connected owner) there. Pick an EOA destination or a non-Gnosis route.`,
+            `deployed (or controlled by your connected owner) there. ` +
+            (kind === "safe"
+              ? "Keep this Safe's tokens on Gnosis and those on other networks apart."
+              : "Pick an EOA destination or a non-Gnosis route."),
         );
       }
       throw error;
@@ -2857,11 +3281,13 @@ export async function planConsolidation(
   } else {
     ({ steps, tokens } = await createBridgeSteps(steps, tokens, intermediateToken, log));
     ({ steps, tokens } = createAttestationAndClaimSteps(steps, tokens, intermediateToken));
+    // The exit from Gnosis was planned as a whole, before the other bridges.
+    if (sourceHasGnosis) steps = bridgeBeforeWaiting(steps);
   }
 
   // Whether the intermediate wallet performs a CCTP claim on the destination
   // chain (false when the destination is Gnosis — that claim runs on mainnet).
-  const hasBridges = !isGnosisDest && steps.some((s) => s.type === "bridge");
+  const hasBridges = !isGnosisDest && steps.some(isCctpBurnStep);
   const needsFinalTransfer = !isRailgun && !isAddressEqual(intermediateWallet, destinationToken.walletAddress);
 
   // Safe mode with a distinct destination: the final swaps pay out DIRECTLY
@@ -2872,7 +3298,8 @@ export async function planConsolidation(
   // transfer steps `createSwapsAndTransfers` emits toward the same target.
   // Both step kinds batch into the Safe's final MultiSend, and no trailing
   // `createFinalTransfer` (with its floor/dust trade-offs) is needed at all.
-  const deliversDirectly = safeMode && needsFinalTransfer;
+  // Not for a payment: everything is gathered first, then the exact amount goes.
+  const deliversDirectly = safeMode && needsFinalTransfer && payment === undefined;
   const finalTarget = deliversDirectly ? { ...publicDestination } : intermediateToken;
   onProgress?.("final-swaps");
   ({ steps, tokens } = await createFinalSwaps(
@@ -2881,7 +3308,8 @@ export async function planConsolidation(
     finalTarget,
     gasCtx,
     hasBridges,
-    needsFinalTransfer && !deliversDirectly,
+    // The payment is the holding wallet's final transfer.
+    (needsFinalTransfer && !deliversDirectly) || payment !== undefined,
     isRailgun,
     balances,
     artifacts,
@@ -2895,19 +3323,67 @@ export async function planConsolidation(
     ({ steps, tokens } = await createFinalTransfer(steps, tokens, destinationToken, log));
   }
 
-  // Tokens Delora couldn't route were skipped along the way. Say so: as a
-  // note when the rest of the plan stands, as an error when nothing is left
-  // (an empty plan would otherwise render as a blank screen).
-  if (artifacts.unroutable.length > 0) {
-    const symbols = [...new Set(artifacts.unroutable.map((t) => t.symbol ?? t.token))].join(", ");
-    if (steps.length === 0) {
-      throw new Error(
-        `PlanningError: No swap route is available for ${symbols} at the selected amount; liquidity is likely too low. ` +
+  // Tokens no provider could route, or that couldn't be quoted right now, were
+  // skipped along the way. Say so: as a note when the rest of the plan stands,
+  // as an error when nothing is left (an empty plan would otherwise render as
+  // a blank screen), or when a payment falls short without them.
+  const symbolsOf = (tokens: TokenAmount[]) => [...new Set(tokens.map((t) => t.symbol ?? t.token))].join(", ");
+  const skippedError = (): Error | null => {
+    if (artifacts.unroutable.length > 0) {
+      return new Error(
+        `PlanningError: No swap route is available for ${symbolsOf(artifacts.unroutable)} at the selected amount; liquidity is likely too low. ` +
           "Try a smaller amount or select other tokens.",
       );
     }
-    warnings?.push(`No swap route for ${symbols} at the selected amount; liquidity is likely too low.`);
+    if (artifacts.unquoted.length > 0) {
+      return new Error(
+        `PlanningError: Couldn't get a swap quote for ${symbolsOf(artifacts.unquoted)} right now. Try again shortly.`,
+      );
+    }
+    return null;
+  };
+  /** A payment that falls short after tokens were left out is short because of them: that is said, with its retry. */
+  const shortfallOrSkipped = (error: unknown): unknown =>
+    error instanceof PaymentShortfallError ? (skippedError() ?? error) : error;
+
+  // Paying in the native coin also costs the fee for sending it, except from a Safe: an account pays its fees.
+  const nativeFee = async () =>
+    safeMode
+      ? 0n
+      : (
+          await estimateChainGasCosts(
+            destinationToken.chainId,
+            ["transfer-native"],
+            gasCtx.maxFeePerGas[destinationToken.chainId],
+          )
+        ).totalGasCost;
+
+  // The payment comes last, after everything is gathered; nothing after this may change its amount.
+  let paymentDraft: TransactionStep | undefined;
+  try {
+    paymentDraft = payment
+      ? await createPaymentStep(steps, tokens, destinationToken, payment, nativeFee, log)
+      : undefined;
+  } catch (error) {
+    throw shortfallOrSkipped(error);
   }
+
+  if (steps.length === 0) {
+    const skipped = skippedError();
+    if (skipped) throw skipped;
+  }
+  if (artifacts.unroutable.length > 0) {
+    warnings?.push(
+      `No swap route for ${symbolsOf(artifacts.unroutable)} at the selected amount; liquidity is likely too low.`,
+    );
+  }
+  if (artifacts.unquoted.length > 0) {
+    warnings?.push(
+      `Couldn't get a swap quote for ${symbolsOf(artifacts.unquoted)} right now, so it was left out. Try again shortly.`,
+    );
+  }
+
+  logRouteDecisions(artifacts.routeDecisions);
 
   // Tag Safe-executed steps (and compute their MultiSend batch groups) before
   // estimating so the execTransaction overhead can be layered per group.
@@ -2918,7 +3394,20 @@ export async function planConsolidation(
   onProgress?.("gas-estimation");
   await attachGasEstimates(steps, gasCtx, artifacts);
   addExecutionGasOverhead(steps);
-  let { gaps, requirements } = await reconcileGasGaps(steps, balances, log, accounts);
+
+  // Paying in the native coin: what's gathered must also pay for sending it, except from a Safe.
+  if (paymentDraft && payment && isAddressEqual(paymentDraft.outputToken.token, zeroAddress)) {
+    const measured = safeMode ? undefined : paymentDraft.estimatedGas?.gasCostWei;
+    const fee = measured ?? (await nativeFee());
+    const need = payment.amount + fee;
+    const have = gatheredAmount(paymentDraft, plannedResults(steps), steps);
+    if (have < need) {
+      const { symbol, decimals, chainId } = destinationToken;
+      throw shortfallOrSkipped(new PaymentShortfallError(need - have, { symbol, decimals, chainId }));
+    }
+  }
+
+  let { gaps, requirements, gasOnly, units } = await reconcileGasGaps(steps, balances, uncovered, log, accounts);
 
   // A Safe gas payer with a gap first tries a separate executor: another
   // connected EOA that already has gas submits execTransaction instead of
@@ -2929,36 +3418,26 @@ export async function planConsolidation(
     gaps.size > 0 &&
     (await assignSafeExecutors(steps, gaps, requirements, connectedWallets, accounts, balances, log))
   ) {
-    ({ gaps } = await reconcileGasGaps(steps, balances, log, accounts));
+    ({ gaps, requirements, gasOnly, units } = await reconcileGasGaps(steps, balances, uncovered, log, accounts));
   }
 
-  // If any (chain, gas payer) can't cover its own gas, prepend a gas-topup
-  // step funded preferentially from the destination wallet, falling back to
-  // the richest executor balance across all supported chains. Safe steps'
-  // gas payer is a real EOA (owner or stamped executor, same address
-  // everywhere), so top-ups never target or draw from a Safe.
-  const executorAddresses = new Set<Address>();
-  executorAddresses.add(getAddress(executorFor(accounts, intermediateWallet)) as Address);
-  for (const step of steps) {
-    if (step.inputTokens[0]?.walletAddress) {
-      executorAddresses.add(getAddress(stepGasPayer(step, accounts)) as Address);
-    }
-  }
-  if (gaps.size > 0) onProgress?.("gas-topups");
-  const gasTopUpSteps = await createGasTopUpSteps(
-    gaps,
-    intermediateWallet,
-    destinationToken,
-    executorAddresses,
-    log,
-    accounts,
-  );
-  if (gasTopUpSteps.length > 0) {
-    await attachGasEstimates(gasTopUpSteps, gasCtx, artifacts);
-    steps = [...gasTopUpSteps, ...steps];
+  if (gaps.size > 0) {
+    onProgress?.("gas-topups");
+    const funding = await planGasFunding({
+      gaps,
+      units,
+      gasOnly,
+      requirements: withHeld(requirements, held),
+      firm: withHeld(payment ? requirements : gasOnly, held),
+      connectedWallets,
+      gasCtx,
+      accounts,
+    });
+    steps = [...funding, ...steps];
   }
 
   assertAccountChainConsistency(steps, accounts);
+  assertStaysInScope(steps, accounts, scope, payment?.recipient ?? destinationToken.walletAddress);
 
   // Validate plan constraints
   const attestationSteps = steps.filter((s) => s.type === "attestation");

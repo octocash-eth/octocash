@@ -41,6 +41,14 @@ describe("useConnectedAddresses", () => {
     });
   });
 
+  test("without a wallet it is the same array every time, so that nothing is worked out again", () => {
+    mockUseAccount.mockReturnValue({ isConnected: false, addresses: undefined });
+    const { result, rerender } = renderHook(() => useConnectedAddresses());
+    const first = result.current;
+    rerender();
+    expect(result.current).toBe(first);
+  });
+
   describe("when wallet is connected", () => {
     test("returns addresses when isConnected is true and addresses is provided", () => {
       const mockAddresses = ["0x1234567890123456789012345678901234567890"];

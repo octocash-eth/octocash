@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { type Address, parseUnits, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { ConsolidationState } from "../types";

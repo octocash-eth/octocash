@@ -1,14 +1,22 @@
 import type { LucideIcon } from "lucide-react";
-import { ChevronDown } from "lucide-react";
-import type { ReactNode } from "react";
-
+import { Fragment, type ReactNode } from "react";
+import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
-import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuTrigger } from "../ui/dropdown-menu";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "../ui/dropdown-menu";
+import { ToolbarButton } from "./toolbar";
 
 export interface FilterOption {
   /** Filter value written to the column filter when this option is checked. */
   value: string;
   label: ReactNode;
+  /** Above this option, which is the first of a group. */
+  heading?: string;
 }
 
 interface FilterDropdownProps {
@@ -16,9 +24,22 @@ interface FilterDropdownProps {
   label: string;
   selectedValues: readonly string[];
   options: readonly FilterOption[];
-  onToggle: (value: string, isSelected: boolean) => void;
+  onToggle: (value: string) => void;
   onClear: () => void;
   emptyMessage: string;
+}
+
+/** How many filter values are active; nothing when there are none. */
+export function FilterCount({ count, className }: { count: number; className?: string }) {
+  if (count === 0) return null;
+  return (
+    <>
+      {" "}
+      <span className={cn("rounded-full bg-primary px-2 py-0.5 text-xs text-primary-foreground", className)}>
+        {count}
+      </span>
+    </>
+  );
 }
 
 export function FilterDropdown({
@@ -30,39 +51,28 @@ export function FilterDropdown({
   onClear,
   emptyMessage,
 }: FilterDropdownProps) {
-  const Icon = icon;
   const selectedCount = selectedValues.length;
+  const items = options.map(({ value, label, heading }) => (
+    <Fragment key={value}>
+      {heading && <DropdownMenuLabel className="text-xs text-muted-foreground">{heading}</DropdownMenuLabel>}
+      <DropdownMenuCheckboxItem
+        checked={selectedValues.includes(value)}
+        onCheckedChange={() => onToggle(value)}
+        onSelect={(event) => event.preventDefault()}
+      >
+        {label}
+      </DropdownMenuCheckboxItem>
+    </Fragment>
+  ));
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="sm" className="flex gap-2">
-          <Icon className="h-4 w-4 text-pink-500" />
-          {label}
-          {selectedCount > 0 ? (
-            <span className="ml-1 rounded-full bg-primary text-primary-foreground px-2 py-0.5 text-xs">
-              {selectedCount}
-            </span>
-          ) : (
-            <ChevronDown className="h-4 w-4" />
-          )}
-        </Button>
+        <ToolbarButton icon={icon} label={label} count={selectedCount} />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-56">
-        {options.length > 0 ? (
-          options.map((option) => (
-            <DropdownMenuCheckboxItem
-              key={option.value}
-              checked={selectedValues.includes(option.value)}
-              onCheckedChange={(checked) => onToggle(option.value, checked === true)}
-              onSelect={(event) => event.preventDefault()}
-            >
-              {option.label}
-            </DropdownMenuCheckboxItem>
-          ))
-        ) : (
-          <div className="px-2 py-1.5 text-sm text-muted-foreground">{emptyMessage}</div>
-        )}
+      {/* It opens while its button may still move. */}
+      <DropdownMenuContent align="start" updatePositionStrategy="always" className="w-56">
+        {options.length > 0 ? items : <div className="px-2 py-1.5 text-sm text-muted-foreground">{emptyMessage}</div>}
         <Button
           disabled={selectedCount === 0}
           variant="ghost"

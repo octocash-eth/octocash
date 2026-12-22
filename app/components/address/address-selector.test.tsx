@@ -301,3 +301,34 @@ describe("AddressSelector validation", () => {
     expect(screen.getByText("Already in the list")).toBeInTheDocument();
   });
 });
+
+describe("AddressSelector, a late answer", () => {
+  test("an ENS name that resolves after another address was chosen doesn't replace it", async () => {
+    const { usePublicClient } = await import("wagmi");
+    let answer: (address: string) => void = () => {};
+    vi.mocked(usePublicClient).mockReturnValue({
+      getEnsName: vi.fn(() => Promise.resolve(null)),
+      getEnsAddress: vi.fn(() => new Promise((resolve) => (answer = resolve))),
+    } as never);
+    const chosen = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
+    const onChange = vi.fn();
+    const { user, rerender } = renderWithQueryClient(
+      <AddressSelector value="" onChange={onChange} options={[{ value: chosen }]} />,
+    );
+    await user.click(screen.getByRole("button"));
+    await user.type(screen.getByPlaceholderText("Select or paste an address"), "late.eth");
+    await user.click(screen.getAllByRole("option").at(-1) as HTMLElement); // add "late.eth"
+
+    // Meanwhile the field gets another address.
+    onChange(chosen);
+    rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <AddressSelector value={chosen} onChange={onChange} options={[{ value: chosen }]} />
+      </QueryClientProvider>,
+    );
+    onChange.mockClear();
+    answer("0x1234567890123456789012345678901234567890");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(onChange).not.toHaveBeenCalled();
+  });
+});

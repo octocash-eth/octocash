@@ -75,6 +75,8 @@
 }
 
 @custom-variant dark (&:is(.dark *));
+/* A saved wallet connection is about to be restored. See saved-wallet.tsx. */
+@custom-variant saved-wallet (&:is([data-saved-wallet] *));
 
 @theme {
   --font-sans:
@@ -161,6 +163,12 @@ body {
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
+  /* A card that is ticked. Opaque, because the sea is behind it. */
+  --color-card-selected: color-mix(in srgb, var(--primary) var(--selected-tint, 8%), var(--card));
+  --color-header: var(--header, var(--color-bar));
+  --color-field: var(--field);
+  --color-outline: var(--outline);
+  --color-drop: var(--drop);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
   --color-primary: var(--primary);
@@ -173,6 +181,8 @@ body {
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
+  /* The site header, and what sticks below it. Pages with a background of their own set `--bar`. */
+  --color-bar: var(--bar, var(--background));
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
@@ -202,6 +212,8 @@ body {
   --color-button-link-foreground: var(--button-link-foreground);
   --color-button-link-hover-foreground: var(--button-link-hover-foreground);
   --color-button-link-active-foreground: var(--button-link-active-foreground);
+  --color-safe: var(--safe);
+  --color-safe-strong: var(--safe-strong);
   --color-accordion: var(--accordion);
   --color-accordion-foreground: var(--accordion-foreground);
 }
@@ -253,6 +265,14 @@ body {
   --button-link-foreground: var(--color-violet-500);
   --button-link-hover-foreground: var(--color-pink-500);
   --button-link-active-foreground: var(--color-pink-700);
+  /* Only for Safes, with violet text. The same in dark mode. */
+  --safe: #abeee5;
+  --safe-strong: #7fd8cb;
+  --field: var(--background);
+  --outline: var(--color-border-button);
+  --drop: var(--foreground);
+  --slice-plum: #533664;
+  --slice-mauve: #6f577d;
   --accordion: var(--color-white);
   --accordion-foreground: var(--color-violet-500);
 
@@ -315,6 +335,15 @@ body {
   --button-link-foreground: var(--color-purple-100);
   --button-link-hover-foreground: var(--color-pink-500);
   --button-link-active-foreground: var(--color-pink-400);
+  --safe: #abeee5;
+  --safe-strong: #7fd8cb;
+  --field: color-mix(in srgb, var(--input) 30%, transparent);
+  --outline: var(--color-pink-500);
+  --drop: var(--color-white);
+  --selected-tint: 15%;
+  /* Violet slices would disappear on a violet card. */
+  --slice-plum: #9a7bff;
+  --slice-mauve: #cdbcff;
   --accordion: var(--color-violet-800);
   --accordion-foreground: var(--color-white);
 
@@ -357,4 +386,122 @@ body {
   [data-slot="tooltip-content"] {
     @apply bg-background border-secondary rounded-lg shadow-none;
   }
+}
+
+/* The selected side of the mode switch is a drop. The edge in front moves first and the other one follows, so it
+   stretches on the way, with a thin tail behind it. */
+.mode-drop {
+  &[data-side="left"] {
+    left: 0.25rem;
+    right: calc(50% + 0.125rem);
+  }
+
+  &[data-side="right"] {
+    left: calc(50% + 0.125rem);
+    right: 0.25rem;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    --front: 260ms cubic-bezier(0.3, 0, 0.2, 1);
+    --back: 480ms cubic-bezier(0.6, 0, 0.2, 1);
+
+    &[data-side="left"] {
+      transition:
+        left var(--front),
+        right var(--back);
+    }
+
+    &[data-side="right"] {
+      transition:
+        right var(--front),
+        left var(--back);
+    }
+
+    &[data-moved][data-side="left"] {
+      animation: mode-drop-left 620ms ease-out;
+    }
+
+    &[data-moved][data-side="right"] {
+      animation: mode-drop-right 620ms ease-out;
+    }
+  }
+}
+
+@keyframes mode-drop-left {
+  35% {
+    border-radius: 20px 70% 70% 20px / 20px 50% 50% 20px;
+    scale: 1 0.8;
+  }
+  75% {
+    border-radius: 20px;
+    scale: 0.97 1.06;
+  }
+}
+
+@keyframes mode-drop-right {
+  35% {
+    border-radius: 70% 20px 20px 70% / 50% 20px 20px 50%;
+    scale: 1 0.8;
+  }
+  75% {
+    border-radius: 20px;
+    scale: 0.97 1.06;
+  }
+}
+
+/* While the page fades to the other mode, the switch stays sharp and shows its own movement: its new picture is live. */
+.mode-switch {
+  view-transition-name: mode-switch;
+}
+
+::view-transition {
+  /* The page can be used at once. */
+  pointer-events: none;
+}
+
+::view-transition-old(mode-switch) {
+  display: none;
+}
+
+::view-transition-new(mode-switch) {
+  animation: none;
+}
+
+/* The colour that the sea has at the top of a page, waves included. The header and the page past its top have it too. */
+:root:has([data-sea]) {
+  --bar: #bfe9fc;
+  background-color: var(--bar);
+}
+:root.dark:has([data-sea]) {
+  /* The header is the plum night of the homepage; what sticks below it has the colour of the water. */
+  --header: #1c032b;
+  --bar: #36429e;
+  background-color: var(--header);
+  /* On the cobalt of the sea a card is indigo rather than black, and a field is a hollow in it. */
+  --card: #230e45;
+  --popover: #230e45;
+  --background: #230e45;
+  --field: #120426;
+  --border: #46327c;
+  --input: #7459b0;
+  --muted: #3a2568;
+  --muted-foreground: #cbbdea;
+  --accent: #3a2568;
+  /* Pink is for what matters; the other outlines are lavender. */
+  --outline: #8468c4;
+  --drop: #6a45d8;
+}
+:root:not([data-saved-wallet]):has([data-sea="welcome"]) {
+  --bar: #9bdbf9;
+}
+:root.dark:not([data-saved-wallet]):has([data-sea="welcome"]) {
+  --bar: #36429e;
+}
+
+/* Past the end of a page is more of the sea floor. See `SiteFooter`. */
+:root:root:root[data-at-end] {
+  background-color: #ecdfc1;
+}
+:root:root:root[data-at-end].dark {
+  background-color: #2c1d59;
 }

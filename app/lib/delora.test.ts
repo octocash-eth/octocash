@@ -1,3 +1,4 @@
+// @vitest-environment node
 import type { Address, Hex, Log, PublicClient } from "viem";
 import { encodeAbiParameters, encodeEventTopics, ethAddress, parseAbi, parseAbiParameters } from "viem";
 import type { Mock } from "vitest";

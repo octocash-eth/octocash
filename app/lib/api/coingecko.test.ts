@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { fetchCoinGeckoExchangeRates, STATIC_FALLBACK_RATES } from "./coingecko";
 

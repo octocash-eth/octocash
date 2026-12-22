@@ -6,6 +6,7 @@ import {
   formatUnits,
   getAddress,
   isAddressEqual,
+  parseUnits,
   zeroAddress,
 } from "viem";
 import { chains, supportedChains, transports } from "~/data/supported-chains";
@@ -64,6 +65,47 @@ export function formatTokenAmount(token: TokenAmount): string {
 }
 
 /**
+ * Formats a number with adaptive decimal places based on the value:
+ * - >= 1000: 2 decimals
+ * - >= 1: 4 decimals
+ * - < 1: 6 decimals
+ *
+ * @param minDecimals - 0 for running text ("420 USDC"), 2 where amounts are lined up
+ */
+export function formatAdaptiveAmount(value: number, minDecimals = 2): string {
+  if (value !== 0 && value < 0.000001) return "<0.000001";
+  return value.toLocaleString(undefined, {
+    minimumFractionDigits: minDecimals,
+    maximumFractionDigits: adaptiveDecimals(value),
+  });
+}
+
+const adaptiveDecimals = (value: number) => (value >= 1000 ? 2 : value >= 1 ? 4 : 6);
+
+/** The same digits as {@link formatAdaptiveAmount} shows, as they are typed in a field: "1240.50". */
+export function toEditableAmount(value: number): string {
+  return value.toLocaleString("en-US", {
+    useGrouping: false,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: adaptiveDecimals(value),
+  });
+}
+
+/**
+ * The entered amount, or the whole balance if none was ever entered or the balance has dropped below it. An emptied
+ * field is an entered amount: it counts as 0. Planning doesn't compare amounts with balances, so it would plan for more
+ * than the wallet holds.
+ */
+export function capToBalance(entered: string | undefined, token: TokenAmount): string {
+  if (entered === undefined) return formatTokenAmount(token);
+  try {
+    return parseUnits(entered, token.decimals) > token.amount ? formatTokenAmount(token) : entered;
+  } catch {
+    return entered; // Not a plain decimal number
+  }
+}
+
+/**
  * Format a number as a fiat currency using the platform's Intl support.
  *
  * - `currency` is an ISO 4217 code (or XDR). When omitted, defaults to USD so
@@ -118,6 +160,27 @@ export function formatFiat(amount: number, currency = "USD", decimals?: number):
     // Unknown currency code: fall back to USD formatting so we never crash the
     // UI with an `Intl` `RangeError`.
     return amount.toLocaleString("en-US", { ...options, currency: "USD" });
+  }
+}
+
+/** How a field shows this currency: the sign to put before the number, if it has one, and its decimals. */
+export function fiatFormat(currency: string): { sign: string | null; decimals: number } {
+  const code = currency.toUpperCase();
+  const cryptoDecimals = CRYPTO_ASSET_DECIMALS[code];
+  if (cryptoDecimals !== undefined) return { sign: null, decimals: cryptoDecimals };
+  try {
+    const format = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: code,
+      currencyDisplay: "narrowSymbol",
+    });
+    const sign = format.formatToParts(0).find(({ type }) => type === "currency")?.value;
+    return {
+      sign: sign && sign !== code ? sign : null,
+      decimals: format.resolvedOptions().maximumFractionDigits ?? 2,
+    };
+  } catch {
+    return { sign: null, decimals: 2 };
   }
 }
 

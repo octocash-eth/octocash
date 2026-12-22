@@ -1,9 +1,10 @@
-import { Wallet } from "lucide-react";
-import { GatedConnectButton, SiteHeader } from "~/components/site";
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "~/components/ui/empty";
-import { WalletTable } from "~/components/wallet-table";
-import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
+import { TokenWorkspace } from "~/components/dashboard/token-workspace";
+import { CheckAgain } from "~/components/safes/check-again";
+import { ConnectWallet } from "~/components/site/connect-wallet";
+import { SeaMain, SeaPage } from "~/components/site/sea-page";
+import { supportedChains } from "~/data/supported-chains";
 import { useSpendableAccounts } from "~/hooks/use-spendable-accounts";
+import { ACCOUNTS } from "~/lib/run-scope";
 import { generateMeta } from "~/utils/meta";
 
 export function meta() {
@@ -15,44 +16,56 @@ export function meta() {
   });
 }
 
+const SAFES_UNCHECKED = "We couldn't check your Safes on every network.";
+
 export default function Dashboard() {
-  const connectedAddresses = useConnectedAddresses();
-  const { addresses, accounts, enabledSafeCount } = useSpendableAccounts();
+  const {
+    accountAddresses,
+    accounts,
+    shownAccounts,
+    safeStatus,
+    safeChecks,
+    hasUncheckedSafes,
+    isCheckingSafes,
+    checkSafesAgain,
+  } = useSpendableAccounts();
+  const isUnchecked = safeStatus === "error" && hasUncheckedSafes;
+
+  if (accountAddresses.length === 0) {
+    return (
+      <SeaPage isWelcome>
+        <SeaMain className="flex flex-col pb-9 pt-8 md:pt-12 md:pb-[92px]">
+          <ConnectWallet>
+            {`Octo looks through ${supportedChains.length} chains and brings everything you own into one list. You pick what to consolidate.`}
+          </ConnectWallet>
+        </SeaMain>
+      </SeaPage>
+    );
+  }
 
   return (
-    <div className="flex flex-col min-h-svh bg-linear-to-br from-background to-accent/10">
-      <SiteHeader />
-
-      {connectedAddresses.length > 0 ? (
-        <div className="flex-1 p-4">
-          <div className="w-full max-w-7xl mx-auto space-y-4">
-            <WalletTable
-              connectedAddresses={addresses}
-              accounts={accounts}
-              // Gated on the localStorage opt-in count, not on network
-              // discovery — the tabs can't vanish when the Safe API throttles.
-              showSafesTab={enabledSafeCount > 0}
-            />
-          </div>
+    <SeaPage>
+      <SeaMain className="max-md:has-data-[slot=total-header]:pt-0">
+        <h1 className="sr-only">Dashboard</h1>
+        {/* Always there, because screen readers ignore the first text of a new live region. */}
+        <p role="status" className="sr-only">
+          {isUnchecked && SAFES_UNCHECKED}
+        </p>
+        <div className="space-y-4">
+          {isUnchecked && (
+            <CheckAgain isChecking={isCheckingSafes} onClick={checkSafesAgain} className="max-md:mt-3">
+              {SAFES_UNCHECKED}
+            </CheckAgain>
+          )}
+          <TokenWorkspace
+            scope={ACCOUNTS}
+            addresses={accountAddresses}
+            accounts={accounts}
+            shownAccounts={shownAccounts}
+            safeChecks={safeChecks}
+          />
         </div>
-      ) : (
-        <div className="flex-1 flex items-center justify-center p-4">
-          <Empty className="max-w-md">
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <Wallet />
-              </EmptyMedia>
-              <EmptyTitle>Connect Your Wallet</EmptyTitle>
-              <EmptyDescription>
-                Connect your wallet to view and consolidate your tokens across multiple chains.
-              </EmptyDescription>
-            </EmptyHeader>
-            <EmptyContent>
-              <GatedConnectButton />
-            </EmptyContent>
-          </Empty>
-        </div>
-      )}
-    </div>
+      </SeaMain>
+    </SeaPage>
   );
 }

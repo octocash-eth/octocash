@@ -8,6 +8,8 @@ import { cn } from "~/lib/utils";
 
 export interface ComboboxOption {
   value: string;
+  /** Other words that find it, such as the name it is shown with. */
+  keywords?: string;
   removable?: boolean;
 }
 
@@ -23,6 +25,11 @@ interface ComboboxProps {
   isValidOption?: (value: string) => [boolean, string];
   disabled?: boolean;
   size?: "sm" | "default";
+  /** For the button that opens it, so that a label can name it. */
+  id?: string;
+  "aria-labelledby"?: string;
+  "aria-describedby"?: string;
+  "aria-invalid"?: boolean;
 }
 
 export function Combobox({
@@ -37,6 +44,10 @@ export function Combobox({
   isValidOption,
   disabled,
   size = "default",
+  id,
+  "aria-labelledby": labelledBy,
+  "aria-describedby": describedBy,
+  "aria-invalid": isInvalid,
 }: ComboboxProps) {
   const [open, setOpen] = React.useState(false);
   const [options, setOptions] = React.useState<ComboboxOption[]>(initialOptions);
@@ -51,7 +62,8 @@ export function Combobox({
 
   const filteredOptions = React.useMemo(() => {
     if (!searchValue) return options;
-    return options.filter((option) => option.value.toLowerCase().includes(searchValue.toLowerCase()));
+    const typed = searchValue.toLowerCase();
+    return options.filter((option) => `${option.value} ${option.keywords ?? ""}`.toLowerCase().includes(typed));
   }, [options, searchValue]);
 
   const showAddOption = React.useMemo(() => {
@@ -114,6 +126,10 @@ export function Combobox({
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
+          id={id}
+          aria-labelledby={labelledBy}
+          aria-describedby={describedBy}
+          aria-invalid={isInvalid || undefined}
           disabled={disabled}
           type="button"
           aria-haspopup="listbox"

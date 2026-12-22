@@ -2,6 +2,7 @@ import { isRouteErrorResponse, Links, Meta, Outlet, Scripts, ScrollRestoration }
 
 import type { Route } from "./+types/root";
 import "./app.css";
+import { SavedWalletScript } from "./components/site/saved-wallet";
 import { ThemeMeta, ThemeProvider } from "./components/theme";
 
 export const links: Route.LinksFunction = () => [];
@@ -15,6 +16,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <Meta />
         <Links />
         <ThemeMeta />
+        <SavedWalletScript />
       </head>
       <body>
         {children}

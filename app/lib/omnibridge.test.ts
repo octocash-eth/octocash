@@ -1,3 +1,4 @@
+// @vitest-environment node
 import type { Address, Call, Hex, PublicClient } from "viem";
 import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, keccak256, parseAbi } from "viem";
 import { gnosis, mainnet } from "viem/chains";

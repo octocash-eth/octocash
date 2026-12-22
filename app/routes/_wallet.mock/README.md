@@ -13,6 +13,7 @@ Provides a visual playground to view and understand how the `TransactionPlanView
 **Source:** `test/e2e/consolidation-happy-path.test.ts`
 
 Complete successful consolidation flow:
+
 - 0.2 ETH on Polygon + 1 USDC on Optimism
 - Destination: WBTC on Ethereum
 - All 6 steps succeed (swap, bridge, bridge, attestation, claim, swap)
@@ -23,6 +24,7 @@ Complete successful consolidation flow:
 **Source:** `test/e2e/consolidation-skip.test.ts`
 
 Demonstrates partial dependency handling:
+
 - Two swaps on different chains, one fails
 - Bridge dependent on failed swap gets skipped
 - Attestation/claim steps adapt to continue with successful bridge only
@@ -34,6 +36,7 @@ Demonstrates partial dependency handling:
 **Source:** `test/e2e/consolidation-recovery.test.ts`
 
 Shows recovery UI for failed steps:
+
 - Bridge succeeds
 - Attestation times out
 - Execution pauses
@@ -45,6 +48,7 @@ Shows recovery UI for failed steps:
 **Source:** `app/lib/planning.test.ts`
 
 Minimal scenario:
+
 - Single swap: USDC → WBTC on Ethereum
 - No cross-chain steps needed
 - Status: **completed**
@@ -54,6 +58,7 @@ Minimal scenario:
 **Source:** `app/lib/execution.test.ts`
 
 Active execution in progress:
+
 - One step completed
 - One step currently executing (blue pulse animation)
 - Remaining steps pending

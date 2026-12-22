@@ -291,6 +291,72 @@ describe("useConsolidationPlanning", () => {
         expect(result.current.planError).toBe("");
       });
     });
+
+    test("a payment is planned with its recipient and amount, and kept on the state", async () => {
+      mockPlanConsolidation.mockResolvedValue(createMockPlan());
+      const payment = {
+        recipient: "0x9e2100000000000000000000000000000000b7d4" as `0x${string}`,
+        amount: 2000_000000n,
+      };
+
+      const { result } = renderHook(
+        () =>
+          useConsolidationPlanning({
+            sourceTokens: [createMockSourceToken()],
+            destinationToken: createMockDestinationToken(),
+            planId: "test-plan-pay",
+            payment,
+          }),
+        { wrapper: createWrapper() },
+      );
+
+      await waitFor(() => {
+        expect(result.current.state).not.toBeNull();
+      });
+      expect(mockPlanConsolidation.mock.calls[0][7]).toEqual(payment);
+      expect(result.current.state?.payment).toEqual(payment);
+      expect(result.current.planFailure).toBeNull();
+    });
+
+    test("sources outside the run's scope are refused before anything is planned", async () => {
+      const { result } = renderHook(
+        () =>
+          useConsolidationPlanning({
+            sourceTokens: [createMockSourceToken()],
+            destinationToken: createMockDestinationToken(),
+            planId: "test-plan-scope",
+            scope: { kind: "safe", safe: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+          }),
+        { wrapper: createWrapper() },
+      );
+
+      await waitFor(() => {
+        expect(result.current.planError).toMatch(/This run can only use tokens in Safe/);
+      });
+      expect(mockPlanConsolidation).not.toHaveBeenCalled();
+    });
+
+    test("planFailure is the error itself, so a shortfall keeps its missing amount", async () => {
+      const error = Object.assign(new Error("PlanningError: You need 3.2 USDC more for this payment."), {
+        missing: 3_200000n,
+      });
+      mockPlanConsolidation.mockRejectedValue(error);
+
+      const { result } = renderHook(
+        () =>
+          useConsolidationPlanning({
+            sourceTokens: [createMockSourceToken()],
+            destinationToken: createMockDestinationToken(),
+            planId: "test-plan-short",
+          }),
+        { wrapper: createWrapper() },
+      );
+
+      await waitFor(() => {
+        expect(result.current.planFailure).toBe(error);
+      });
+      expect(result.current.planError).toBe(error.message);
+    });
   });
 
   describe("query caching", () => {

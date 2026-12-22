@@ -23,6 +23,8 @@ interface TokenPriceRegistry {
    * This callback is stable across renders.
    */
   registerTokens: (tokens: ReadonlyArray<TokenIdentity>) => () => void;
+  /** Asks for the prices of all registered tokens now, also those that are still fresh. */
+  refresh: () => void;
 }
 
 /**
@@ -32,7 +34,7 @@ interface TokenPriceRegistry {
 const TokenPriceRegistryContext = React.createContext<TokenPriceRegistry | null>(null);
 
 /**
- * Volatile data context: whether a refresh is currently in flight. Consumers
+ * Volatile data context: whether a refresh is currently in flight, or waits for a connection. Consumers
  * that *read* prices subscribe to this so they re-render at each
  * fetch-completed boundary; consumers that only *register* tokens stick to
  * the registry context and skip these updates.
@@ -136,10 +138,11 @@ export function TokenPriceProvider({ children }: { children: React.ReactNode }) 
         : registeredTokens.filter(
             (t) => !accumulatedPricesRef.current.has(deloraPriceKey(t.chainId, t.token as Address)),
           );
-      if (fullRefresh) lastFullFetchAtRef.current = now;
       if (targets.length === 0) return new Map<PriceKey, number>();
 
       const prices = await fetchDeloraPrices(targets, signal);
+      // A signature change aborts this request. The next one must then still ask for everything.
+      if (fullRefresh && !signal.aborted) lastFullFetchAtRef.current = now;
       // Accumulate so previously-known prices survive even when a later
       // response omits some tokens (e.g. partial chain failure).
       for (const [key, price] of prices) {
@@ -155,15 +158,24 @@ export function TokenPriceProvider({ children }: { children: React.ReactNode }) 
     refetchIntervalInBackground: false,
   });
 
+  const { refetch } = query;
+  // One that waits for a connection has no answer yet either.
+  const isFetching = query.isFetching || query.isPaused;
+  const refresh = React.useCallback(() => {
+    lastFullFetchAtRef.current = 0;
+    refetch();
+  }, [refetch]);
+
   const registry = React.useMemo<TokenPriceRegistry>(
     () => ({
       priceFor: (token) => accumulatedPricesRef.current.get(deloraPriceKey(token.chainId, token.token as Address)),
       registerTokens,
+      refresh,
     }),
-    [registerTokens],
+    [registerTokens, refresh],
   );
 
-  const data = React.useMemo<TokenPriceData>(() => ({ isFetching: query.isFetching }), [query.isFetching]);
+  const data = React.useMemo<TokenPriceData>(() => ({ isFetching }), [isFetching]);
 
   return (
     <TokenPriceRegistryContext.Provider value={registry}>
@@ -199,7 +211,7 @@ export function usePrice(
 /**
  * Subscribe to a batch of tokens. Registers all of them on mount and
  * releases them on unmount. Intended for places that already iterate over an
- * array (the wallet table, the consolidation modal).
+ * array (the wallet table, a run being planned).
  *
  * Does NOT subscribe to price updates — pair with {@link usePriceMap} or
  * {@link usePrice} on individual cells to actually render values.
@@ -228,6 +240,8 @@ export function useRegisterPrices(tokens: ReadonlyArray<TokenIdentity>): void {
 export function usePriceMap(): {
   priceFor: (token: TokenIdentity) => number | undefined;
   isPending: (token: TokenIdentity) => boolean;
+  /** Asks for the prices of all registered tokens again. Known prices stay when that fails. */
+  refresh: () => void;
 } {
   const registry = useRegistry();
   const data = React.useContext(TokenPriceDataContext);
@@ -235,6 +249,7 @@ export function usePriceMap(): {
     () => ({
       priceFor: registry.priceFor,
       isPending: (token) => registry.priceFor(token) === undefined && data.isFetching,
+      refresh: registry.refresh,
     }),
     [registry, data.isFetching],
   );

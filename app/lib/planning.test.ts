@@ -1,11 +1,16 @@
+// @vitest-environment node
+
 import { ETH_ADDRESS, USDC_ETHEREUM as USDC_ADDRESS, USDC_OPTIMISM, WALLET, WBTC_ADDRESS } from "test/test-helpers";
 import { type Address, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { TokenAmount, TransactionStep } from "./types";
+import { formatAddress } from "./utils";
 
 // Mock external dependencies BEFORE imports
 vi.mock("./delora");
 vi.mock("./cctp");
+// Own Settler routes never quote here, so every swap stays on Delora as before.
+vi.mock("./routing", () => ({ getOwnQuote: vi.fn().mockResolvedValue(null) }));
 vi.mock("./public-client", () => ({
   getPublicClient: vi.fn(() => ({
     getCode: vi.fn().mockResolvedValue("0x"),
@@ -31,7 +36,24 @@ vi.mock("./gas-refuel", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./gas-refuel")>()),
   getGasRefuelQuote: vi.fn(),
 }));
+vi.mock("./gas-zip", async (original) => ({
+  ...(await original<typeof import("./gas-zip")>()),
+  getGasZipChains: (await import("test/gas-funding-fixtures")).testGasChains,
+}));
+vi.mock("./gas-delora", async (original) => ({
+  ...(await original<typeof import("./gas-delora")>()),
+  getDeloraRefuelQuote: vi.fn(),
+}));
 vi.mock("./gas-estimation", () => ({
+  GAS_BUDGETS: { "gas-topup-leg": 300000n },
+  fetchMaxFeePerGas: vi.fn().mockResolvedValue(10000000n),
+  estimateFundingGas: vi.fn().mockResolvedValue({
+    gasUnits: 30000n,
+    gasCostWei: 300000000000n,
+    maxFeePerGas: 10000000n,
+    nativeSymbol: "ETH",
+    source: "estimate-gas",
+  }),
   buildGasContext: vi.fn().mockResolvedValue({
     maxFeePerGas: {
       1: 20000000000n,
@@ -73,7 +95,7 @@ vi.mock("./gas-estimation", () => ({
   buildSwapLegSimOps: vi.fn(() => []),
   buildBridgeSimOps: vi.fn(() => []),
   buildOmnibridgeSimOps: vi.fn(() => []),
-  emptyPlanArtifacts: () => ({ swapLegs: new Map(), unroutable: [] }),
+  emptyPlanArtifacts: () => ({ swapLegs: new Map(), unroutable: [], unquoted: [], routeDecisions: [] }),
   formatGasCostNative: vi.fn((wei: bigint) => (Number(wei) / 1e18).toString()),
 }));
 
@@ -2098,12 +2120,12 @@ describe("planConsolidation", () => {
       vi.mocked(findRichestSource).mockResolvedValue(null);
     });
 
-    test("dust candidates below the Delora refuel floor are skipped without quoting", async () => {
+    test("dust candidates below the shortfall are skipped without quoting", async () => {
       const { getNativeBalance, findRichestSource } = await import("./gas");
       const { getGasRefuelQuote } = await import("./gas-refuel");
       const { estimateChainGasCosts, estimateOperationsForChainWallet } = await import("./gas-estimation");
 
-      // Every ETH-chain wallet holds dust — far below the 0.0012 ETH Delora
+      // Every ETH-chain wallet holds dust — far below the funding
       // minimum — and there is no POL/xDAI balance to quote cross-token. No
       // candidate can possibly fund a top-up, and planning must reject them
       // from their balances alone, without a single quote request.
@@ -2140,7 +2162,7 @@ describe("planConsolidation", () => {
       };
 
       await expect(planConsolidation(sourceTokens, destinationToken, [WALLET])).rejects.toThrow(
-        /PlanningError:.*minimum refuel amount/,
+        /PlanningError: Not enough gas on/,
       );
       expect(getGasRefuelQuote).not.toHaveBeenCalled();
 
@@ -2779,14 +2801,16 @@ describe("planConsolidation", () => {
       vi.mocked(findRichestSource).mockResolvedValue(null);
     });
 
-    test("prefers higher-USD-value chain over higher raw-wei chain (Optimism ETH > Polygon POL)", async () => {
-      // Regression: planner used to compare native balances by raw wei. POL on
-      // Polygon (1 POL = 1e18 wei ≈ $0.20) would outrank ETH on Optimism (0.5
-      // ETH = 5e17 wei ≈ $1500) numerically, so the bridge attempt would fire
-      // off Polygon and fall through to mainnet on failure. With USD-aware
-      // sorting, Optimism wins.
+    test("prefers the cheaper all-in quote over a larger balance", async () => {
       const { getNativeBalance, findRichestSource } = await import("./gas");
       const { fetchDeloraPrices } = await import("./api/delora");
+      vi.mocked(fetchDeloraPrices).mockResolvedValue(
+        new Map<`${number}:${string}`, number>([
+          [`10:${zeroAddress}`, 2000],
+          [`137:${zeroAddress}`, 0.2],
+        ]),
+      );
+
       const { getGasRefuelQuote } = await import("./gas-refuel");
       const { estimateChainGasCosts } = await import("./gas-estimation");
 
@@ -2797,12 +2821,6 @@ describe("planConsolidation", () => {
         if (chain.id === 137) return 100_000_000_000_000_000_000n; // 100 POL
         return 0n;
       });
-      vi.mocked(fetchDeloraPrices).mockResolvedValue(
-        new Map([
-          [`10:${"0x0000000000000000000000000000000000000000"}`, 2000], // ETH = $2000
-          [`137:${"0x0000000000000000000000000000000000000000"}`, 0.2], // POL = $0.20
-        ]),
-      );
       vi.mocked(estimateChainGasCosts).mockResolvedValue({
         totalGasCost: 1_000_000_000_000_000n, // 0.001 ETH gas (creates a gap on chain 1)
         maxFeePerGas: 20_000_000_000n,
@@ -2832,10 +2850,9 @@ describe("planConsolidation", () => {
       const plan = await planConsolidation(sourceTokens, destinationToken, [WALLET]);
       const topup = plan.find((s) => s.type === "gas-topup");
       expect(topup).toBeDefined();
-      // Optimism (10) wins on USD value despite Polygon's bigger raw-wei balance.
-      expect(topup?.chainId).toBe(10);
+      // Both quotes charge the same raw amount. POL costs less than ETH.
+      expect(topup?.chainId).toBe(137);
 
-      vi.mocked(fetchDeloraPrices).mockResolvedValue(new Map());
       vi.mocked(getNativeBalance).mockResolvedValue(1_000_000_000_000_000_000n);
       vi.mocked(estimateChainGasCosts).mockResolvedValue({
         totalGasCost: 100_000_000_000_000n,
@@ -2916,7 +2933,7 @@ describe("planConsolidation", () => {
       mockGetCode("0x6080604052"); // arbitrary contract bytecode
 
       await expect(planConsolidation(sourceTokens, destinationToken, [WALLET])).rejects.toThrow(
-        /Smart-account wallets must be detected before use/,
+        /We don't know the wallet/,
       );
     });
 
@@ -3200,14 +3217,16 @@ describe("planConsolidation", () => {
       expect(types.filter((t) => t === "claim")).toHaveLength(1);
       expect(result).toHaveLength(7);
 
-      // The gnosis triple is contiguous and precedes the CCTP bridges.
-      const gnosisBridgeIdx = types.indexOf("gnosis-bridge");
-      expect(types.slice(gnosisBridgeIdx, gnosisBridgeIdx + 3)).toEqual([
-        "gnosis-bridge",
-        "gnosis-wait",
-        "gnosis-claim",
+      // Optimism doesn't wait for Gnosis. The mainnet bridge needs the claim, and the attestation both bridges.
+      expect(result.map((s: TransactionStep) => [s.type, s.chainId])).toEqual([
+        ["gnosis-bridge", 100],
+        ["bridge", 10],
+        ["gnosis-wait", 1],
+        ["gnosis-claim", 1],
+        ["bridge", 1],
+        ["attestation", 42161],
+        ["claim", 42161],
       ]);
-      expect(gnosisBridgeIdx + 2).toBeLessThan(types.indexOf("bridge"));
 
       const gnosisBridge = result.find((s: TransactionStep) => s.type === "gnosis-bridge") as TransactionStep;
       const gnosisClaim = result.find((s: TransactionStep) => s.type === "gnosis-claim") as TransactionStep;
@@ -3234,6 +3253,34 @@ describe("planConsolidation", () => {
       // CCTP is never quoted for Gnosis itself — only for Optimism and the mainnet hub.
       const feeSourceChains = vi.mocked(getBridgeFee).mock.calls.map((c) => c[1]);
       expect(feeSourceChains).not.toContain(100);
+    });
+
+    test("egress Gnosis + Optimism → mainnet: everything is bridged first, then both waits, then both claims", async () => {
+      const sourceTokens: TokenAmount[] = [
+        { token: WBTC_GNOSIS, amount: 50000n, chainId: 100, walletAddress: WALLET, symbol: "WBTC", decimals: 8 },
+        { token: USDC_OPTIMISM, amount: 20_000_000n, chainId: 10, walletAddress: WALLET, symbol: "USDC", decimals: 6 },
+      ];
+      const destinationToken = { token: USDC_ADDRESS, chainId: 1, walletAddress: WALLET, symbol: "USDC", decimals: 6 };
+      vi.mocked(getBridgeFee).mockResolvedValue(0n);
+      vi.mocked(getSwapQuote).mockImplementation(async (_input, output) => ({ ...output, amount: 50_000_000n }));
+
+      const result = await planConsolidation(sourceTokens, destinationToken, [WALLET]);
+
+      expect(result.map((s: TransactionStep) => s.type)).toEqual([
+        "swap",
+        "gnosis-bridge",
+        "bridge",
+        "gnosis-wait",
+        "attestation",
+        "gnosis-claim",
+        "claim",
+      ]);
+      expect(new Set(result.map((s: TransactionStep) => s.id)).size).toBe(result.length);
+      const [swap, gnosisBridge, bridge, gnosisWait, attestation, gnosisClaim, claim] = result;
+      const sources = (step: TransactionStep) => step.inputTokens.map((t) => t.provenance);
+      expect(sources(gnosisBridge)).toEqual([swap.id]);
+      expect([sources(gnosisWait), sources(gnosisClaim)]).toEqual([[gnosisBridge.id], [gnosisBridge.id]]);
+      expect([sources(attestation), sources(claim)]).toEqual([[bridge.id], [bridge.id]]);
     });
 
     test("ingress Base → Gnosis: CCTP converges on a mainnet hub, then the Omnibridge carries USDC.e home", async () => {
@@ -3896,4 +3943,188 @@ describe("planning progress", () => {
     expect(phases).not.toContain("final-swaps");
     expectInCanonicalOrder(phases);
   });
+});
+
+describe("per-wallet funding", () => {
+  const donor = "0x7777777777777777777777777777777777777777";
+  const second = "0x8888888888888888888888888888888888888888";
+  const plan = () =>
+    planConsolidation(
+      [{ token: USDC_OPTIMISM, amount: 1000000n, chainId: 10, walletAddress: WALLET, symbol: "USDC", decimals: 6 }],
+      { token: USDC_ADDRESS, chainId: 1, walletAddress: WALLET, symbol: "USDC", decimals: 6 },
+      [WALLET, donor, second],
+    );
+  test("uses a different connected local payer on each chain", async () => {
+    const { getNativeBalance } = await import("./gas");
+    vi.mocked(getNativeBalance).mockImplementation(async (c, a) =>
+      (c.id === 10 && a === donor) || (c.id === 1 && a === second) ? 10n ** 18n : 0n,
+    );
+    vi.mocked(getBridgeFee).mockResolvedValue(0n);
+    const steps = await plan();
+    const sends = steps.filter((s) => s.type === "gas-topup");
+    expect(sends.map((s) => s.inputTokens[0].walletAddress)).toEqual([donor, second]);
+    expect(sends[0].gasFunding?.maxDepositWei).toBe("100000000000000");
+    expect(steps.some((s) => s.type === "gas-topup-wait")).toBe(false);
+  });
+  test("local transfer precedes an independently funded bridge and matching wait", async () => {
+    const { getNativeBalance } = await import("./gas");
+    const { getGasRefuelQuote } = await import("./gas-refuel");
+    vi.mocked(getNativeBalance).mockImplementation(async (c, a) =>
+      c.id === 10 && a === donor ? 100300000000000n : c.id === 8453 && a === second ? 10n ** 18n : 0n,
+    );
+    vi.mocked(getBridgeFee).mockResolvedValue(0n);
+    vi.mocked(getGasRefuelQuote).mockResolvedValue({
+      provider: "gaszip",
+      fromChainId: 8453,
+      toChainId: 1,
+      depositWei: 110000000000000n,
+      expectedWei: 100000000000000n,
+      minDeliveredWei: 100000000000000n,
+      tx: { to: donor, data: "0x", value: 110000000000000n },
+    });
+    const steps = await plan();
+    expect(steps.slice(0, 3).map((s) => s.type)).toEqual(["gas-topup", "gas-topup", "gas-topup-wait"]);
+    expect(steps[1].chainId).toBe(8453);
+    expect(steps[1].estimatedGas?.gasCostWei).toBeGreaterThan(0n);
+    expect(steps[2].inputTokens[0].provenance).toBe(steps[1].id);
+    expect(new Set(steps.map((s) => s.id)).size).toBe(steps.length);
+  });
+  test("says that the service can't deliver, and how much to add, when it refuses a wallet that has enough", async () => {
+    const { getNativeBalance } = await import("./gas");
+    const { getGasRefuelQuote } = await import("./gas-refuel");
+    vi.mocked(getNativeBalance).mockImplementation(async (c, a) =>
+      (c.id === 8453 && a === donor) || (c.id === 1 && a === WALLET) ? 10n ** 18n : 0n,
+    );
+    vi.mocked(getGasRefuelQuote).mockRejectedValue(
+      new Error("GasRefuelError: GasZipError: Quote: Insufficent Liquidity"),
+    );
+    // Short of 0.0001 ETH: a fifth more, so that a small rise of the fees doesn't stop it again.
+    await expect(plan()).rejects.toThrow(
+      `We can't get ETH for gas to OP Mainnet right now. Add about 0.00012 ETH to ${formatAddress(WALLET)} there and try again.`,
+    );
+
+    // Refused only because the wallet has too little: that isn't the service.
+    vi.mocked(getGasRefuelQuote).mockRejectedValue(
+      new Error("GasRefuelError: GasZipError: Insufficient output at deposit cap"),
+    );
+    await expect(plan()).rejects.toThrow(
+      `Not enough gas on OP Mainnet. Add about 0.00012 ETH to ${formatAddress(WALLET)} there and try again.`,
+    );
+  });
+  test("plans the deposit through Delora when Gas.zip can't deliver, from a wallet that can pay it", async () => {
+    const { getNativeBalance } = await import("./gas");
+    const { getGasRefuelQuote } = await import("./gas-refuel");
+    const { getDeloraRefuelQuote } = await import("./gas-delora");
+    const { fetchDeloraPrices } = await import("./api/delora");
+    const ZERO = "0x0000000000000000000000000000000000000000";
+    vi.mocked(getNativeBalance).mockImplementation(async (c, a) =>
+      (c.id === 8453 && a === donor) || (c.id === 1 && a === WALLET) ? 10n ** 18n : 0n,
+    );
+    vi.mocked(getGasRefuelQuote).mockRejectedValue(
+      new Error("GasRefuelError: GasZipError: Quote: Insufficent Liquidity"),
+    );
+    vi.mocked(fetchDeloraPrices).mockResolvedValue(
+      new Map([1, 10, 8453].map((id) => [`${id}:${ZERO}` as const, 2000])),
+    );
+    const deposit = 120000000000000n;
+    vi.mocked(getDeloraRefuelQuote)
+      .mockReset()
+      .mockResolvedValue({
+        provider: "delora",
+        fromChainId: 8453,
+        toChainId: 10,
+        depositWei: deposit,
+        expectedWei: 102000000000000n,
+        minDeliveredWei: 100000000000000n,
+        expiresAtMs: Date.now() + 60000,
+        minimumApplied: false,
+        tx: { to: donor, data: "0x12", value: deposit },
+      });
+    vi.mocked(getBridgeFee).mockResolvedValue(0n);
+
+    const [send, wait] = await plan();
+    expect(send).toMatchObject({ type: "gas-topup", chainId: 8453 });
+    expect(send.inputTokens[0]).toMatchObject({ walletAddress: donor, amount: deposit });
+    // 0.000018 ETH of $2,000: what it costs is shown before anything is approved.
+    expect(send.gasFunding).toMatchObject({ maxDepositWei: String(deposit), expectedWei: "102000000000000" });
+    expect(send.gasFunding?.estimatedProviderCostUsd).toBeCloseTo(0.036, 6);
+    expect(wait.type).toBe("gas-topup-wait");
+    const [chain, dest, missing, payer, receiver, cap] = vi.mocked(getDeloraRefuelQuote).mock.calls[0];
+    expect([chain, dest, missing, payer, receiver]).toEqual([8453, 10, 100000000000000n, donor, WALLET]);
+    // The whole balance less the fee of the deposit itself.
+    expect(cap).toBe(10n ** 18n - 300000n * 10000000n);
+
+    vi.mocked(getDeloraRefuelQuote).mockRejectedValue(new Error("DeloraRefuelError: Route unavailable"));
+    await expect(plan()).rejects.toThrow(/We can't get ETH for gas to OP Mainnet/);
+    vi.mocked(fetchDeloraPrices).mockResolvedValue(new Map());
+  });
+  test("100 cannot cover two deposits of 45 plus 6 gas each", async () => {
+    const { getNativeBalance } = await import("./gas");
+    const { getGasRefuelQuote } = await import("./gas-refuel");
+    const { estimateFundingGas } = await import("./gas-estimation");
+    const unit = 10n ** 12n;
+    vi.mocked(estimateFundingGas).mockResolvedValue({
+      gasUnits: 600000n,
+      maxFeePerGas: 10000000n,
+      gasCostWei: 6n * unit,
+      nativeSymbol: "ETH",
+      source: "budget",
+    });
+    vi.mocked(getNativeBalance).mockImplementation(async (c, a) =>
+      c.id === 8453 && a === WALLET ? 100n * unit : a === WALLET && (c.id === 1 || c.id === 10) ? 55n * unit : 0n,
+    );
+    vi.mocked(getGasRefuelQuote)
+      .mockClear()
+      .mockImplementation(async (fromChainId, toChainId) => ({
+        provider: "gaszip",
+        fromChainId,
+        toChainId,
+        depositWei: 45n * unit,
+        expectedWei: 45n * unit,
+        minDeliveredWei: 45n * unit,
+        tx: { to: donor, data: "0x", value: 45n * unit },
+      }));
+    await expect(plan()).rejects.toThrow(/Not enough gas on/);
+    expect(getGasRefuelQuote).toHaveBeenCalledTimes(2);
+  });
+});
+
+test("three insolvent chains cannot crowd out a fourth funded donor", async () => {
+  const { getNativeBalance } = await import("./gas");
+  const { getGasRefuelQuote } = await import("./gas-refuel");
+  const { estimateFundingGas } = await import("./gas-estimation");
+  vi.mocked(estimateFundingGas).mockResolvedValue({
+    gasUnits: 30000n,
+    gasCostWei: 300000000000n,
+    maxFeePerGas: 10000000n,
+    nativeSymbol: "ETH",
+  });
+  const deficit = 100000000000000n;
+  vi.mocked(getNativeBalance).mockImplementation(async (c, a) =>
+    a !== WALLET ? 0n : [8453, 42161, 137].includes(c.id) ? deficit : c.id === 1 ? 10n ** 18n : 0n,
+  );
+  vi.mocked(getGasRefuelQuote)
+    .mockClear()
+    .mockImplementation(async (fromChainId, toChainId) => ({
+      provider: "gaszip",
+      fromChainId,
+      toChainId,
+      depositWei: deficit,
+      expectedWei: deficit,
+      minDeliveredWei: deficit,
+      tx: { to: WALLET, data: "0x", value: deficit },
+    }));
+  const steps = await planConsolidation(
+    [{ token: USDC_OPTIMISM, amount: 1000000n, chainId: 10, walletAddress: WALLET, symbol: "USDC", decimals: 6 }],
+    {
+      token: USDC_OPTIMISM,
+      chainId: 10,
+      walletAddress: "0x8888888888888888888888888888888888888888",
+      symbol: "USDC",
+      decimals: 6,
+    },
+    [WALLET],
+  );
+  expect(steps[0].chainId).toBe(1);
+  expect(getGasRefuelQuote).toHaveBeenCalledOnce();
 });

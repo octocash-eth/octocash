@@ -21,3 +21,16 @@ export async function tryCatch<T>(fn: Promise<T>): Promise<[T | null, Error | nu
     return [null, err as Error];
   }
 }
+
+/** "Dec 17, 10:42 AM", with the year when it isn't this one. */
+export function dateText(time: number): string {
+  const date = new Date(time);
+  const isThisYear = date.getFullYear() === new Date().getFullYear();
+  return date.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    ...(isThisYear ? {} : { year: "numeric" }),
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
