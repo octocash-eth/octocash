@@ -97,7 +97,7 @@ export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, o
   );
 
   return (
-    <div className={cn("flex flex-col gap-4", isMobile && "pb-36")}>
+    <div className={"flex flex-col gap-4"}>
       <RecipientField
         value={fields.recipient}
         onChange={(recipient) => form.set({ recipient })}

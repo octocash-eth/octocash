@@ -1,4 +1,4 @@
-import { screen } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
 import { renderWithWallet as render } from "test/test-helpers";
 import type { Address } from "viem";
 import { describe, expect, test, vi } from "vitest";
@@ -14,6 +14,7 @@ vi.mock("~/hooks/use-connected-addresses", () => ({
 
 // Mock react-router
 vi.mock("react-router", () => ({
+  Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
   useLocation: () => ({ pathname: "/wallet/dashboard" }),
 }));
 
@@ -33,28 +34,9 @@ vi.mock("~/components/dashboard/token-workspace", () => ({
   ),
 }));
 
-// Mock UI components
-vi.mock("~/components/ui/empty", () => ({
-  Empty: ({ children, className }: { children: React.ReactNode; className?: string }) => (
-    <div data-testid="empty" className={className}>
-      {children}
-    </div>
-  ),
-  EmptyContent: ({ children }: { children: React.ReactNode }) => <div data-testid="empty-content">{children}</div>,
-  EmptyDescription: ({ children }: { children: React.ReactNode }) => <p>{children}</p>,
-  EmptyHeader: ({ children }: { children: React.ReactNode }) => <div data-testid="empty-header">{children}</div>,
-  EmptyMedia: ({ children, variant }: { children: React.ReactNode; variant?: string }) => (
-    <div data-testid="empty-media" data-variant={variant}>
-      {children}
-    </div>
-  ),
-  EmptyTitle: ({ children }: { children: React.ReactNode }) => <h2>{children}</h2>,
-}));
-
 // Mock icons
 vi.mock("lucide-react", () => ({
   TriangleAlert: () => null,
-  Wallet: () => <span data-testid="wallet-icon">👛</span>,
 }));
 
 // Mock meta utilities
@@ -92,11 +74,13 @@ describe("Dashboard component - Empty state", () => {
 
     render(<Dashboard />);
 
-    expect(screen.getByText("Connect Your Wallet")).toBeInTheDocument();
+    expect(screen.getByText("Where are your tokens hiding?")).toBeInTheDocument();
     expect(
-      screen.getByText("Connect your wallet to view and consolidate your tokens across multiple chains."),
+      screen.getByText(
+        "Octo looks through 8 chains and brings everything you own into one list. You pick what to consolidate.",
+      ),
     ).toBeInTheDocument();
-    expect(screen.getByTestId("wallet-icon")).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /^Ethereum, .*Linea/ })).toBeInTheDocument();
   });
 
   test("empty state shows gated connect button", () => {
@@ -113,24 +97,6 @@ describe("Dashboard component - Empty state", () => {
     render(<Dashboard />);
 
     expect(screen.queryByTestId("wallet-table")).not.toBeInTheDocument();
-  });
-
-  test("empty state has correct styling classes", () => {
-    mockUseConnectedAddresses.mockReturnValue([]);
-
-    render(<Dashboard />);
-
-    const emptyContainer = screen.getByTestId("empty");
-    expect(emptyContainer).toHaveClass("max-w-md");
-  });
-
-  test("empty media uses icon variant", () => {
-    mockUseConnectedAddresses.mockReturnValue([]);
-
-    render(<Dashboard />);
-
-    const emptyMedia = screen.getByTestId("empty-media");
-    expect(emptyMedia).toHaveAttribute("data-variant", "icon");
   });
 });
 
@@ -154,7 +120,7 @@ describe("Dashboard component - With connected addresses", () => {
 
     render(<Dashboard />);
 
-    expect(screen.queryByText("Connect Your Wallet")).not.toBeInTheDocument();
+    expect(screen.queryByText("Where are your tokens hiding?")).not.toBeInTheDocument();
     expect(screen.queryByTestId("gated-connect-button")).not.toBeInTheDocument();
   });
 
@@ -193,16 +159,15 @@ describe("Dashboard component - With connected addresses", () => {
 });
 
 describe("Dashboard component - Layout", () => {
-  test("has correct background styling", () => {
+  test("the sea is behind the page, for the light and the dark theme, and says nothing", () => {
     mockUseConnectedAddresses.mockReturnValue([]);
 
     const { container } = render(<Dashboard />);
 
-    // Find the main div (it's wrapped by WalletProvider)
-    const mainDiv = container.querySelector(".flex.flex-col.min-h-svh") as HTMLElement;
-    expect(mainDiv).toBeInTheDocument();
-    expect(mainDiv).toHaveClass("flex", "flex-col", "min-h-svh");
-    expect(mainDiv).toHaveClass("bg-linear-to-br", "from-background", "to-accent/10");
+    const sources = [...container.querySelectorAll("[aria-hidden] img")].map((image) => image.getAttribute("src"));
+    expect(sources).toEqual(["/decorations/background-ocean-light.svg", "/decorations/background-ocean-dark.svg"]);
+    // The footer of the homepage is the floor.
+    expect(within(screen.getByRole("contentinfo")).getByRole("link", { name: "Terms of Service" })).toBeInTheDocument();
   });
 
   test("site header is always rendered", () => {
@@ -223,15 +188,6 @@ describe("Dashboard component - Layout", () => {
     expect(maxWidthDiv).toBeInTheDocument();
     expect(maxWidthDiv).toHaveClass("mx-auto");
   });
-
-  test("empty state is centered when no addresses", () => {
-    mockUseConnectedAddresses.mockReturnValue([]);
-
-    const { container } = render(<Dashboard />);
-
-    const centeringDiv = container.querySelector(".flex-1.flex.items-center.justify-center");
-    expect(centeringDiv).toBeInTheDocument();
-  });
 });
 
 describe("Dashboard component - State transitions", () => {
@@ -241,7 +197,7 @@ describe("Dashboard component - State transitions", () => {
     const { rerender } = render(<Dashboard />);
 
     // Initially empty
-    expect(screen.getByText("Connect Your Wallet")).toBeInTheDocument();
+    expect(screen.getByText("Where are your tokens hiding?")).toBeInTheDocument();
     expect(screen.queryByTestId("wallet-table")).not.toBeInTheDocument();
 
     // Connect addresses
@@ -250,7 +206,7 @@ describe("Dashboard component - State transitions", () => {
     rerender(<Dashboard />);
 
     // Now shows wallet table
-    expect(screen.queryByText("Connect Your Wallet")).not.toBeInTheDocument();
+    expect(screen.queryByText("Where are your tokens hiding?")).not.toBeInTheDocument();
     expect(screen.getByTestId("wallet-table")).toBeInTheDocument();
   });
 
@@ -262,14 +218,14 @@ describe("Dashboard component - State transitions", () => {
 
     // Initially shows wallet table
     expect(screen.getByTestId("wallet-table")).toBeInTheDocument();
-    expect(screen.queryByText("Connect Your Wallet")).not.toBeInTheDocument();
+    expect(screen.queryByText("Where are your tokens hiding?")).not.toBeInTheDocument();
 
     // Disconnect addresses
     mockUseConnectedAddresses.mockReturnValue([]);
     rerender(<Dashboard />);
 
     // Now shows empty state
-    expect(screen.getByText("Connect Your Wallet")).toBeInTheDocument();
+    expect(screen.getByText("Where are your tokens hiding?")).toBeInTheDocument();
     expect(screen.queryByTestId("wallet-table")).not.toBeInTheDocument();
   });
 });
@@ -280,7 +236,7 @@ describe("Dashboard component - Edge cases", () => {
 
     render(<Dashboard />);
 
-    expect(screen.getByText("Connect Your Wallet")).toBeInTheDocument();
+    expect(screen.getByText("Where are your tokens hiding?")).toBeInTheDocument();
   });
 
   test("renders correctly with very long address array", () => {

@@ -189,7 +189,7 @@ export function DestinationStep({ form, safe, accounts, onBack }: PanelProps & {
 
   return (
     // Room for the bar.
-    <div className="pb-36">
+    <div>
       <Button
         variant="link"
         onClick={onBack}

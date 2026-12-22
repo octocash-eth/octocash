@@ -1,5 +1,6 @@
 import { Link } from "react-router";
 import { SiteHeader } from "~/components/site";
+import { SiteFooter } from "~/components/site/site-footer";
 import { Button } from "~/components/ui/button";
 import { HERO_CONTENT } from "~/data/homepage";
 import { generateMeta } from "~/utils/meta";
@@ -8,7 +9,6 @@ import { DeferredContent } from "./deferred-content";
 import { HeroBg } from "./hero-bg";
 import FAQSection from "./sections/faq";
 import FeaturesSection from "./sections/features";
-import FooterSection from "./sections/footer";
 // Import sections directly for SSR/SSG
 import HowItWorksSection from "./sections/how-it-works";
 import SupportSection from "./sections/support";
@@ -108,7 +108,7 @@ export default function Home() {
             <FeaturesSection />
             <SupportSection />
             <FAQSection />
-            <FooterSection />
+            <SiteFooter />
           </DeferredContent>
         </div>
       </main>

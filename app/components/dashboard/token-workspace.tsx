@@ -236,11 +236,11 @@ export function TokenWorkspace({
         {selectionText(selected.length)}
       </p>
       {zerionApiKeyMissing && (
-        <div className="p-4 text-muted-foreground rounded-md bg-muted border border-border">
+        <div className="p-4 text-muted-foreground rounded-md bg-muted border border-border max-md:mt-3">
           VITE_ZERION_API_KEY is not set — tokens outside Delora&apos;s catalog won&apos;t be discovered.
         </div>
       )}
-      {error && <div className="p-4 text-red-700 rounded-md bg-red-50">{error}</div>}
+      {error && <div className="p-4 text-red-700 rounded-md bg-red-50 max-md:mt-3">{error}</div>}
       {tokens.length > 0 || isLoading ? (
         // Below the sidebar, room for the support button.
         <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-6 max-md:gap-2 md:pb-14 lg:grid-cols-[minmax(0,1fr)_368px]">

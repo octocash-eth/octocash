@@ -64,7 +64,9 @@ const pieRows = (title: string) =>
       for (const hidden of copy.querySelectorAll("[aria-hidden]")) hidden.remove();
       return copy.textContent;
     });
-const total = () => screen.getByText("Total balance").nextElementSibling?.textContent;
+const total = () =>
+  screen.getByText("Total balance").closest("[data-slot=total-header]")?.querySelector("[data-slot=total]")
+    ?.textContent;
 
 beforeEach(() => {
   resetDashboardForm();
@@ -405,7 +407,12 @@ describe("on the dashboard", () => {
       hold("WETH", 100, 42161, SAFE); // not controlled there
       hold("DAI", 50);
       const { user } = await renderSafe(deployment(8453, 2), deployment(42161, 2, false));
-      expect(screen.getByText("Balance in this Safe").nextElementSibling).toHaveTextContent("$300.00");
+      expect(
+        screen
+          .getByText("Balance in this Safe")
+          .closest("[data-slot=total-header]")
+          ?.querySelector("[data-slot=total]"),
+      ).toHaveTextContent("$300.00");
       expect(screen.getAllByRole("checkbox", { name: /^Select (?!page)/ })).toHaveLength(1);
       expect(screen.queryByRole("heading", { name: "By wallet" })).not.toBeInTheDocument();
       expect(pieRows("By type")).toEqual(["USD-like$300.00100%"]);

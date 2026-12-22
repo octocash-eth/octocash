@@ -3,8 +3,8 @@ import { useMemo, useRef, useState } from "react";
 import { CheckAgain } from "~/components/safes/check-again";
 import { FoundSafes } from "~/components/safes/found-safes";
 import { SafeCard } from "~/components/safes/safe-card";
-import { SiteHeader } from "~/components/site";
 import { ConnectWallet } from "~/components/site/connect-wallet";
+import { SeaMain, SeaPage, seaTitle } from "~/components/site/sea-page";
 import { Button } from "~/components/ui/button";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { addressesKey, type SafeCheck } from "~/hooks/use-enabled-safe-accounts";
@@ -30,20 +30,22 @@ const INCOMPLETE = "Some networks didn't answer.";
 
 export default function Safes() {
   const connected = useConnectedAddresses();
+  if (connected.length === 0) {
+    return (
+      <SeaPage isWelcome>
+        <SeaMain className="flex flex-col pb-9 pt-8 md:pt-12 md:pb-[92px]">
+          <ConnectWallet>Connect your wallet to find and use the Safes you can sign for.</ConnectWallet>
+        </SeaMain>
+      </SeaPage>
+    );
+  }
   return (
-    <div className="flex min-h-svh flex-col bg-linear-to-br from-background to-accent/10">
-      <SiteHeader />
-      {connected.length > 0 ? (
-        <main className="flex-1 px-4 pt-5 pb-24">
-          <div className="mx-auto w-full max-w-7xl">
-            {/* What was found is about these wallets. */}
-            <SafesOfWallets key={addressesKey(connected)} />
-          </div>
-        </main>
-      ) : (
-        <ConnectWallet>Connect your wallet to find and use the Safes you can sign for.</ConnectWallet>
-      )}
-    </div>
+    <SeaPage>
+      <SeaMain>
+        {/* What was found is about these wallets. */}
+        <SafesOfWallets key={addressesKey(connected)} />
+      </SeaMain>
+    </SeaPage>
   );
 }
 
@@ -79,7 +81,7 @@ function SafesOfWallets() {
   return (
     <>
       <div className="mt-3 mb-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 max-md:mt-1">
-        <h1 className="font-grotesque text-[28px] leading-9 font-semibold max-md:text-2xl max-md:leading-8">Safes</h1>
+        <h1 className={seaTitle}>Safes</h1>
         <Button
           ref={refreshButton}
           variant="outline"
@@ -129,7 +131,7 @@ function SafesOfWallets() {
         />
       )}
       {!hasSafes && !found && !isSearching && (
-        <div className="rounded-xl border border-border bg-card/70 px-5 py-14 text-center">
+        <div className="rounded-xl border border-border bg-card px-5 py-14 text-center">
           <p className="mb-1.5 text-lg leading-[26px] font-semibold">No Safes yet</p>
           <p className="text-sm text-muted-foreground">Press "Refresh Safes" to look for the ones you can sign for.</p>
         </div>

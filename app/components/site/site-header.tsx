@@ -56,7 +56,13 @@ function MainButton({ isAppPage }: { isAppPage: boolean }) {
     );
   }
   return (
-    <Suspense fallback={<Button disabled>Connect Wallet</Button>}>
+    <Suspense
+      fallback={
+        <Button disabled className="saved-wallet:invisible saved-wallet:transition-none">
+          Connect Wallet
+        </Button>
+      }
+    >
       <GatedConnectButton />
     </Suspense>
   );
@@ -117,7 +123,13 @@ export function SiteHeader({ isInSafe = false }: { isInSafe?: boolean }) {
   const mobileMenuId = useId();
 
   return (
-    <header className="sticky top-0 z-50 w-full border-b border-border/40 bg-background/80 px-4 py-3 backdrop-blur supports-backdrop-filter:bg-background/60 sm:px-6 lg:px-8 md:py-4">
+    <header
+      className={cn(
+        "sticky top-0 z-50 w-full border-b bg-bar/92 px-4 py-3 backdrop-blur sm:px-6 lg:px-8 md:py-4",
+        // The light grey line of the homepage hardly shows on the blue of the sea.
+        isAppPage ? "border-foreground/12" : "border-border/40",
+      )}
+    >
       <div className="mx-auto flex w-full max-w-7xl items-center justify-between">
         <div className="flex items-center gap-4">
           <Link to="/" className="flex items-center gap-2" aria-label={SITE_NAME}>

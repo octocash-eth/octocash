@@ -512,6 +512,7 @@ describe("running", () => {
   test("running: 'Consolidating $5,276.42' and 'You can leave this page. Keep Octocash open until it's done.'", () => {
     show(running());
     expect(heading()).toHaveTextContent("Consolidating $5,276.42");
+    expect(screen.getByText("Octo is carrying your tokens across.")).toBeInTheDocument();
     expect(screen.getByText("You can leave this page. Keep Octocash open until it's done.")).toBeInTheDocument();
     expect(within(region("Summary")).getByRole("heading")).toHaveTextContent("Waiting for attestation");
     // Where the summary is far down, it is on top as well. Read aloud it is only once more, in the announcement.
@@ -973,6 +974,7 @@ describe("done", () => {
     const complete = makeRun({ status: "completed", plan: PLAN.map(succeeded), results: {} });
     const { update } = show({ phase: "done", state: complete });
     expect(heading()).toHaveTextContent("Consolidation complete");
+    expect(screen.getByText("All in one place. Nice haul.")).toBeInTheDocument();
     expect(line("You used")).toBe("$5,276.42");
     expect(line("Fees and price changes")).toBe("-$6.67");
     expect(line("Network fees")).toBe("~$0.04"); // the gas that was really paid isn't saved
@@ -1498,6 +1500,7 @@ describe("payments", () => {
     state.results.pay = { ...state.results.pay, transactionHash: HASH };
     show({ phase: "done", state });
     expect(heading()).toHaveTextContent("Sent 2,000.00 USDC");
+    expect(screen.getByText("Your payment arrived.")).toBeInTheDocument();
     expect(screen.getByText("Payment complete")).toBeInTheDocument();
     expect(line("You used")).toBe("$2,006.80");
     expect(line("Stayed in 0x1234..7890")).toBe("6.75 USDC");

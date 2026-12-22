@@ -1,7 +1,8 @@
 import { TokenWorkspace } from "~/components/dashboard/token-workspace";
 import { CheckAgain } from "~/components/safes/check-again";
-import { SiteHeader } from "~/components/site";
 import { ConnectWallet } from "~/components/site/connect-wallet";
+import { SeaMain, SeaPage } from "~/components/site/sea-page";
+import { supportedChains } from "~/data/supported-chains";
 import { useSpendableAccounts } from "~/hooks/use-spendable-accounts";
 import { ACCOUNTS } from "~/lib/run-scope";
 import { generateMeta } from "~/utils/meta";
@@ -30,34 +31,41 @@ export default function Dashboard() {
   } = useSpendableAccounts();
   const isUnchecked = safeStatus === "error" && hasUncheckedSafes;
 
-  return (
-    <div className="flex flex-col min-h-svh bg-linear-to-br from-background to-accent/10">
-      <SiteHeader />
+  if (accountAddresses.length === 0) {
+    return (
+      <SeaPage isWelcome>
+        <SeaMain className="flex flex-col pb-9 pt-8 md:pt-12 md:pb-[92px]">
+          <ConnectWallet>
+            {`Octo looks through ${supportedChains.length} chains and brings everything you own into one list. You pick what to consolidate.`}
+          </ConnectWallet>
+        </SeaMain>
+      </SeaPage>
+    );
+  }
 
-      {accountAddresses.length > 0 ? (
-        <div className="flex-1 p-4">
-          {/* Always there, because screen readers ignore the first text of a new live region. */}
-          <p role="status" className="sr-only">
-            {isUnchecked && SAFES_UNCHECKED}
-          </p>
-          <div className="w-full max-w-7xl mx-auto space-y-4">
-            {isUnchecked && (
-              <CheckAgain isChecking={isCheckingSafes} onClick={checkSafesAgain}>
-                {SAFES_UNCHECKED}
-              </CheckAgain>
-            )}
-            <TokenWorkspace
-              scope={ACCOUNTS}
-              addresses={accountAddresses}
-              accounts={accounts}
-              shownAccounts={shownAccounts}
-              safeChecks={safeChecks}
-            />
-          </div>
+  return (
+    <SeaPage>
+      <SeaMain className="max-md:has-data-[slot=total-header]:pt-0">
+        <h1 className="sr-only">Dashboard</h1>
+        {/* Always there, because screen readers ignore the first text of a new live region. */}
+        <p role="status" className="sr-only">
+          {isUnchecked && SAFES_UNCHECKED}
+        </p>
+        <div className="space-y-4">
+          {isUnchecked && (
+            <CheckAgain isChecking={isCheckingSafes} onClick={checkSafesAgain} className="max-md:mt-3">
+              {SAFES_UNCHECKED}
+            </CheckAgain>
+          )}
+          <TokenWorkspace
+            scope={ACCOUNTS}
+            addresses={accountAddresses}
+            accounts={accounts}
+            shownAccounts={shownAccounts}
+            safeChecks={safeChecks}
+          />
         </div>
-      ) : (
-        <ConnectWallet>Connect your wallet to view and consolidate your tokens across multiple chains.</ConnectWallet>
-      )}
-    </div>
+      </SeaMain>
+    </SeaPage>
   );
 }

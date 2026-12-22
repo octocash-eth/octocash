@@ -203,7 +203,10 @@ async function renderLoaded(...args: Parameters<typeof renderTable>) {
 
 const total = () => {
   const label = screen.getByText(/^(Total balance|Balance in this Safe)$/);
-  return screen.queryByText(/^Loading (the|total) balance$/)?.textContent ?? label.nextElementSibling?.textContent;
+  return (
+    screen.queryByText(/^Loading (the|total) balance$/)?.textContent ??
+    label.closest("[data-slot=total-header]")?.querySelector("[data-slot=total]")?.textContent
+  );
 };
 const button = (name: string) => screen.getByRole("button", { name });
 const select = (symbol: string) => screen.getByRole("checkbox", { name: new RegExp(`^Select ${symbol} on`) });

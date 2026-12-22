@@ -3,6 +3,7 @@ import { type RefObject, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { UNKNOWN_RUN } from "~/components/history/history-card";
 import { HistoryList } from "~/components/history/history-list";
+import { seaTitle } from "~/components/site/sea-page";
 import { Button } from "~/components/ui/button";
 import {
   Dialog,
@@ -69,11 +70,7 @@ export function RunsHistory({ scope, headingLevel: Heading }: RunsHistoryProps) 
   return (
     <>
       <div className="flex items-center justify-between py-4 max-md:pt-2">
-        <Heading
-          ref={title}
-          tabIndex={-1}
-          className={cn("font-grotesque text-2xl font-semibold tracking-[0.01em] outline-none", isSafe && "leading-8")}
-        >
+        <Heading ref={title} tabIndex={-1} className={cn(seaTitle, "outline-none")}>
           History
         </Heading>
         {entries.length > 0 && (
@@ -98,7 +95,7 @@ export function RunsHistory({ scope, headingLevel: Heading }: RunsHistoryProps) 
 
 function NoHistory() {
   return (
-    <div className="rounded-lg border border-border/50 bg-card/70 px-5 py-20 text-center">
+    <div className="rounded-lg border border-border/50 bg-card px-5 py-20 text-center">
       <Inbox aria-hidden className="mx-auto mb-4 size-16 text-muted-foreground/50" />
       <p className="mb-2 text-lg font-medium">No consolidations yet</p>
       <p className="mb-6 text-sm text-muted-foreground">Run a consolidation to see it here.</p>

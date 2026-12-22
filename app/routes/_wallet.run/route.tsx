@@ -6,11 +6,12 @@ import { homeOf, usedText, useOtherRun } from "~/components/run/run-layout";
 import { RunMissing } from "~/components/run/run-missing";
 import { type PaymentActions, paymentText } from "~/components/run/run-payment";
 import { RunPaused, RunProgress } from "~/components/run/run-progress";
-import { RunResult, resultTitle } from "~/components/run/run-result";
+import { hasAllArrived, RunResult, resultTitle } from "~/components/run/run-result";
 import { RunReview } from "~/components/run/run-review";
 import { GasDepositDetails } from "~/components/run/run-steps";
+import { type OctoScene, RunTitle } from "~/components/run/run-title";
 import { RunSafeBar } from "~/components/run/safe-bar";
-import { SiteHeader } from "~/components/site";
+import { SeaMain, SeaPage } from "~/components/site/sea-page";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "~/components/ui/dialog";
 import { useFormatFiat } from "~/context/currency-provider";
@@ -84,25 +85,22 @@ export default function RunPage() {
   const wait = useSafeWait(stopped);
 
   return (
-    <div className="flex min-h-svh flex-col bg-linear-to-br from-background to-accent/10">
-      <SiteHeader isInSafe={!isLoading && isOfSafe(view, state)} />
+    <SeaPage isInSafe={!isLoading && isOfSafe(view, state)}>
       {!isLoading && view.phase !== "missing" && (
         <RunSafeBar state={state} wait={wait} request={safeRequestOf(stopped)} />
       )}
-      <main className="flex-1 px-4 pt-6 pb-24 max-md:pb-48 md:pt-8">
-        <div className="mx-auto w-full max-w-7xl">
-          {isLoading ? (
-            <p role="status" className="flex items-center justify-center gap-2 py-24 text-sm text-muted-foreground">
-              <Loader2 aria-hidden className="size-5 animate-spin" />
-              Loading…
-            </p>
-          ) : (
-            // A new page for every run, so that focus goes to its heading.
-            <Run key={id} id={id ?? ""} view={view} state={state} wait={wait} />
-          )}
-        </div>
-      </main>
-    </div>
+      <SeaMain>
+        {isLoading ? (
+          <p role="status" className="flex items-center justify-center gap-2 py-24 text-sm text-muted-foreground">
+            <Loader2 aria-hidden className="size-5 animate-spin" />
+            Loading…
+          </p>
+        ) : (
+          // A new page for every run, so that focus goes to its heading.
+          <Run key={id} id={id ?? ""} view={view} state={state} wait={wait} />
+        )}
+      </SeaMain>
+    </SeaPage>
   );
 }
 
@@ -192,7 +190,11 @@ function Run({ id, view, state, wait }: RunProps) {
     }
   }, [waitKind]);
 
-  const titled = (title: string, content: React.ReactNode, now?: string) => (
+  const titled = (
+    title: string,
+    content: React.ReactNode,
+    { now, scene }: { now?: string; scene?: OctoScene } = {},
+  ) => (
     <>
       <p aria-live="polite" data-testid="run-announcement" className="sr-only">
         {now ? `${title}. ${now}.` : title}
@@ -204,13 +206,7 @@ function Run({ id, view, state, wait }: RunProps) {
         <ChevronLeft aria-hidden className="-ml-1 size-4" />
         {home.name}
       </Link>
-      <h1
-        ref={heading}
-        tabIndex={-1}
-        className="mt-2.5 mb-6 font-grotesque text-[26px] leading-8 font-semibold outline-none max-md:mb-4 max-md:text-2xl"
-      >
-        {title}
-      </h1>
+      <RunTitle ref={heading} title={title} scene={scene} />
       {content}
       <Dialog
         open={deposits.length > 0}
@@ -266,7 +262,7 @@ function Run({ id, view, state, wait }: RunProps) {
       return titled(
         goingOn,
         <RunProgress state={state} liveProgress={view.liveProgress} isElsewhere={phase === "running-elsewhere"} />,
-        currentPhase(state),
+        { now: currentPhase(state), scene: { image: "carrying", text: "Octo is carrying your tokens across." } },
       );
     case "paused":
       return titled(
@@ -289,9 +285,13 @@ function Run({ id, view, state, wait }: RunProps) {
           payment={payment}
           wait={wait}
         />,
-        wait ? waitTitle(wait) : undefined,
+        { now: wait ? waitTitle(wait) : undefined },
       );
     case "done":
-      return titled(resultTitle(state), <RunResult state={state} />);
+      return titled(resultTitle(state), <RunResult state={state} />, {
+        scene: hasAllArrived(state)
+          ? { image: "arrived", text: isPayment ? "Your payment arrived." : "All in one place. Nice haul." }
+          : undefined,
+      });
   }
 }

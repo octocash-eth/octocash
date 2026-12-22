@@ -135,7 +135,8 @@ function WalletOptionButton({
   );
 }
 
-export function GatedConnectButton() {
+/** `isLarge`: the one thing to do on the page. */
+export function GatedConnectButton({ isLarge = false }: { isLarge?: boolean }) {
   const connectedAddresses = useConnectedAddresses();
   const { connectors, connectAsync, error, status } = useConnect();
   const [onboardingDialogOpen, setOnboardingDialogOpen] = useState(false);
@@ -316,7 +317,15 @@ export function GatedConnectButton() {
 
   return (
     <>
-      <Button onClick={handleClick} variant={hasConnectedWallets ? "outline" : "default"}>
+      <Button
+        onClick={handleClick}
+        variant={hasConnectedWallets ? "outline" : "default"}
+        className={cn(
+          !hasConnectedWallets && "saved-wallet:invisible saved-wallet:transition-none",
+          isLarge &&
+            "h-[52px] gap-2.5 px-7 text-[17px] font-semibold shadow-[4px_4px_0_0_var(--color-violet-500)] has-[>svg]:px-7 md:h-14 md:text-lg [&_svg]:size-5!",
+        )}
+      >
         {hasConnectedWallets ? (
           <>
             <div className={cn("flex -space-x-2", connectedAddresses.length > 4 && "-space-x-3")}>

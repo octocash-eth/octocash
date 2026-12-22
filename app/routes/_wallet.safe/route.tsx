@@ -6,8 +6,8 @@ import { RunsHistory } from "~/components/history/runs-history";
 import { SafeBar, type SafeOnChain } from "~/components/run/safe-bar";
 import { CheckAgain } from "~/components/safes/check-again";
 import { CANT_SIGN, CHECKING, COULDNT_CHECK } from "~/components/safes/safe-text";
-import { SiteHeader } from "~/components/site";
 import { ConnectWallet } from "~/components/site/connect-wallet";
+import { SeaMain, SeaPage } from "~/components/site/sea-page";
 import { useIsHydrated } from "~/hooks/use-is-hydrated";
 import { useSpendableAccounts } from "~/hooks/use-spendable-accounts";
 import { accountFor } from "~/lib/accounts";
@@ -54,30 +54,23 @@ export default function SafePage() {
     content = <InSafe key={scopeKey({ kind: "safe", safe })} safe={safe} tab={tab} spendable={spendable} />;
   }
 
-  return (
-    <div className="flex min-h-svh flex-col bg-linear-to-br from-background to-accent/10">
-      <SiteHeader isInSafe={safe !== null} />
-      {content}
-    </div>
-  );
+  return <SeaPage isInSafe={safe !== null}>{content}</SeaPage>;
 }
 
 function NotAdded() {
   return (
-    <main className="flex-1 px-4 pt-5 pb-24">
-      <div className="mx-auto w-full max-w-7xl">
-        <div className="rounded-[14px] border border-border bg-card px-5 py-16 text-center">
-          <h1 className="mb-1.5 text-lg leading-[26px] font-semibold">{NOT_ADDED}</h1>
-          <p className="mb-5 text-sm text-muted-foreground">Add it on the Safes page to use its money here.</p>
-          <Link
-            to="/safes"
-            className="inline-flex h-11 items-center font-medium text-pink-700 underline underline-offset-4 dark:text-pink-400"
-          >
-            Go to Safes
-          </Link>
-        </div>
+    <SeaMain>
+      <div className="rounded-[14px] border border-border bg-card px-5 py-16 text-center">
+        <h1 className="mb-1.5 text-lg leading-[26px] font-semibold">{NOT_ADDED}</h1>
+        <p className="mb-5 text-sm text-muted-foreground">Add it on the Safes page to use its money here.</p>
+        <Link
+          to="/safes"
+          className="inline-flex h-11 items-center font-medium text-pink-700 underline underline-offset-4 dark:text-pink-400"
+        >
+          Go to Safes
+        </Link>
       </div>
-    </main>
+    </SeaMain>
   );
 }
 
@@ -103,7 +96,7 @@ function InSafe({ safe, tab, spendable }: InSafeProps) {
 
   let tokens: React.ReactNode;
   if (!isConnected) {
-    tokens = <ConnectWallet>Connect a wallet that owns this Safe to use its money.</ConnectWallet>;
+    tokens = <ConnectWallet headingLevel="h2">Connect a wallet that owns this Safe to use its money.</ConnectWallet>;
   } else if (shown.kind === "safe" && networks.length > 0) {
     const isUnchecked = check !== undefined && (check.status === "unread" || check.failedChainIds.length > 0);
     tokens = (
@@ -113,7 +106,7 @@ function InSafe({ safe, tab, spendable }: InSafeProps) {
           {isUnchecked && UNCHECKED}
         </p>
         {isUnchecked && (
-          <CheckAgain isChecking={isCheckingSafes} onClick={checkSafesAgain}>
+          <CheckAgain isChecking={isCheckingSafes} onClick={checkSafesAgain} className="max-md:mt-3">
             {UNCHECKED}
           </CheckAgain>
         )}
@@ -141,18 +134,16 @@ function InSafe({ safe, tab, spendable }: InSafeProps) {
   return (
     <>
       <SafeBar address={safe} networks={networks} tab={tab} isPageTitle />
-      <main className="flex-1 px-4 pt-5 pb-24 max-md:pt-3">
-        <div className="mx-auto w-full max-w-7xl">
-          {tab === "history" ? (
-            <RunsHistory scope={scope} headingLevel="h2" />
-          ) : (
-            <>
-              <h2 className="sr-only">Tokens</h2>
-              {tokens}
-            </>
-          )}
-        </div>
-      </main>
+      <SeaMain className="max-md:has-data-[slot=total-header]:pt-0">
+        {tab === "history" ? (
+          <RunsHistory scope={scope} headingLevel="h2" />
+        ) : (
+          <>
+            <h2 className="sr-only">Tokens</h2>
+            {tokens}
+          </>
+        )}
+      </SeaMain>
     </>
   );
 }

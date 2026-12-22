@@ -23,6 +23,14 @@ export function resultTitle(state: ConsolidationState): string {
   return state.status === "completed" ? "Consolidation complete" : "Partly complete";
 }
 
+/** Whether the run did all it was for, and nothing of it was undone since. */
+export function hasAllArrived(state: ConsolidationState): boolean {
+  const outcome = runOutcome(state);
+  if (undoneOf(outcome)) return false;
+  if (state.payment) return outcome.payment?.fate === "done" && !state.payment.paidBefore;
+  return state.status === "completed" && outcome.leftovers.length === 0;
+}
+
 /** The text under the title: about what is left over, not only about what was skipped. */
 function outcomeText(state: ConsolidationState, leftovers: Leftover[]): string {
   const outcome = runOutcome(state);
@@ -151,8 +159,7 @@ export function RunResult({ state }: { state: ConsolidationState }) {
   const { leftovers } = runOutcome(state);
   const home = homeOf(state);
   const isPayment = state.payment !== undefined;
-  const isPaid = isPayment && runOutcome(state).payment?.fate === "done";
-  const hasAllArrived = isPayment ? isPaid : state.status === "completed" && leftovers.length === 0;
+  const isWhole = hasAllArrived(state);
   // A payment's own notice says where what was gathered for it is.
   const notices = leftovers
     .filter(({ kind }) => !isPayment || (kind !== "kept" && kind !== "halfway" && kind !== "unsure"))
@@ -173,7 +180,7 @@ export function RunResult({ state }: { state: ConsolidationState }) {
           tense="did"
           heading={
             <p className="mb-3 flex items-center gap-2.5 font-semibold">
-              {hasAllArrived ? (
+              {isWhole ? (
                 <CircleCheck aria-hidden className="size-5 shrink-0 text-green-700 dark:text-green-500" />
               ) : (
                 <TriangleAlert aria-hidden className="size-5 shrink-0 text-yellow-900 dark:text-yellow-500" />

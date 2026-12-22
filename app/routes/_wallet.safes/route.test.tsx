@@ -194,7 +194,7 @@ test("without a connected wallet it asks for one, like the dashboard", () => {
   wallet.connected = [];
   save(SAFE);
   show();
-  expect(screen.getByText("Connect Your Wallet")).toBeInTheDocument();
+  expect(screen.getByText("Where are your tokens hiding?")).toBeInTheDocument();
   expect(button("Connect Wallet")).toBeInTheDocument();
   expect(getSafeInfo).not.toHaveBeenCalled();
 });

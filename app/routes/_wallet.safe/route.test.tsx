@@ -161,7 +161,7 @@ test("Safe page: turquoise bar, only this Safe's tokens, no Wallets filter, no B
   );
   await waitFor(() => expect(boxes()).toHaveLength(1));
   expect(boxes()[0]).toMatch(/^Select USDC on Base/);
-  expect(screen.getByText("Balance in this Safe").nextElementSibling).toHaveTextContent("$100.00");
+  expect(screen.getByText("Balance in this Safe").closest("[data-slot=total-header]")).toHaveTextContent("$100.00");
   expect(screen.queryByRole("button", { name: /^Wallets/ })).not.toBeInTheDocument();
   expect(screen.queryByRole("heading", { name: "By wallet" })).not.toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "By chain" })).toBeInTheDocument();
@@ -215,7 +215,7 @@ test("the dashboard has no Safe tokens and no tabs; Safes can still be chosen as
   await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
   expect(boxes()).toHaveLength(1);
   expect(screen.queryByRole("tab")).not.toBeInTheDocument();
-  expect(screen.getByText("Total balance").nextElementSibling).toHaveTextContent("$100.00");
+  expect(screen.getByText("Total balance").closest("[data-slot=total-header]")).toHaveTextContent("$100.00");
   await user.click(screen.getByRole("checkbox", { name: /^Select USDC on Base/ }));
   await user.click(summary().getByRole("button", { name: /^Send to/ }));
   expect(await screen.findByText(/\(Safe\)/)).toBeInTheDocument();
@@ -228,7 +228,7 @@ test("without a wallet: History still opens, Tokens asks for one", async () => {
   expect(await screen.findByRole("heading", { name: "History" })).toBeInTheDocument();
   expect(screen.getByText("Nothing here yet")).toBeInTheDocument();
   await userEvent.click(within(screen.getByRole("region", { name: "Safe" })).getByRole("link", { name: "Tokens" }));
-  expect(await screen.findByText("Connect Your Wallet")).toBeInTheDocument();
+  expect(await screen.findByText("Where are your tokens hiding?")).toBeInTheDocument();
 });
 
 test("a Safe that no connected wallet can sign for says so", async () => {
