@@ -1,30 +1,23 @@
 import {
-  ArrowDownUp,
-  Calendar,
   CircleAlert,
   CircleCheck,
   CircleDashed,
   CircleMinus,
   CirclePause,
   Clock,
-  Coins,
-  Link,
   Loader2,
   type LucideIcon,
-  Wallet,
 } from "lucide-react";
 import { useMemo } from "react";
 import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
 import { ChainIcon } from "~/components/chain/chain-icon";
 import { TokenIcon } from "~/components/token";
 import { Button } from "~/components/ui/button";
-import { FilterDropdown, type FilterOption } from "~/components/wallet-table/filter-dropdown";
-import { Chip, ChipGroup, FiltersPanel } from "~/components/wallet-table/filters-panel";
-import { SearchField } from "~/components/wallet-table/search-field";
-import { Toolbar } from "~/components/wallet-table/toolbar";
+import type { FilterOption } from "~/components/wallet-table/filter-dropdown";
+import { ActiveFilter, Chip, ChipGroup, FiltersPanel, FiltersPopover } from "~/components/wallet-table/filters-panel";
 import { useIsMobile } from "~/hooks/use-is-mobile";
 import { type HistoryEntry, type HistoryStatus, STATUS_LABELS } from "~/lib/history-entry";
-import { type HistoryFilters, NO_FILTERS, walletOptions } from "~/lib/history-filter";
+import { type HistoryFilters, NO_FILTERS, usefulPeriods, walletOptions } from "~/lib/history-filter";
 import { getChainName, getTokenIconUrl } from "~/lib/tokens";
 import type { TokenAmount } from "~/lib/types";
 
@@ -44,7 +37,6 @@ type FilterKey = Exclude<keyof HistoryFilters, "query">;
 interface HistoryFilter {
   key: FilterKey;
   label: string;
-  icon: LucideIcon;
   options: FilterOption[];
   isSingle?: boolean;
 }
@@ -75,11 +67,13 @@ const walletOption = (address: string, heading?: string): FilterOption => ({
   ),
 });
 
+const PERIODS: Record<number, string> = { 7: "Last 7 days", 30: "Last 30 days", 365: "Last 12 months" };
+
 const KIND_LABELS: Record<HistoryEntry["kind"], string> = { consolidation: "Consolidations", payment: "Payments" };
 
 /**
- * The filters, with only the types, statuses, tokens, chains and wallets that occur. A selected one stays when its last
- * entry goes, or nothing would show why the list is empty.
+ * The filters, with only the types, statuses, tokens, chains and wallets that occur, and without a filter that has
+ * nothing to choose between. A selected one stays when its last entry goes, or nothing would show why the list is empty.
  */
 function filtersFor(entries: HistoryEntry[], filters: HistoryFilters, isSafe: boolean): HistoryFilter[] {
   const kinds = new Set<string>([...entries.map(({ kind }) => kind), ...filters.kinds]);
@@ -99,11 +93,12 @@ function filtersFor(entries: HistoryEntry[], filters: HistoryFilters, isSafe: bo
   const known = new Set([...own, ...external].map((address) => address.toLowerCase()));
   const gone = filters.wallets.filter((address) => !known.has(address.toLowerCase()));
 
+  const periods = usefulPeriods(entries, Date.now());
+
   const all: HistoryFilter[] = [
     {
       key: "kinds",
       label: "Type",
-      icon: ArrowDownUp,
       options: (Object.keys(KIND_LABELS) as HistoryEntry["kind"][])
         .filter((kind) => kinds.has(kind))
         .map((kind) => ({ value: kind, label: KIND_LABELS[kind] })),
@@ -111,7 +106,6 @@ function filtersFor(entries: HistoryEntry[], filters: HistoryFilters, isSafe: bo
     {
       key: "statuses",
       label: "Status",
-      icon: CircleCheck,
       options: (Object.keys(STATUS_ICONS) as HistoryStatus[])
         .filter((status) => statuses.has(status))
         .map((status) => {
@@ -127,7 +121,6 @@ function filtersFor(entries: HistoryEntry[], filters: HistoryFilters, isSafe: bo
     {
       key: "symbols",
       label: "Tokens",
-      icon: Coins,
       options: [...tokens].map(([symbol, token]) => ({
         value: symbol,
         label: (
@@ -149,7 +142,6 @@ function filtersFor(entries: HistoryEntry[], filters: HistoryFilters, isSafe: bo
     {
       key: "chainIds",
       label: "Chains",
-      icon: Link,
       options: [...chainIds].map((chainId) => {
         const name = getChainName(chainId);
         return {
@@ -161,7 +153,6 @@ function filtersFor(entries: HistoryEntry[], filters: HistoryFilters, isSafe: bo
     {
       key: "wallets",
       label: "Wallets",
-      icon: Wallet,
       options: [
         // First, above the headings: nobody can tell anymore whose it was.
         ...gone.map((address) => walletOption(address)),
@@ -172,17 +163,19 @@ function filtersFor(entries: HistoryEntry[], filters: HistoryFilters, isSafe: bo
     {
       key: "days",
       label: "Date",
-      icon: Calendar,
       isSingle: true,
-      options: [
-        { value: "7", label: "Last 7 days" },
-        { value: "30", label: "Last 30 days" },
-        { value: "365", label: "Last 12 months" },
-      ],
+      options: Object.entries(PERIODS)
+        .filter(([days]) => periods.includes(Number(days)) || Number(days) === filters.days)
+        .map(([value, label]) => ({ value, label })),
     },
   ];
   // The runs of a Safe all come from it.
-  return isSafe ? all.filter(({ key }) => key !== "wallets") : all;
+  return all.filter(
+    ({ key, options }) =>
+      !(isSafe && key === "wallets") &&
+      // One period already chooses between some and all of them.
+      (options.length > (key === "days" ? 0 : 1) || selectedIn(filters, key).length > 0),
+  );
 }
 
 const selectedIn = (filters: HistoryFilters, key: FilterKey): string[] =>
@@ -195,87 +188,112 @@ function withSelected(filters: HistoryFilters, key: FilterKey, values: string[])
 }
 
 /** Whether a search or filter can hide something. */
-export const hasFilters = (filters: HistoryFilters): boolean => filters.query.trim() !== "" || activeCount(filters) > 0;
-
-const activeCount = (filters: HistoryFilters): number =>
-  (Object.keys(filters) as (keyof HistoryFilters)[]).reduce(
-    (total, key) => (key === "query" ? total : total + selectedIn(filters, key).length),
-    0,
+export const hasFilters = (filters: HistoryFilters): boolean =>
+  filters.query.trim() !== "" ||
+  (Object.keys(filters) as (keyof HistoryFilters)[]).some(
+    (key) => key !== "query" && selectedIn(filters, key).length > 0,
   );
 
-interface HistoryToolbarProps {
+interface ToolsProps {
   entries: HistoryEntry[];
   filters: HistoryFilters;
   onChange: (filters: HistoryFilters) => void;
-  /** How many entries are left. */
-  shownCount: number;
   /** The runs of one Safe. */
-  isSafe?: boolean;
+  isSafe: boolean;
 }
 
-/** Search and filters. On mobile the filters share one panel. */
-export function HistoryToolbar({ entries, filters, onChange, shownCount, isSafe = false }: HistoryToolbarProps) {
+function toggled(filters: HistoryFilters, { key, isSingle }: HistoryFilter, value: string): HistoryFilters {
+  const selected = selectedIn(filters, key);
+  const without = selected.filter((other) => other !== value);
+  const isSelected = without.length < selected.length;
+  return withSelected(filters, key, isSelected ? without : isSingle ? [value] : [...selected, value]);
+}
+
+const activeIn = (configs: HistoryFilter[], filters: HistoryFilters) =>
+  configs.flatMap((config) => {
+    const selected = selectedIn(filters, config.key);
+    return config.options.filter(({ value }) => selected.includes(value)).map((option) => ({ config, option }));
+  });
+
+/** One button with all filters. */
+export function HistoryFiltersButton({
+  entries,
+  filters,
+  onChange,
+  isSafe,
+  shownCount,
+}: ToolsProps & { shownCount: number }) {
   const isMobile = useIsMobile();
   const configs = useMemo(() => filtersFor(entries, filters, isSafe), [entries, filters, isSafe]);
-  const isActive = hasFilters(filters);
-  const clear = () => onChange(NO_FILTERS);
-  const toggle = ({ key, isSingle }: HistoryFilter, value: string) => {
-    const selected = selectedIn(filters, key);
-    const without = selected.filter((other) => other !== value);
-    const isSelected = without.length < selected.length;
-    onChange(withSelected(filters, key, isSelected ? without : isSingle ? [value] : [...selected, value]));
-  };
-
+  if (configs.length === 0) return null;
+  const activeCount = activeIn(configs, filters).length;
+  const groups = configs.map((config) => (
+    <ChipGroup key={config.key} label={config.label}>
+      {config.options.map(({ value, label, heading }) => (
+        <ChipOption key={value} heading={heading}>
+          <Chip
+            pressed={selectedIn(filters, config.key).includes(value)}
+            onClick={() => onChange(toggled(filters, config, value))}
+          >
+            {label}
+          </Chip>
+        </ChipOption>
+      ))}
+    </ChipGroup>
+  ));
+  if (!isMobile) return <FiltersPopover activeCount={activeCount}>{groups}</FiltersPopover>;
   return (
-    <Toolbar>
-      <SearchField
-        label="Search history"
-        placeholder={isMobile ? "Search history" : "Search token, chain, address or transaction"}
-        value={filters.query}
-        onChange={(query) => onChange({ ...filters, query })}
-      />
-      {isMobile ? (
-        <FiltersPanel
-          activeCount={activeCount(filters)}
-          canClear={isActive}
-          onClear={clear}
-          showLabel={`Show ${shownCount} ${shownCount === 1 ? "result" : "results"}`}
+    <FiltersPanel
+      isIcon
+      activeCount={activeCount}
+      canClear={hasFilters(filters)}
+      onClear={() => onChange(NO_FILTERS)}
+      showLabel={`Show ${shownCount} ${shownCount === 1 ? "result" : "results"}`}
+    >
+      {groups}
+    </FiltersPanel>
+  );
+}
+
+/** The filters that are on, each with a way to take it off. Nothing when there are none. */
+export function ActiveFilters({
+  entries,
+  filters,
+  onChange,
+  isSafe,
+  onRemoved,
+}: ToolsProps & {
+  /** The button that had the focus went away with what it removed. */
+  onRemoved: () => void;
+}) {
+  const configs = useMemo(() => filtersFor(entries, filters, isSafe), [entries, filters, isSafe]);
+  const active = activeIn(configs, filters);
+  if (active.length === 0) return null;
+  return (
+    <div className="mb-5 flex flex-wrap items-center gap-2 max-md:mb-4">
+      {active.map(({ config, option }) => (
+        <ActiveFilter
+          key={`${config.key}:${option.value}`}
+          onRemove={() => {
+            onChange(toggled(filters, config, option.value));
+            onRemoved();
+          }}
         >
-          {configs.map((config) => (
-            <ChipGroup key={config.key} label={config.label}>
-              {config.options.map(({ value, label, heading }) => (
-                <ChipOption key={value} heading={heading}>
-                  <Chip pressed={selectedIn(filters, config.key).includes(value)} onClick={() => toggle(config, value)}>
-                    {label}
-                  </Chip>
-                </ChipOption>
-              ))}
-            </ChipGroup>
-          ))}
-        </FiltersPanel>
-      ) : (
-        <>
-          {configs.map((config) => (
-            <FilterDropdown
-              key={config.key}
-              icon={config.icon}
-              label={config.label}
-              options={config.options}
-              isSingle={config.isSingle}
-              selectedValues={selectedIn(filters, config.key)}
-              onToggle={(value) => toggle(config, value)}
-              onClear={() => onChange(withSelected(filters, config.key, []))}
-              emptyMessage="Nothing to choose"
-            />
-          ))}
-          {isActive && (
-            <Button variant="ghost" size="sm" onClick={clear} className="text-xs text-pink-700 dark:text-pink-400">
-              Clear all
-            </Button>
-          )}
-        </>
-      )}
-    </Toolbar>
+          {option.label}
+        </ActiveFilter>
+      ))}
+      <Button
+        variant="ghost"
+        size="sm"
+        onClick={() => {
+          onChange({ ...NO_FILTERS, query: filters.query });
+          onRemoved();
+        }}
+        className="px-1 text-pink-700 max-md:h-10 dark:text-pink-400"
+      >
+        Clear all
+      </Button>
+    </div>
   );
 }
 

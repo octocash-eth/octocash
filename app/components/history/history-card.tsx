@@ -140,9 +140,12 @@ export function HistoryCard({ entry, safe, isOpen, onToggle, onDelete, onDeleted
       <div className="relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-5 px-4 py-3.5 lg:grid-cols-[minmax(0,1.15fr)_auto_minmax(0,1fr)_190px_auto] lg:py-4 lg:pr-5 lg:pl-5">
         <div className="flex min-w-0 items-center gap-4 max-lg:col-span-2 max-lg:row-start-2 max-lg:mt-2 lg:row-span-2">
           {sources.length > 0 && (
-            <span aria-hidden className="flex shrink-0 -space-x-2">
-              {sources.slice(0, SHOWN_ICONS).map((token) => (
-                <TokenOnChain key={getTokenId(token)} token={token} />
+            // The left one on top: the chain is in the bottom right corner, where the next one would cover it.
+            <span aria-hidden className="isolate flex shrink-0 -space-x-2">
+              {sources.slice(0, SHOWN_ICONS).map((token, index) => (
+                <span key={getTokenId(token)} className="relative" style={{ zIndex: SHOWN_ICONS - index }}>
+                  <TokenOnChain token={token} />
+                </span>
               ))}
             </span>
           )}

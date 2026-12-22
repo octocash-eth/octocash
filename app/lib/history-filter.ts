@@ -162,6 +162,11 @@ export function filterHistory(entries: HistoryEntry[], filters: HistoryFilters, 
   });
 }
 
+/** The periods that leave out some entry. */
+export function usefulPeriods(entries: HistoryEntry[], now: number): number[] {
+  return [7, 30, 365].filter((days) => entries.some(({ finishedAt }) => finishedAt < now - days * DAY_MS));
+}
+
 const newestFirst = (a: HistoryEntry, b: HistoryEntry) => b.finishedAt - a.finishedAt;
 
 /**

@@ -7,8 +7,6 @@ import {
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
 import { ToolbarButton } from "./toolbar";
@@ -29,8 +27,6 @@ interface FilterDropdownProps {
   onToggle: (value: string) => void;
   onClear: () => void;
   emptyMessage: string;
-  /** One option at a time: `onToggle` then replaces what was selected. */
-  isSingle?: boolean;
 }
 
 /** How many filter values are active; nothing when there are none. */
@@ -54,25 +50,18 @@ export function FilterDropdown({
   onToggle,
   onClear,
   emptyMessage,
-  isSingle = false,
 }: FilterDropdownProps) {
   const selectedCount = selectedValues.length;
   const items = options.map(({ value, label, heading }) => (
     <Fragment key={value}>
       {heading && <DropdownMenuLabel className="text-xs text-muted-foreground">{heading}</DropdownMenuLabel>}
-      {isSingle ? (
-        <DropdownMenuRadioItem value={value} onSelect={(event) => event.preventDefault()}>
-          {label}
-        </DropdownMenuRadioItem>
-      ) : (
-        <DropdownMenuCheckboxItem
-          checked={selectedValues.includes(value)}
-          onCheckedChange={() => onToggle(value)}
-          onSelect={(event) => event.preventDefault()}
-        >
-          {label}
-        </DropdownMenuCheckboxItem>
-      )}
+      <DropdownMenuCheckboxItem
+        checked={selectedValues.includes(value)}
+        onCheckedChange={() => onToggle(value)}
+        onSelect={(event) => event.preventDefault()}
+      >
+        {label}
+      </DropdownMenuCheckboxItem>
     </Fragment>
   ));
 
@@ -83,17 +72,7 @@ export function FilterDropdown({
       </DropdownMenuTrigger>
       {/* It opens while its button may still move. */}
       <DropdownMenuContent align="start" updatePositionStrategy="always" className="w-56">
-        {options.length > 0 ? (
-          isSingle ? (
-            <DropdownMenuRadioGroup value={selectedValues[0] ?? ""} onValueChange={onToggle}>
-              {items}
-            </DropdownMenuRadioGroup>
-          ) : (
-            items
-          )
-        ) : (
-          <div className="px-2 py-1.5 text-sm text-muted-foreground">{emptyMessage}</div>
-        )}
+        {options.length > 0 ? items : <div className="px-2 py-1.5 text-sm text-muted-foreground">{emptyMessage}</div>}
         <Button
           disabled={selectedCount === 0}
           variant="ghost"

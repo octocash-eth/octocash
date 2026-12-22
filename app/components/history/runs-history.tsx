@@ -3,6 +3,8 @@ import { type RefObject, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { UNKNOWN_RUN } from "~/components/history/history-card";
 import { HistoryList } from "~/components/history/history-list";
+import { HistorySearch } from "~/components/history/history-search";
+import { ActiveFilters, HistoryFiltersButton, hasFilters } from "~/components/history/history-toolbar";
 import { seaTitle } from "~/components/site/sea-page";
 import { Button } from "~/components/ui/button";
 import {
@@ -25,6 +27,7 @@ import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
 import { useHistoryEntries } from "~/hooks/use-history-entries";
 import { useLookedUpEntries } from "~/hooks/use-looked-up";
 import type { HistoryEntry } from "~/lib/history-entry";
+import { filterHistory, NO_FILTERS } from "~/lib/history-filter";
 import { currentRunLock } from "~/lib/run-lock";
 import { type RunScope, runScope, scopeKey } from "~/lib/run-scope";
 import { safeTodos } from "~/lib/safe-todo";
@@ -46,7 +49,7 @@ function isOwn(state: ConsolidationState, scope: RunScope): boolean {
 }
 
 interface RunsHistoryProps {
-  /** The main History has the runs of the accounts; a Safe only its own. */
+  /** The main History has the runs of the accounts, and with Safes off those of Safes too; a Safe only its own. */
   scope: RunScope;
   /** "h1" on the History page, "h2" under the bar of a Safe. */
   headingLevel: "h1" | "h2";
@@ -75,26 +78,68 @@ export function RunsHistory({ scope, headingLevel: Heading }: RunsHistoryProps) 
   const requests = [...safeTodos(entries).values()].map(({ request }) => request);
   const request = requests.includes("waits") ? "waits" : requests.includes("maybe") ? "maybe" : null;
   const isSafe = scope.kind === "safe";
+  const [filters, setFilters] = useState(NO_FILTERS);
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const shown = useMemo(() => filterHistory(entries, filters, Date.now()), [entries, filters]);
+  // What hides something is never hidden itself.
+  const canFilter = entries.length > 1 || hasFilters(filters);
 
   return (
     <>
       <div className="flex items-center justify-between py-4 max-md:pt-2">
-        <Heading ref={title} tabIndex={-1} className={cn(seaTitle, "outline-none")}>
+        <Heading
+          ref={title}
+          tabIndex={-1}
+          // The open search is over it on mobile.
+          className={cn(seaTitle, "outline-none", canFilter && isSearchOpen && "max-md:opacity-0")}
+        >
           History
         </Heading>
         {entries.length > 0 && (
-          <HistoryMenu
-            entries={entries}
-            activeId={activeId}
-            clearAll={(keepIds) => clearAll([...keepIds, ...otherIds])}
-            title={title}
-            isSafe={isSafe}
-            request={request}
-          />
+          <div className="flex items-center gap-2">
+            {canFilter && (
+              <>
+                <HistorySearch
+                  query={filters.query}
+                  onChange={(query) => setFilters({ ...filters, query })}
+                  isOpen={isSearchOpen}
+                  onOpenChange={setIsSearchOpen}
+                />
+                <HistoryFiltersButton
+                  entries={entries}
+                  filters={filters}
+                  onChange={setFilters}
+                  isSafe={isSafe}
+                  shownCount={shown.length}
+                />
+              </>
+            )}
+            <HistoryMenu
+              entries={entries}
+              activeId={activeId}
+              clearAll={(keepIds) => clearAll([...keepIds, ...otherIds])}
+              title={title}
+              isSafe={isSafe}
+              request={request}
+            />
+          </div>
         )}
       </div>
+      <ActiveFilters
+        entries={entries}
+        filters={filters}
+        onChange={setFilters}
+        isSafe={isSafe}
+        onRemoved={() => title.current?.focus({ preventScroll: true })}
+      />
       <HistoryList
         entries={entries}
+        shown={shown}
+        filters={filters}
+        onClearFilters={() => {
+          setFilters(NO_FILTERS);
+          setIsSearchOpen(false);
+        }}
         safe={isSafe ? scope.safe : undefined}
         emptyState={isSafe ? <NoSafeHistory /> : <NoHistory />}
       />

@@ -96,7 +96,18 @@ function show(...records: ConsolidationState[]) {
 const cards = () => screen.queryAllByRole("article");
 const toggleOf = (card: HTMLElement) => within(card).getByRole("button", { name: /^Details/ });
 const stepsIn = (card: HTMLElement) => within(card).findByRole("region", { name: "Steps" });
+const openSearch = (user: ReturnType<typeof userEvent.setup>) =>
+  user.click(screen.getByRole("button", { name: "Search" }));
 const search = () => screen.getByRole("textbox", { name: "Search history" });
+/** The open panel with all filters. */
+const filtersPanel = () => within(screen.getByRole("dialog", { name: "Filters" }));
+const openFilters = (user: ReturnType<typeof userEvent.setup>) =>
+  user.click(screen.getByRole("button", { name: /^Filters/ }));
+const filterGroup = (name: string) => within(filtersPanel().getByRole("group", { name }));
+const optionsOf = (name: string) =>
+  filterGroup(name)
+    .getAllByRole("button")
+    .map((option) => option.textContent);
 const storedIds = () => Object.keys(getSnapshot()).sort();
 
 const looks = vi.hoisted(() => ({ asked: [] as string[], answer: { kind: "checking" } as StepAnswer }));
@@ -219,6 +230,7 @@ describe("damaged records", () => {
     const user = userEvent.setup();
     render(page());
     expect(cards()).toHaveLength(2);
+    await openSearch(user);
     await user.type(search(), "consolidation");
     expect(cards()).toHaveLength(2);
     for (const card of cards()) await user.click(toggleOf(card));
@@ -318,6 +330,13 @@ describe("list", () => {
     expect(within(cards()[0]).getByRole("link", { name: "Resume" })).toBeInTheDocument();
   });
 
+  test("a run that is only paused is with the rest, and can still go on", () => {
+    show(consolidation({ id: "a" }), paused("b"));
+    const headings = screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent);
+    expect(headings).toEqual(["December 2026"]);
+    expect(screen.getByRole("link", { name: "Resume" })).toHaveAttribute("href", "/run?id=b");
+  });
+
   test("10 entries per page; attention isn't split over pages", async () => {
     const { user } = show(...Array.from({ length: 11 }, (_, i) => toClaim(`paused-${i}`)), ...finishedRuns(12));
     expect(cards()).toHaveLength(21);
@@ -328,14 +347,15 @@ describe("list", () => {
   });
 
   test("a search or a filter goes back to the first page", async () => {
-    const { user } = show(...finishedRuns(25));
+    const { user } = show(...finishedRuns(25), paused("p"));
     await user.click(screen.getByRole("button", { name: "Go to last page" }));
     expect(screen.getByText("Page 3 of 3")).toBeInTheDocument();
+    await openSearch(user);
     await user.type(search(), "usdt");
     expect(screen.getByText("Page 1 of 3")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Go to last page" }));
-    await user.click(screen.getByRole("button", { name: "Type" }));
-    await user.click(await screen.findByRole("menuitemcheckbox", { name: "Consolidations" }));
+    await openFilters(user);
+    await user.click(filterGroup("Status").getByRole("button", { name: "Completed" }));
     expect(screen.getByText("Page 1 of 3")).toBeInTheDocument();
   });
 
@@ -585,6 +605,7 @@ describe("search and filters", () => {
 
   test("searches, and says how many are left", async () => {
     const { user } = show(...records());
+    await openSearch(user);
     await user.type(search(), "external");
     expect(cards()).toHaveLength(2);
     expect(screen.getByRole("status")).toHaveTextContent("2 of 3 results");
@@ -594,72 +615,106 @@ describe("search and filters", () => {
 
   test("no match: 'Nothing matches' and Clear filters", async () => {
     const { user } = show(...records());
+    await openSearch(user);
     await user.type(search(), "zzz");
     expect(screen.getByText("Nothing matches")).toBeInTheDocument();
     expect(cards()).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(cards()).toHaveLength(3);
-    expect(search()).toHaveValue("");
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   });
 
-  test("types, statuses, tokens and chains offer what occurs, and only that", async () => {
+  test("one Filters button: types, statuses, tokens and chains offer what occurs, and only that", async () => {
     const { user } = show(...records());
-    await user.click(screen.getByRole("button", { name: "Status" }));
-    const expectOptions = async (...names: string[]) => {
-      await screen.findByRole("menu");
-      expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(names.length);
-      for (const name of names) expect(screen.getByRole("menuitemcheckbox", { name })).toBeInTheDocument();
-    };
-    await expectOptions("Completed", "Not sent");
-    await user.click(screen.getByRole("menuitemcheckbox", { name: "Not sent" }));
-    expect(cards()).toHaveLength(0); // the open menu hides the page from screen readers
-    await user.keyboard("{Escape}");
+    await openFilters(user);
+    expect(optionsOf("Type")).toEqual(["Consolidations", "Payments"]);
+    expect(optionsOf("Status")).toEqual(["Completed", "Not sent"]);
+    expect(optionsOf("Chains")).toHaveLength(4);
+    for (const name of ["Arbitrum One", "Base", "OP Mainnet", "Polygon"])
+      expect(filterGroup("Chains").getByRole("button", { name })).toBeInTheDocument();
+    await user.click(filterGroup("Status").getByRole("button", { name: "Not sent" }));
     expect(cards()).toHaveLength(1);
-    await user.click(screen.getByRole("button", { name: "Clear all" }));
-    await user.click(screen.getByRole("button", { name: "Chains" }));
-    await expectOptions("Arbitrum One", "OP Mainnet", "Polygon", "Base");
+    expect(filterGroup("Status").getByRole("button", { name: "Not sent" })).toHaveAttribute("aria-pressed", "true");
     await user.keyboard("{Escape}");
-    await user.click(screen.getByRole("button", { name: "Type" }));
-    await expectOptions("Consolidations", "Payments");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Filters, 1 on" })).toBeInTheDocument();
   });
 
-  test.each([
-    ["Consolidations", consolidation()],
-    ["Payments", payment()],
-  ])("with only one type: %s", async (name, record) => {
-    const { user } = show(record);
-    await user.click(screen.getByRole("button", { name: "Type" }));
-    const options = await screen.findAllByRole("menuitemcheckbox");
-    expect(options.map((option) => option.textContent)).toEqual([name]);
+  test("what is on shows beside the count, and goes one by one or all at once", async () => {
+    const { user } = show(...records());
+    await openFilters(user);
+    await user.click(filterGroup("Type").getByRole("button", { name: "Payments" }));
+    await user.click(filterGroup("Status").getByRole("button", { name: "Completed" }));
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 3 results");
+    await user.click(screen.getByRole("button", { name: /^Remove filter: ?Completed$/ }));
+    expect(cards()).toHaveLength(2);
+    // Not lost with the button.
+    expect(document.body).not.toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "Clear all" }));
+    expect(cards()).toHaveLength(3);
+    expect(screen.queryByRole("button", { name: /^Remove filter/ })).not.toBeInTheDocument();
+  });
+
+  test("a filter with nothing to choose between isn't there", async () => {
+    const at = (updatedAt: number, id: string) => consolidation({ id, updatedAt });
+    const now = Date.now();
+    const { user } = show(at(now, "a"), at(now - 10 * 24 * 60 * 60 * 1000, "b"));
+    await openFilters(user);
+    expect(filtersPanel().queryByRole("group", { name: "Type" })).not.toBeInTheDocument();
+    expect(filtersPanel().queryByRole("group", { name: "Status" })).not.toBeInTheDocument();
+    // Both are of the last 30 days.
+    expect(optionsOf("Date")).toEqual(["Last 7 days"]);
+  });
+
+  test("the search opens from its button, and closes when it is left empty", async () => {
+    const { user } = show(...records());
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    const button = screen.getByRole("button", { name: "Search" });
+    await user.click(button);
+    expect(search()).toHaveFocus();
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    await user.click(button);
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+
+    await user.click(button);
+    await user.type(search(), "external");
+    expect(cards()).toHaveLength(2);
+    // What hides something stays on screen.
+    await user.click(document.body);
+    expect(search()).toHaveValue("external");
+    await user.click(button);
+    expect(search()).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(cards()).toHaveLength(3);
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(button).toHaveFocus();
+  });
+
+  test("one run has nothing to search or filter", () => {
+    show(consolidation());
+    expect(screen.queryByRole("button", { name: "Search" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Filters/ })).not.toBeInTheDocument();
   });
 
   test("a selected value stays among the options when its last entry goes", async () => {
     const { user } = show(consolidation({ id: "a" }), payment());
-    for (const [filter, option] of [
-      ["Type", "Payments"],
-      ["Wallets", /0x9E21/],
-    ] as const) {
-      await user.click(screen.getByRole("button", { name: filter }));
-      await user.click(await screen.findByRole("menuitemcheckbox", { name: option }));
-      await user.keyboard("{Escape}");
-    }
+    await openFilters(user);
+    await user.click(filterGroup("Type").getByRole("button", { name: "Payments" }));
+    await user.click(filterGroup("Wallets").getByRole("button", { name: /0x9E21/ }));
     const other = consolidation({ id: "a", sourceTokens: [usdt(1)], plan: toBase("x", usdt(1), 1) });
-    const change = (records: Record<string, ConsolidationState>) =>
-      act(() => {
-        localStorage.setItem(KEY, stringify(records));
-        window.dispatchEvent(new StorageEvent("storage", { key: KEY }));
-      });
-    change({ a: other });
+    act(() => {
+      localStorage.setItem(KEY, stringify({ a: other }));
+      window.dispatchEvent(new StorageEvent("storage", { key: KEY }));
+    });
     expect(screen.getByText("Nothing matches")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Type 1" }));
-    expect(await screen.findByRole("menuitemcheckbox", { name: "Payments" })).toBeChecked();
-    await user.keyboard("{Escape}");
-    await user.click(screen.getByRole("button", { name: "Wallets 1" }));
-    expect(await screen.findByRole("menuitemcheckbox", { name: /0x9E21/ })).toBeChecked();
+    expect(filterGroup("Type").getByRole("button", { name: "Payments" })).toHaveAttribute("aria-pressed", "true");
+    const wallet = filterGroup("Wallets").getByRole("button", { name: /0x9E21/ });
+    expect(wallet).toHaveAttribute("aria-pressed", "true");
     // Whose it was isn't known anymore.
-    expect(screen.getByRole("menu")).not.toHaveTextContent("External");
-    await user.click(screen.getByRole("menuitemcheckbox", { name: /0x9E21/ }));
-    expect(screen.queryByRole("menuitemcheckbox", { name: /0x9E21/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Filters" })).not.toHaveTextContent("External");
+    await user.click(wallet);
+    expect(filtersPanel().queryByRole("button", { name: /0x9E21/ })).not.toBeInTheDocument();
   });
 
   test("a selected status, token and chain stay too", async () => {
@@ -673,45 +728,44 @@ describe("search and filters", () => {
       ["Tokens", "EURX"],
       ["Chains", "Polygon"],
     ];
-    for (const [filter, name] of chosen) {
-      await user.click(screen.getByRole("button", { name: filter }));
-      await user.click(await screen.findByRole("menuitemcheckbox", { name }));
-      await user.keyboard("{Escape}");
-    }
+    await openFilters(user);
+    for (const [filter, name] of chosen) await user.click(filterGroup(filter).getByRole("button", { name }));
+    await user.keyboard("{Escape}");
     await user.click(toggleOf(cards()[0]));
     await user.click(await screen.findByRole("button", { name: "Delete" }));
     await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
     expect(await screen.findByText("Nothing matches")).toBeInTheDocument();
-    for (const [filter, name] of chosen) {
-      await user.click(screen.getByRole("button", { name: `${filter} 1` }));
-      expect(await screen.findByRole("menuitemcheckbox", { name })).toBeChecked();
-      await user.keyboard("{Escape}");
-    }
+    for (const [, name] of chosen)
+      expect(screen.getByRole("button", { name: new RegExp(`^Remove filter: ?${name}$`) })).toBeInTheDocument();
+    await openFilters(user);
+    for (const [filter, name] of chosen)
+      expect(filterGroup(filter).getByRole("button", { name })).toHaveAttribute("aria-pressed", "true");
   });
 
   test("the wallets are yours or external", async () => {
     const { user } = show(...records());
-    await user.click(screen.getByRole("button", { name: "Wallets" }));
-    const menu = await screen.findByRole("menu");
-    expect(menu).toHaveTextContent(/Your wallets.*0x7A3f\.\.C8E2.*0x1d94\.\.4Ba6.*External wallets.*0x9E21\.\.b7D4/);
+    await openFilters(user);
+    expect(filtersPanel().getByRole("group", { name: "Wallets" })).toHaveTextContent(
+      /Your wallets.*0x7A3f\.\.C8E2.*0x1d94\.\.4Ba6.*External wallets.*0x9E21\.\.b7D4/,
+    );
   });
 
   test("a paid payment with a skipped step is under Completed", async () => {
     const { user } = show(paidWithSkip(), consolidation({ id: "p", status: "partial" }));
-    await user.click(screen.getByRole("button", { name: "Status" }));
-    await user.click(await screen.findByRole("menuitemcheckbox", { name: "Completed" }));
-    await user.keyboard("{Escape}");
+    await openFilters(user);
+    await user.click(filterGroup("Status").getByRole("button", { name: "Completed" }));
     expect(cards()).toHaveLength(1);
     expect(within(cards()[0]).getByText("Payment")).toBeInTheDocument();
   });
 
   test("one period at a time", async () => {
     const { user } = show(...records(), consolidation({ id: "old", updatedAt: new Date(2020, 1, 1).getTime() }));
-    await user.click(screen.getByRole("button", { name: "Date" }));
-    await user.click(await screen.findByRole("menuitemradio", { name: "Last 7 days" }));
-    await user.click(screen.getByRole("menuitemradio", { name: "Last 12 months" }));
-    expect(screen.getByRole("menuitemradio", { name: "Last 7 days" })).not.toBeChecked();
-    expect(screen.getByRole("menuitemradio", { name: "Last 12 months" })).toBeChecked();
+    await openFilters(user);
+    const period = (name: string) => filterGroup("Date").getByRole("button", { name });
+    await user.click(period("Last 7 days"));
+    await user.click(period("Last 12 months"));
+    expect(period("Last 7 days")).toHaveAttribute("aria-pressed", "false");
+    expect(period("Last 12 months")).toHaveAttribute("aria-pressed", "true");
   });
 
   test("mobile: one Filters button with the number of active filters", async () => {
@@ -724,7 +778,7 @@ describe("search and filters", () => {
     await user.click(panel.getByRole("button", { name: "Completed" }));
     expect(panel.getByRole("button", { name: "Payments" })).toHaveAttribute("aria-pressed", "true");
     await user.click(panel.getByRole("button", { name: "Show 1 result" }));
-    expect(screen.getByRole("button", { name: "Filters 2" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Filters, 2 on" })).toBeInTheDocument();
     expect(cards()).toHaveLength(1);
   });
 
@@ -809,12 +863,12 @@ describe("runs that wait in a Safe", () => {
     expect(within(list).getByRole("link", { name: "Continue" })).toHaveAttribute("href", "/run?id=ready");
     expect(getSafeTx).toHaveBeenCalledTimes(2);
 
+    await openSearch(user);
     await user.type(search(), "ready to continue");
     expect(cards()).toHaveLength(1);
     await user.clear(search());
-    await user.click(screen.getByRole("button", { name: "Status" }));
-    await user.click(await screen.findByRole("menuitemcheckbox", { name: "Waiting for signatures" }));
-    await user.keyboard("{Escape}");
+    await openFilters(user);
+    await user.click(filterGroup("Status").getByRole("button", { name: "Waiting for signatures" }));
     expect(cards()).toHaveLength(1);
   });
 

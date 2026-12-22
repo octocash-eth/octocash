@@ -1,12 +1,11 @@
-import { type ReactNode, type Ref, useId, useMemo, useRef, useState } from "react";
+import { type ReactNode, type Ref, useId, useRef, useState } from "react";
 import { Button } from "~/components/ui/button";
 import { Pagination } from "~/components/ui/pagination";
 import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
 import type { HistoryEntry } from "~/lib/history-entry";
-import { countLine, filterHistory, groupHistory, type HistoryFilters, NO_FILTERS } from "~/lib/history-filter";
+import { countLine, groupHistory, type HistoryFilters } from "~/lib/history-filter";
 import { EntryBoundary } from "./entry-boundary";
 import { BrokenCard, HistoryCard } from "./history-card";
-import { HistoryToolbar } from "./history-toolbar";
 
 const PAGE_SIZE = 10;
 
@@ -14,18 +13,26 @@ interface HistoryListProps {
   entries: HistoryEntry[];
   /** The Safe whose runs these are: its address is "This Safe", and there are no wallets to filter by. */
   safe?: string;
-  /** Shown when there are no entries at all, instead of the search and filters. */
+  /** Shown when there are no entries at all, instead of the list. */
   emptyState: ReactNode;
+  /** The entries that the search and filters leave. */
+  shown: HistoryEntry[];
+  filters: HistoryFilters;
+  onClearFilters: () => void;
 }
 
-/** Saved runs with their search, filters, groups and pages. */
-export function HistoryList({ entries, safe, emptyState }: HistoryListProps) {
+/** Saved runs in groups and pages. */
+export function HistoryList({ entries, safe, emptyState, shown, filters, onClearFilters }: HistoryListProps) {
   const { removeConsolidation } = useConsolidationRecords();
-  const [filters, setFilters] = useState(NO_FILTERS);
   const [pageIndex, setPageIndex] = useState(0);
+  // Another search or filter starts on the first page.
+  const [pagedFilters, setPagedFilters] = useState(filters);
+  if (pagedFilters !== filters) {
+    setPagedFilters(filters);
+    setPageIndex(0);
+  }
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(new Set());
   const list = useRef<HTMLDivElement>(null);
-  const shown = useMemo(() => filterHistory(entries, filters, Date.now()), [entries, filters]);
 
   if (entries.length === 0) return <Runs ref={list}>{emptyState}</Runs>;
 
@@ -36,10 +43,6 @@ export function HistoryList({ entries, safe, emptyState }: HistoryListProps) {
   const page = Math.min(pageIndex, pageCount - 1);
   const onPage = groupHistory(finished.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)).months;
 
-  const changeFilters = (next: HistoryFilters) => {
-    setFilters(next);
-    setPageIndex(0);
-  };
   const toggle = (id: string) => {
     const next = new Set(openIds);
     if (!next.delete(id)) next.add(id);
@@ -65,14 +68,8 @@ export function HistoryList({ entries, safe, emptyState }: HistoryListProps) {
 
   return (
     <>
-      <HistoryToolbar
-        entries={entries}
-        isSafe={safe !== undefined}
-        filters={filters}
-        onChange={changeFilters}
-        shownCount={shown.length}
-      />
-      <p role="status" className="mt-3 mb-5 text-sm text-muted-foreground max-md:mb-4">
+      {/* For screen readers: the list changes while a person types. */}
+      <p role="status" className="sr-only">
         {countLine(entries, shown)}
       </p>
       <Runs ref={list}>
@@ -80,7 +77,7 @@ export function HistoryList({ entries, safe, emptyState }: HistoryListProps) {
           <div className="rounded-xl border border-border bg-card px-5 py-16 text-center">
             <p className="mb-1.5 text-lg font-semibold">Nothing matches</p>
             <p className="mb-5 text-sm text-muted-foreground">Try another token, chain, address or transaction.</p>
-            <Button onClick={() => changeFilters(NO_FILTERS)} className="max-md:h-11">
+            <Button onClick={onClearFilters} className="max-md:h-11">
               Clear filters
             </Button>
           </div>
