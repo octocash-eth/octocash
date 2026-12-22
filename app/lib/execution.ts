@@ -32,7 +32,25 @@ import {
   simulateSwapDelivery,
   sumTransfersToWallet,
 } from "./delora";
-import { createTransactionError, PaymentUncertainError, RunNotSavedError, SendUncertainError } from "./errors";
+import {
+  alsoSentFor,
+  closeStepSends,
+  goOnIncomplete,
+  hasOtherOwners,
+  importOldSends,
+  pruneOldSends,
+  spends,
+} from "./earlier-sends";
+import {
+  createTransactionError,
+  EarlierSendLandedError,
+  isQuestion,
+  NonceIgnoredError,
+  PaymentUncertainError,
+  RunNotSavedError,
+  SendUncertainError,
+} from "./errors";
+import { assertBlockFinal, NotFinalError, whenFinal } from "./finality";
 import { getNativeBalance } from "./gas";
 import {
   estimateChainGasCosts,
@@ -49,6 +67,26 @@ import {
   retrieveOmnibridgeClaims,
   waitForOmnibridgeDelivery,
 } from "./omnibridge";
+import {
+  acceptSends,
+  allSends,
+  blocksOf,
+  forgetSends,
+  type GoOnAnyway,
+  isAllStored,
+  isIncomplete,
+  isPosted,
+  noteBlock,
+  noteHeard,
+  type OpenSend,
+  openOf,
+  openSends,
+  retireSends,
+  startList,
+  updateSends,
+  usesOwnNonces,
+  wasAskedSince,
+} from "./open-sends";
 import { callKeys, indexAfterPaid } from "./paid-calls";
 import {
   gatheredAmount,
@@ -61,7 +99,7 @@ import { getPublicClient, retryOnRateLimit } from "./public-client";
 import { buildRouteCalls, getOwnQuote, simulateRouteDelivery } from "./routing";
 import { getLiveSettler, invalidateLiveSettler } from "./routing/settler-guard";
 import { WAIT_STEPS } from "./run-record";
-import { findSafeExecution, safeExecutionsIn } from "./safe";
+import { hasRequest, logsOfRequest, safeExecutionsIn, versionsOf } from "./safe";
 import {
   isSafeWallet,
   prepareStepSendCalls,
@@ -70,41 +108,51 @@ import {
   type StepSendHooks,
 } from "./safe-send-calls";
 import {
-  attemptSender,
-  buildAttemptHooks,
-  bundleKey,
-  confirmedCalls,
-  confirmedPayment,
-  depositOrder,
-  maySendPartly,
-  noteReverted,
-  paidDeposits,
-  resolveAttempt,
-  settleSubmitted,
-  shownInLogs,
-  unusedNonceHints,
-} from "./send-attempt";
-import {
   estimateAndSendTransaction,
   type RetryHints,
   SendCallsError,
   type SendCallsFn,
-  waitForSent,
+  waitAndCheck,
 } from "./send-calls";
+import { areWaiting, safeExecutionHooks, settleSend } from "./send-fate";
+import { assertWhole, lookAhead, type SendGate, type StepGateOptions, stepGate } from "./send-gate";
+import {
+  confirmedCalls,
+  confirmedPayment,
+  paidAtNonce,
+  paidDeposits,
+  resolveAttempt,
+  unusedNonceHints,
+  withoutUnknown,
+} from "./settle-attempt";
+import { settleSubmitted } from "./settle-submitted";
 import { type SmartStepHooks, waitForBundle } from "./smart-send-calls";
+import {
+  attemptSender,
+  bundleKey,
+  depositOrder,
+  maySendPartly,
+  nextSender,
+  noteReverted,
+  sendsOnePerItem,
+  shownInLogs,
+} from "./step-sends";
 import { getTokenBalance } from "./tokens";
 import type {
   ConsolidationState,
+  EarlierTry,
   RouteStepData,
   SafeProposalRecord,
   SendAttempt,
   SendCallsBundleRecord,
   StepResult,
   TokenAmount,
+  TransactionError,
   TransactionStep,
 } from "./types";
 
-export { type AttemptOutcome, resolveAttempt, type SubmittedOutcome, settleSubmitted } from "./send-attempt";
+export { type AttemptOutcome, resolveAttempt } from "./settle-attempt";
+export { type SubmittedOutcome, settleSubmitted } from "./settle-submitted";
 
 /**
  * Thrown when a step's preflight balance check finds the wallet doesn't hold
@@ -227,6 +275,8 @@ export type StepProgressEvent =
       safeTxHash?: string;
       chainId: number;
     }
+  // Nothing is sent until the network can't undo an earlier transaction any more. Also before the step is executing.
+  | { kind: "settling"; stepId: string; chainId: number }
   // ERC-4337 smart-wallet submission (EIP-5792 bundle) lifecycle.
   | {
       kind: "smart";
@@ -255,6 +305,8 @@ export interface ExecuteOptions {
    * one did nothing and never can, a new one is made. Without it the run stops there.
    */
   askAgain?: Hex;
+  /** The person saw a question about earlier sends (see send-gate.ts), and this is the answer. It counts for those only. */
+  goOnAnyway?: GoOnAnyway;
 }
 
 export async function validateInputBalances(step: TransactionStep, state: ConsolidationState): Promise<void> {
@@ -332,7 +384,9 @@ function paymentShortfall(step: TransactionStep, state: ConsolidationState): Pay
 /** For the payment, an uncertain send is a payment that may have gone out. */
 function forPayment(step: TransactionStep, error: unknown): unknown {
   if (step.exactAmount === undefined || !(error instanceof SendUncertainError)) return error;
-  return error instanceof PaymentUncertainError ? error : new PaymentUncertainError(error.message);
+  if (error instanceof PaymentUncertainError) return error;
+  const { isWaiting, isRepeated, sends } = error;
+  return Object.assign(new PaymentUncertainError(error.message), { isWaiting, isRepeated, sends });
 }
 
 /** Notes on the run that the payment went out, once its step succeeded. */
@@ -370,8 +424,26 @@ export async function* executeConsolidationPlan(
     metadata: state.metadata ? { ...state.metadata } : undefined,
   };
 
+  // The answer is about the step that stopped there. One from before counts for nothing any more.
+  const { goOnAnyway } = opts ?? {};
+  const answered = goOnAnyway?.sendAgain ? state.plan[state.currentStepIndex] : undefined;
+  const isAnswered = ({ id, execution }: TransactionStep) =>
+    id === answered?.id || (execution !== undefined && execution.batchId === answered?.execution?.batchId);
+  workingState.plan = workingState.plan.map(({ sendAgain: _, sendAgainAt: __, ...step }) =>
+    isAnswered(step) ? { ...step, sendAgain: goOnAnyway?.sendAgain, sendAgainAt: Date.now() } : step,
+  );
+
   // Yield initial state change
   yield structuredClone(workingState);
+
+  if (goOnAnyway?.forget) forgetSends(goOnAnyway.sends);
+  else if (goOnAnyway?.landed) noteHeard(state.id, goOnAnyway.landed, true);
+  else if (goOnAnyway) {
+    acceptSends(goOnAnyway.sends, state.id, state.plan[state.currentStepIndex]?.id, goOnAnyway.isReplacing);
+  }
+  if (goOnAnyway?.isIncomplete) goOnIncomplete();
+  if (goOnAnyway?.paidBefore) noteHeard(state.id, goOnAnyway.paidBefore, true);
+  pruneOldSends();
 
   // Execute steps in order
   for (let i = workingState.currentStepIndex; i < workingState.plan.length; i++) {
@@ -422,27 +494,61 @@ export async function* executeConsolidationPlan(
       workingState.updatedAt = Date.now();
     }
 
+    const track = () => {
+      if (!maySendPartly(step) || step.tracked) return;
+      step = { ...step, tracked: true };
+      workingState.plan = workingState.plan.map((planStep) =>
+        planStep.id === step.id ? { ...planStep, tracked: true } : planStep,
+      );
+    };
+    // Never tried, by no version: also when a question stops it before it is looked up.
+    if (step.status === "pending" && !step.attempt && !("error" in step)) {
+      track();
+      if (spends(step) && !step.isListed) {
+        startList();
+        step = { ...step, isListed: true };
+        const { id } = step;
+        workingState.plan = workingState.plan.map((one) => (one.id === id ? { ...one, isListed: true } : one));
+      }
+    }
+
     // Never send twice: a step that may already have gone out is settled first,
     // before quotes and balance checks, which fail once its input is spent.
     const sender = attemptSender(step, workingState, walletClient.account.address);
     const members = getBatchGroupMembers(workingState, workingState.plan[i]);
+    const { id: stepId } = step;
+    const onWait = (chainId: number) => opts?.onStepProgress?.({ kind: "settling", stepId, chainId });
     let earlier: EarlierSend;
     try {
-      earlier = await settleEarlierSend(members, sender, workingState, walletClient, opts?.askAgain);
+      assertWhole(step);
+      earlier = await whenFinal(
+        () => settleEarlierSend(members, sender, workingState, walletClient, opts?.askAgain),
+        onWait,
+      );
     } catch (error) {
       earlier = { kind: "failed", error };
     }
     if (earlier.kind === "failed") {
+      await describeUnsure(earlier.error, members, workingState);
       pauseOnEarlierSend(workingState, i, members, earlier.error);
       yield structuredClone(workingState);
+      noteSaid(earlier.error, workingState);
       return;
     }
     if (earlier.kind === "settled") {
-      await applyStepResults(workingState, earlier.results);
+      await applyStepResults(workingState, earlier.results, opts);
       yield structuredClone(workingState);
       continue;
     }
     const submitted = earlier.submitted === true;
+    if (earlier.beside) {
+      const { sent, attempt, retryHints } = earlier.beside;
+      const own = { ...setAside(step, sent, workingState), attempt, retryHints };
+      step = { ...step, ...own };
+      workingState.plan = workingState.plan.map((planStep) =>
+        members.some((member) => member.id === planStep.id) ? { ...planStep, ...own } : planStep,
+      );
+    }
     if (earlier.isOver) {
       // What was sent before can't do anything any more, so the next try starts without it.
       const clean = { attempt: undefined, transactionHash: undefined };
@@ -461,18 +567,27 @@ export async function* executeConsolidationPlan(
       return;
     }
 
-    if (maySendPartly(step) && !step.tracked) {
-      step = { ...step, tracked: true };
-      workingState.plan = workingState.plan.map((planStep) =>
-        planStep.id === step.id ? { ...planStep, tracked: true } : planStep,
-      );
-    }
+    track();
     if (earlier.retryHints !== step.retryHints) {
       const { retryHints } = earlier;
       step = { ...step, retryHints };
       workingState.plan = workingState.plan.map((planStep) =>
         members.some((member) => member.id === planStep.id) ? { ...planStep, retryHints } : planStep,
       );
+    }
+
+    // What other steps and runs sent before can still go through as well: nothing goes out next to that by itself.
+    const next = nextSender(step, workingState, sender);
+    if (!earlier.sendsNothing) {
+      try {
+        await whenFinal(() => lookAhead(members, next, workingState, walletClient, step.retryHints), onWait);
+      } catch (error) {
+        await describeUnsure(error, members, workingState);
+        pauseOnEarlierSend(workingState, i, members, error);
+        yield structuredClone(workingState);
+        noteSaid(error, workingState);
+        return;
+      }
     }
 
     // Refresh swap quote immediately before execution so the UI shows the
@@ -584,13 +699,14 @@ export async function* executeConsolidationPlan(
           (submitted && (await finishSubmitted(batch, workingState, walletClient, opts))) ||
           (await executeAtomicBatchGroup(batch, workingState, walletClient, opts, submitted));
 
-        await applyStepResults(workingState, groupResults);
+        await applyStepResults(workingState, groupResults, opts);
         yield structuredClone(workingState);
         continue;
       } catch (error) {
         // Atomic failure: every member of the group fails with the same
         // error/hash/hints, and the plan pauses at the first member.
-        const txError = createTransactionError(error);
+        await describeUnsure(error, groupMembers, workingState);
+        const txError = errorOf(error, groupMembers[0]);
         const recoveredHash = error instanceof SendCallsError ? error.transactionHash : undefined;
         const retryHints =
           error instanceof SendCallsError && error.nonce !== undefined && error.maxFeePerGas !== undefined
@@ -628,6 +744,7 @@ export async function* executeConsolidationPlan(
         workingState.currentStepIndex = i;
         workingState.updatedAt = Date.now();
         yield structuredClone(workingState);
+        noteSaid(error, workingState);
         return;
       }
     }
@@ -645,6 +762,26 @@ export async function* executeConsolidationPlan(
     // pause for user intervention (nonce consumed by an unrelated tx).
     if (executingStep.transactionHash && !executingStep.attempt && !earlier.viaAccount) {
       let outcome = await tryReconcileFromChain(executingStep, workingState);
+      if (outcome?.kind === "reverted") {
+        try {
+          let seen: ReconcileOutcome | null = outcome;
+          outcome = await whenFinal(async () => {
+            // After a wait it is read again: a block that was undone can have come back with another result.
+            const now = seen ?? (await tryReconcileFromChain(executingStep, workingState));
+            seen = null;
+            if (now?.kind === "reverted" && now.blockNumber !== undefined) {
+              await assertBlockFinal(executingStep.chainId, now.blockNumber);
+            }
+            return now;
+          }, onWait);
+        } catch (error) {
+          await describeUnsure(error, [executingStep], workingState);
+          pauseOnEarlierSend(workingState, i, [executingStep], error);
+          yield structuredClone(workingState);
+          noteSaid(error, workingState);
+          return;
+        }
+      }
       // A payment is never sent again next to one that may have gone out: only a pending one is waited for.
       if (
         executingStep.exactAmount !== undefined &&
@@ -656,20 +793,26 @@ export async function* executeConsolidationPlan(
         outcome = waited ? await tryReconcileFromChain(executingStep, workingState) : outcome;
         if (outcome?.kind !== "success" && outcome?.kind !== "reverted") {
           const cause = new PaymentUncertainError(`Can't tell whether payment ${executingStep.id} was sent`);
+          await describeUnsure(cause, [executingStep], workingState);
           pauseOnEarlierSend(workingState, i, [executingStep], cause);
           yield structuredClone(workingState);
+          noteSaid(cause, workingState);
           return;
         }
       }
       if (outcome?.kind === "success") {
-        await applyStepResults(workingState, [outcome.result]);
+        await applyStepResults(workingState, [outcome.result], opts);
         yield structuredClone(workingState);
         continue;
       }
       if (outcome?.kind === "reverted") {
         // On-chain revert consumed the nonce. Clear retryHints so the next
-        // broadcast goes out at a fresh nonce.
+        // broadcast goes out at a fresh nonce. An approval that an earlier version saved as the swap paid nothing either.
+        const { id, transactionHash } = executingStep;
+        const isThis = (hash: Hex) => hash === transactionHash;
+        retireSends((send) => send.runId === state.id && send.stepIds.includes(id) && send.hashes.some(isThis));
         executingStep.retryHints = undefined;
+        executingStep.transactionHash = undefined;
         workingState.plan = [...workingState.plan];
         workingState.plan[i] = executingStep;
       } else if (outcome?.kind === "nonce-consumed-other") {
@@ -706,12 +849,16 @@ export async function* executeConsolidationPlan(
         return;
       }
       const unseen = outcome?.kind === "not-found" || outcome?.kind === "rpc-error";
-      if (outcome?.kind === "unknown" || (unseen && !executingStep.retryHints)) {
+      // Without an attempt nobody was asked about it yet.
+      const isNonceFree = !executingStep.attempt && usesOwnNonces(sender);
+      if (outcome?.kind === "unknown" || (unseen && (!executingStep.retryHints || isNonceFree))) {
         // It may have paid already, and for one that isn't found there is no nonce
         // that keeps a new transaction from going out next to it.
         const cause = new SendUncertainError(`Can't find what step ${executingStep.id} already sent`);
+        await describeUnsure(cause, [executingStep], workingState);
         pauseOnEarlierSend(workingState, i, [executingStep], cause);
         yield structuredClone(workingState);
+        noteSaid(cause, workingState);
         return;
       }
       // "not-found" / "rpc-error" with retryHints, or null: fall through. The same
@@ -727,6 +874,7 @@ export async function* executeConsolidationPlan(
       // Success - create new step reference with success status. Clear any
       // retryHints and attempt, so a fresh failure starts the replacement
       // cycle anew.
+      takeOver(workingState, [result]);
       const successStep = {
         ...executingStep,
         status: "success" as const,
@@ -757,6 +905,7 @@ export async function* executeConsolidationPlan(
         workingState.updatedAt = Date.now();
       }
 
+      closeDone(workingState, [result], opts);
       // Yield state after successful step execution
       yield structuredClone(workingState);
     } catch (error) {
@@ -765,8 +914,9 @@ export async function* executeConsolidationPlan(
       // the hash so the user has a chain link and the retry path can verify
       // on-chain status before re-broadcasting (avoids double-spend when the
       // tx actually succeeded but our parsing / receipt wait failed).
+      await describeUnsure(error, [executingStep], workingState);
       const cause = forPayment(executingStep, error);
-      const txError = createTransactionError(cause);
+      const txError = errorOf(cause, executingStep);
       const recoveredHash = error instanceof SendCallsError ? error.transactionHash : undefined;
       // Whenever the wallet captured nonce + fees for this broadcast, preserve
       // them so the next attempt can replay at the same nonce. The retry path
@@ -813,6 +963,7 @@ export async function* executeConsolidationPlan(
 
       // Yield paused state and return
       yield structuredClone(workingState);
+      noteSaid(cause, workingState);
       return;
     }
   }
@@ -830,8 +981,45 @@ export async function* executeConsolidationPlan(
   yield structuredClone(workingState);
 }
 
+/**
+ * An earlier version noted what it sent only in the step, and that goes once it is done. Its other transactions, such as
+ * the first of two swaps, can still be undone.
+ */
+function takeOver(state: ConsolidationState, results: StepResult[]): void {
+  importOldSends(
+    [state],
+    undefined,
+    results.map(({ stepId }) => `${state.id}:${stepId}`),
+  );
+}
+
+/**
+ * What was sent for a step that is done now doesn't have to be remembered any more, once the run is stored like that: a
+ * reload would otherwise forget both.
+ */
+function closeDone(state: ConsolidationState, results: StepResult[], opts: ExecuteOptions | undefined): void {
+  const add = ({ stepId }: StepResult, more: Partial<StepResult>) => {
+    state.results = { ...state.results, [stepId]: { ...state.results[stepId], ...more } };
+  };
+  for (const result of results) {
+    const minedIn = blocksOf(state.id, result.stepId, result.transactionHash);
+    if (minedIn) add(result, { minedIn });
+  }
+  const isStored = opts?.onInterimState?.(structuredClone(state)) !== false;
+  for (const result of results) {
+    closeStepSends(state, result, isStored);
+    const alsoSent = alsoSentFor(state.id, result);
+    if (alsoSent.length > 0) add(result, { alsoSent });
+  }
+}
+
 /** Records finished steps in the working state, and carries their amounts on to the steps that use them. */
-async function applyStepResults(state: ConsolidationState, results: StepResult[]): Promise<void> {
+async function applyStepResults(
+  state: ConsolidationState,
+  results: StepResult[],
+  opts?: ExecuteOptions,
+): Promise<void> {
+  takeOver(state, results);
   state.plan = [...state.plan];
   for (const result of results) {
     const index = state.plan.findIndex((planStep) => planStep.id === result.stepId);
@@ -856,6 +1044,7 @@ async function applyStepResults(state: ConsolidationState, results: StepResult[]
   }
   notePaid(state);
   state.updatedAt = Date.now();
+  closeDone(state, results, opts);
 }
 
 /** What the executor does with a step that may already have been sent. */
@@ -863,7 +1052,18 @@ type EarlierSend =
   // `submitted`: a proposal or bundle is still waiting, so go on with that one, whatever the balance is now.
   // `viaAccount`: a Safe or smart wallet sends it, and its proposal or bundle was looked up.
   // `isOver`: the chain shows that what was sent for a Safe's earlier request did nothing and never can.
-  | { kind: "run"; retryHints?: RetryHints; submitted?: boolean; viaAccount?: boolean; isOver?: boolean }
+  // `sendsNothing`: all that is left is to wait for what is out, or to collect it. If more turns out to be needed, the
+  // gate decides about that.
+  | {
+      kind: "run";
+      retryHints?: RetryHints;
+      submitted?: boolean;
+      sendsNothing?: boolean;
+      viaAccount?: boolean;
+      isOver?: boolean;
+      /** Nobody can tell what became of these, and the person chose to send it again. `attempt` is what is left without. */
+      beside?: { sent: { hash: Hex; nonce?: number; item?: number }[]; attempt?: SendAttempt; retryHints?: RetryHints };
+    }
   | { kind: "settled"; results: StepResult[] }
   | { kind: "failed"; error: unknown };
 
@@ -889,16 +1089,24 @@ async function settleEarlierSend(
       ? new PaymentUncertainError(`Can't tell whether payment ${step.id} was already sent`)
       : new SendUncertainError(`Can't tell whether step ${step.id} was already sent`),
   };
-  const settled = async (hash: Hex): Promise<EarlierSend> => {
-    const results = await settledResults(members, hash, state);
+  const settled = async (hash: Hex, by = state): Promise<EarlierSend> => {
+    const results = await settledResults(members, hash, by);
     return results ? { kind: "settled", results } : uncertain;
   };
+  const before = await landedBefore(step, state);
+  if (before) return settled(before.hash, before.state);
+  const isAgain = step.sendAgain !== undefined && !isPayment;
 
   const viaSafe = step.execution?.via === "safe";
   if (viaSafe || isSmartAccount(toAccountsMap(state.accounts), sender)) {
     const outcome = await settleSubmitted(step, state, walletClient, askAgain);
     if (outcome.kind === "settled") return settled(outcome.hash);
     if (outcome.kind === "uncertain") return uncertain;
+    if (outcome.kind === "beside") {
+      const sent = [...(attempt?.earlier ?? []), ...(attempt?.sent ?? [])].map(({ hash }) => hash);
+      const hashes = [...sent, ...(step.transactionHash ? [step.transactionHash as Hex] : [])];
+      return { kind: "run", beside: { sent: [...new Set(hashes)].map((hash) => ({ hash })) } };
+    }
     // The wallet was asked for the payment and no bundle or proposal is known: it may be out, and a Retry isn't an
     // answer to that.
     const isOver = outcome.kind === "none" ? outcome.isProven === true : outcome.isSendOver === true;
@@ -908,7 +1116,10 @@ async function settleEarlierSend(
     // is still pending. For a payment hints mean that an earlier try may still go through, and one that is over can't.
     let hints = outcome.retryHints;
     if (!hints && !(isOver && (isPayment || !attempt))) {
-      hints = viaSafe && attempt ? await unusedNonceHints(step, sender).catch(() => undefined) : retryHints;
+      // A nonce of the wallet that sent before means nothing to another one.
+      const isSameSender = !viaSafe || isAddressEqual(sender, nextSender(step, state, sender));
+      if (!isSameSender) hints = undefined;
+      else hints = viaSafe && attempt ? await unusedNonceHints(step, sender).catch(() => undefined) : retryHints;
     }
     const batchId = step.execution?.batchId ?? step.id;
     const record = viaSafe ? state.metadata?.safe?.proposals?.[batchId] : state.metadata?.smart?.bundles?.[batchId];
@@ -916,6 +1127,7 @@ async function settleEarlierSend(
       kind: "run",
       retryHints: hints,
       submitted: outcome.kind === "open",
+      sendsNothing: outcome.kind === "open" && !viaSafe,
       viaAccount: record !== undefined || attempt !== undefined,
       isOver,
     };
@@ -929,7 +1141,8 @@ async function settleEarlierSend(
     if (!interrupted) return { kind: "run", retryHints };
     // A payment's attempt is saved before the wallet is asked, and every version that pays saves one: without an
     // attempt or a hash, the wallet was never asked.
-    if (isPayment && !step.transactionHash) return { kind: "run", retryHints };
+    // The same goes for every step of a version that saves prices.
+    if ((isPayment || state.prices !== undefined) && !step.transactionHash) return { kind: "run", retryHints };
     // Saved by a version that didn't record attempts.
     let outcome = await tryReconcileFromChain(step, state);
     if (isPayment && outcome?.kind !== "success" && (await waitForPendingPayment(step))) {
@@ -941,18 +1154,32 @@ async function settleEarlierSend(
   // Read once: two nodes can disagree, and then a payment could count as pending
   // here while the new one goes out at the next nonce.
   const hints = await unusedNonceHints(step, sender).catch(() => null);
+  if (isAgain && hints !== null) {
+    const left = await withoutUnknown(step, hints);
+    const found = left && (await resolveAttempt(step, sender, Promise.resolve(hints), state.id));
+    if (found?.kind === "done") return settled(found.hash);
+    if (left && found?.kind === "uncertain") {
+      const paid = await confirmedCalls({ ...step, attempt: left.attempt }, left.retryHints);
+      return { kind: "run", retryHints: left.retryHints, submitted: paid.length > 0, beside: left };
+    }
+  }
   const deposits = step.type === "gas-topup" ? depositOrder(step).length : 0;
   if (deposits > 1 && (await paidDeposits(step, state, hints ?? undefined)).size === deposits) {
     // Every deposit is confirmed, so the step only has to collect them.
-    return { kind: "run", submitted: true };
+    return { kind: "run", submitted: true, sendsNothing: true };
   }
 
-  let outcome = await resolveAttempt(step, sender, Promise.resolve(hints));
+  let outcome = await resolveAttempt(step, sender, Promise.resolve(hints), state.id);
+  if (isPayment && outcome.kind === "uncertain") {
+    // The list can have lost what knew it. Then what used its nonce still can tell.
+    const paid = await paidAtNonce(step, sender, state);
+    if (paid) return settled(paid);
+  }
   if (isPayment && (outcome.kind === "replace" || outcome.kind === "uncertain")) {
     // A payment that may have gone out is never sent again by itself, on resume or on Retry: not at the same nonce
     // either, since the person may have sped it up in the wallet. Only one the network has pending is waited for.
     if (!(await waitForPendingPayment(step))) return uncertain;
-    outcome = await resolveAttempt(step, sender);
+    outcome = await resolveAttempt(step, sender, undefined, state.id);
     if (outcome.kind === "replace" || outcome.kind === "uncertain") return uncertain;
   }
   switch (outcome.kind) {
@@ -960,24 +1187,93 @@ async function settleEarlierSend(
       return settled(outcome.hash);
     case "rerun": {
       // Nothing it sent is confirmed, so when it sent only its payment, that one failed.
+      // Without a hash, the chain showed what used its nonce.
       const [only, ...others] = attempt.sent;
-      if (only.isFinalCall && !only.cancelled && others.length === 0) noteReverted(attempt, only.hash);
+      if (only?.isFinalCall && !only.cancelled && others.length === 0) noteReverted(attempt, only.hash);
       return { kind: "run" };
     }
     case "replace":
       return { kind: "run", retryHints: outcome.retryHints };
     case "uncertain": {
-      // Only a Retry after the user was told goes on, and not when the hash may
-      // still turn out to be confirmed.
-      if (interrupted || !attempt.reported) return uncertain;
-      if (hints === null || (hints === undefined && outcome.unreadable)) return uncertain;
-      // The user's answer is about a request that never got a hash. What did get one is looked up.
+      if (interrupted || hints === null || (hints === undefined && outcome.unreadable)) return uncertain;
+      // The person's answer is about a request that never got a hash. What did get one is looked up.
       const paid = await confirmedPayment(step, hints);
       if (paid) return settled(paid);
+      // It only goes on when the person chose that after they were told.
+      if (!step.sendAgain && !attempt.isUnasked) return uncertain;
       // Once a call that can pay is confirmed the input may be spent, so its balance says nothing.
       return { kind: "run", retryHints: hints, submitted: (await confirmedCalls(step, hints)).length > 0 };
     }
   }
+}
+
+/**
+ * Takes what nobody can tell about out of the step, and notes it there for good: it can go through whatever becomes of
+ * the new one. A Safe gets a new request. Its old one isn't called over, which would say that nothing was sent.
+ */
+function setAside(
+  step: TransactionStep,
+  sent: { hash: Hex; nonce?: number; item?: number }[],
+  state: ConsolidationState,
+) {
+  const { execution, attempt, retryHints, earlierTries = [] } = step;
+  const proposals = state.metadata?.safe?.proposals;
+  const record = execution?.via === "safe" ? proposals?.[execution.batchId] : undefined;
+  if (execution && record) {
+    const { outcome: _, ...open } = record;
+    const superseded = { ...open, status: "superseded" as const };
+    state.metadata = { ...state.metadata, safe: { proposals: { ...proposals, [execution.batchId]: superseded } } };
+  }
+  // What was on the list and isn't any more did nothing and never can, so there is nothing to remember.
+  const isOwn = (send: OpenSend) => send.runId === state.id && send.stepIds.includes(step.id) && !isPosted(send);
+  const isOver = attempt?.isListed === true && !allSends().some(isOwn) && !isIncomplete() && isAllStored();
+  if (isOver) return { transactionHash: undefined };
+  const listed = openOf(state.id, [step.id]).filter((send) => !isPosted(send));
+  // Without a hash there is only what the wallet was asked for.
+  const asked = { nonce: attempt ? attempt.nonce : retryHints?.nonce, item: attempt?.item };
+  const tries: { hash?: Hex; nonce?: number; item?: number }[] = sent.length > 0 ? sent : [asked];
+  const isOfLast = (hash?: Hex) => attempt === undefined || attempt.sent.some((entry) => entry.hash === hash);
+  const before = tries.map(
+    ({ hash, item, nonce = isOfLast(hash) ? asked.nonce : undefined }): EarlierTry => ({
+      at: Date.now(),
+      hashes: hash ? [hash] : [],
+      sameNonce: false,
+      ...(nonce === undefined ? {} : { nonce }),
+      ...(item === undefined ? {} : { item }),
+      // Without room for the list, a run that names it would look as if the list was lost.
+      ...(listed.length > 0 && isAllStored() ? { isListed: true as const, sends: listed.map(({ id }) => id) } : {}),
+    }),
+  );
+  return { transactionHash: undefined, earlierTries: [...earlierTries, ...before] };
+}
+
+/**
+ * What a step sent before it was sent again, when that went through after all: then it is done. Not for a step that
+ * a wallet pays in parts, where the gate counts each of them. `state` has the request of the Safe that it executed.
+ */
+async function landedBefore(
+  step: TransactionStep,
+  state: ConsolidationState,
+): Promise<{ hash: Hex; state: ConsolidationState } | undefined> {
+  const { execution } = step;
+  if (!step.earlierTries || (!execution && (maySendPartly(step) || sendsOnePerItem(step)))) return undefined;
+  const proposals = state.metadata?.safe?.proposals;
+  const record = execution?.via === "safe" ? proposals?.[execution.batchId] : undefined;
+  for (const send of openOf(state.id, [step.id]).filter((one) => !isPosted(one))) {
+    const fate = await settleSend(send).catch((error) => {
+      // The gate waits for that where it matters.
+      if (error instanceof NotFinalError) return undefined;
+      throw error;
+    });
+    if (fate?.kind !== "landed") continue;
+    const { hash } = fate;
+    if (!execution || !record || !send.safe) return { hash, state };
+    // The transaction can have executed other requests too, and the record is about the new one by now.
+    const own = { ...record, safeTxHash: send.safe.safeTxHash, replacedTxHashes: undefined };
+    const safe = { proposals: { ...proposals, [execution.batchId]: own } };
+    return { hash, state: { ...state, metadata: { ...state.metadata, safe } } };
+  }
+  return undefined;
 }
 
 /**
@@ -991,7 +1287,7 @@ export async function provenUnpaid(state: ConsolidationState): Promise<Consolida
   if (!step || !record || state.payment?.earlierTries?.length) return null;
   const next = structuredClone(state);
   try {
-    const outcome = await settleSubmitted(step, next, undefined, record.safeTxHash);
+    const outcome = await settleSubmitted(step, next, undefined, record.safeTxHash, true);
     if (outcome.kind !== "none" || !outcome.isProven) return null;
   } catch (error) {
     console.warn(`[execution] can't prove that payment ${step.id} wasn't sent`, error);
@@ -1047,7 +1343,7 @@ async function finishSubmitted(
   opts?: ExecuteOptions,
 ): Promise<StepResult[] | null> {
   const step = members[0];
-  const hooks = buildBatchSendHooks(members, state, opts);
+  const hooks = buildBatchSendHooks(members, state, walletClient, opts);
   // As executeOmnibridgeDeposit does: the wait step needs the balance from before the deposit lands.
   const { token, walletAddress } = step.outputToken;
   const isDeposit = step.type === "gnosis-bridge" && step.chainId !== gnosis.id;
@@ -1055,13 +1351,16 @@ async function finishSubmitted(
     const baseline = (await getTokenBalance(gnosis.id, walletAddress, token)).toString();
     // One saved before counts when somebody else executed it since: by now the money may be there already.
     step.deliveryBaseline ??= baseline;
-    const { attempt } = hooks;
-    hooks.attempt = {
-      ...attempt,
-      onBeforeSend: (request) => {
-        step.deliveryBaseline = baseline;
-        return attempt?.onBeforeSend?.(request);
-      },
+    const { gate } = hooks;
+    const isNow = async <T>(permission: Promise<T>): Promise<T> => {
+      const given = await permission;
+      step.deliveryBaseline = baseline;
+      return given;
+    };
+    hooks.gate = {
+      ...gate,
+      ask: (request, price) => isNow(gate.ask(request, price)),
+      askCalls: (request) => isNow(gate.askCalls(request)),
     };
   }
   let hash: string | null = null;
@@ -1073,7 +1372,7 @@ async function finishSubmitted(
       const smartHooks = buildSmartStepHooks(step, state, opts, item);
       const bundle = smartHooks.getBundle();
       if (bundle?.status !== "sent") continue;
-      await waitForBundle(walletClient, step.type, bundle, smartHooks);
+      await waitForBundle(walletClient, step.type, bundle, smartHooks, hooks.gate);
       waited = true;
     }
     if (!waited) return null;
@@ -1098,13 +1397,18 @@ async function settledResults(
   hash: Hex,
   state: ConsolidationState,
 ): Promise<StepResult[] | null> {
+  const step = members[0];
+  const record = step.execution?.via === "safe" ? state.metadata?.safe?.proposals?.[step.execution.batchId] : undefined;
   if (members.length === 1) {
     const outcome = await tryReconcileFromChain({ ...members[0], transactionHash: hash }, state, true);
     return outcome?.kind === "success" ? [outcome.result] : null;
   }
   try {
     const receipt = await retryOnRateLimit(() => getPublicClient(members[0].chainId).getTransactionReceipt({ hash }));
-    return receipt.status === "success" ? batchResults(members, hash, (receipt.logs ?? []) as Log[]) : null;
+    noteBlock(hash, receipt);
+    const logs = (receipt.logs ?? []) as Log[];
+    const own = record ? logsOfRequest(logs, record.safeAddress, versionsOf(record)) : logs;
+    return receipt.status === "success" ? batchResults(members, hash, own) : null;
   } catch {
     return null;
   }
@@ -1115,17 +1419,55 @@ function reportedAttempt(step: TransactionStep, accounts: AccountsMap): SendAtte
   // A smart wallet's bundle has nowhere else to keep that note.
   // Waits and claims of the first version were saved without inputs.
   const smart = isSmartAccount(accounts, (step.inputTokens[0] ?? step.outputToken).walletAddress);
-  const attempt = step.attempt ?? (smart ? { startedAt: Date.now(), sent: [] } : undefined);
-  return attempt && { ...attempt, reported: true };
+  const attempt = step.attempt ?? (smart ? { startedAt: Date.now(), sent: [], isNote: true as const } : undefined);
+  if (!attempt) return undefined;
+  const { isUnasked: _, ...asked } = attempt;
+  return { ...asked, reported: true };
 }
 
 /** The attempt a step keeps when it fails with `error`. */
 function attemptAfter(error: unknown, step: TransactionStep, accounts: AccountsMap): SendAttempt | undefined {
   if (error instanceof SendUncertainError) return reportedAttempt(step, accounts);
-  // The wallet wasn't asked, so what is left is from earlier requests. Those all had an answer, or the user was told,
-  // or this step couldn't have come this far: a Retry looks up their hashes and needn't ask again.
-  if (error instanceof RunNotSavedError && step.attempt) return { ...step.attempt, reported: true };
+  // The wallet wasn't asked, so what is left is from earlier requests, and the step came past those.
+  if (error instanceof RunNotSavedError && step.attempt) return { ...step.attempt, reported: true, isUnasked: true };
   return step.attempt;
+}
+
+/**
+ * Notes what the person was told, once the state that says it was handed over and saved. When the page goes before that,
+ * nobody saw it, and it is said again.
+ */
+function noteSaid(error: unknown, state: ConsolidationState): void {
+  if (error instanceof EarlierSendLandedError) noteHeard(state.id, error.found);
+}
+
+/**
+ * Before such an error is shown: what it is about, whether a node shows that it is still waiting, and whether the person
+ * just chose to send the step again.
+ */
+async function describeUnsure(error: unknown, members: TransactionStep[], state: ConsolidationState): Promise<void> {
+  if (!(error instanceof SendUncertainError)) return;
+  const ids = members.map(({ id }) => id);
+  // Of an earlier version only the run itself tells what it sent.
+  importOldSends(
+    [state],
+    undefined,
+    ids.map((id) => `${state.id}:${id}`),
+  );
+  error.sends = openOf(state.id, ids).map(({ id }) => id);
+  // Nothing was asked since the person chose to send it again, so that can't be done. One that the answer didn't name,
+  // because it is remembered in another way by now, is a new question.
+  const { sendAgain, sendAgainAt = 0 } = members[0];
+  const isAnswered = sendAgain !== undefined && error.sends.every((id) => sendAgain.includes(id));
+  error.isRepeated = isAnswered && !wasAskedSince(state.id, ids, sendAgainAt);
+  if (error instanceof NonceIgnoredError || hasOtherOwners(members[0])) return;
+  error.isWaiting = await areWaiting(state.id, ids);
+}
+
+/** Going on after a question doesn't take back that the person chose to send the step again. */
+function errorOf(cause: unknown, { sendAgain }: TransactionStep): TransactionError {
+  const error = createTransactionError(cause);
+  return sendAgain && isQuestion(error) ? { ...error, sendAgain } : error;
 }
 
 /** Pauses before anything is sent; every member fails, so Retry and Skip treat the batch as a whole. */
@@ -1136,7 +1478,7 @@ function pauseOnEarlierSend(
   earlierCause: unknown,
 ): void {
   const cause = forPayment(members[0], earlierCause);
-  const error = createTransactionError(cause);
+  const error = errorOf(cause, members[0]);
   const uncertain = cause instanceof SendUncertainError;
   const accounts = toAccountsMap(state.accounts);
   for (const member of members) {
@@ -1185,7 +1527,7 @@ function pauseOnEarlierSend(
  */
 export type ReconcileOutcome =
   | { kind: "success"; result: StepResult }
-  | { kind: "reverted" }
+  | { kind: "reverted"; blockNumber?: bigint }
   | { kind: "not-found" }
   | { kind: "nonce-consumed-other" }
   | { kind: "unknown" }
@@ -1242,7 +1584,7 @@ function withoutPayment(step: TransactionStep, receipt: { to?: Address | null; l
 async function sentMoreAfter(client: ReturnType<typeof getPublicClient>, hash: Hex): Promise<boolean> {
   try {
     const { from, nonce } = await retryOnRateLimit(() => client.getTransaction({ hash }));
-    if (!from || typeof nonce !== "number") return true;
+    if (!from || typeof nonce !== "number" || usesOwnNonces(from)) return true;
     const latest = await retryOnRateLimit(() => client.getTransactionCount({ address: from, blockTag: "latest" }));
     return latest > nonce + 1;
   } catch (error) {
@@ -1294,6 +1636,7 @@ async function tryReconcileFromChain(
   let receipt: Awaited<ReturnType<typeof client.getTransactionReceipt>>;
   try {
     receipt = await retryOnRateLimit(() => client.getTransactionReceipt({ hash: hash as `0x${string}` }));
+    noteBlock(hash as Hex, receipt);
   } catch (error) {
     const name = (error as { name?: string } | null | undefined)?.name;
     if (name === "TransactionReceiptNotFoundError") {
@@ -1336,7 +1679,13 @@ async function tryReconcileFromChain(
     return { kind: "rpc-error" };
   }
 
-  if (receipt.status !== "success") return { kind: "reverted" };
+  if (receipt.status !== "success") return { kind: "reverted", blockNumber: receipt.blockNumber };
+  const { execution } = step;
+  const record = execution?.via === "safe" ? state.metadata?.safe?.proposals?.[execution.batchId] : undefined;
+  // It can have executed other requests of the Safe too, and their money isn't this step's.
+  if (record && receipt.logs) {
+    receipt = { ...receipt, logs: logsOfRequest(receipt.logs, record.safeAddress, versionsOf(record)) };
+  }
 
   // It is another transaction than the payment, like the approval before it. A normal wallet's payment may have gone
   // out after it unseen. (A Safe's nonce and a smart wallet's bundle tell that otherwise.)
@@ -2097,7 +2446,7 @@ async function executeAtomicBatchGroup(
   if (submitted && execution.via === "safe") await requoteSwaps(members, state);
 
   const allCalls = await buildBatchCalls(members);
-  const hooks = buildBatchSendHooks(members, state, opts);
+  const hooks = buildBatchSendHooks(members, state, walletClient, opts);
   const sendCalls = prepareStepSendCalls(walletClient, first, state, hooks);
   const [transactionHash, logs] = await sendCalls(
     "batch",
@@ -2114,9 +2463,10 @@ async function executeAtomicBatchGroup(
 function buildBatchSendHooks(
   members: TransactionStep[],
   state: ConsolidationState,
+  walletClient: WalletClient<HttpTransport, Chain, Account>,
   opts?: ExecuteOptions,
 ): StepSendHooks {
-  const hooks = buildStepSendHooks(members[0], state, opts);
+  const hooks = buildStepSendHooks(members[0], state, walletClient, opts);
   if (members.length > 1 && members[0].execution?.via === "safe") {
     hooks.safe.rebuildCalls = () => rebuildSwaps(members, state);
   }
@@ -2257,6 +2607,14 @@ function buildSmartStepHooks(
         if (planStep.id === step.id || stepIds.includes(planStep.id)) planStep.attempt = undefined;
       }
       opts?.onInterimState?.(structuredClone(state));
+      // It stays in the list until its step is stored as done: until then nothing else tells that after a reload.
+      const ids = openSends().filter((send) => send.runId === state.id && send.bundleId === bundle.id && !send.hasMore);
+      if (bundle.status === "confirmed" && ids.length > 0) {
+        updateSends(
+          ids.map(({ id }) => id),
+          (send) => ({ ...send, confirmed: send.confirmed ?? {} }), // onConfirmed adds its block
+        );
+      }
     },
     onProgress: (event) =>
       opts?.onStepProgress?.({
@@ -2281,8 +2639,10 @@ function buildSmartStepHooks(
 function buildStepSendHooks(
   step: TransactionStep,
   state: ConsolidationState,
+  walletClient: WalletClient<HttpTransport, Chain, Account>,
   opts?: ExecuteOptions,
-  keys?: () => string[] | undefined,
+  callKeys?: () => string[] | undefined,
+  counted?: () => Hex[],
 ): StepSendHooks {
   const batchId = step.execution?.batchId ?? step.id;
   const stepIds = state.plan
@@ -2291,7 +2651,7 @@ function buildStepSendHooks(
 
   const safe: SafeStepHooks = {
     getProposal: () => state.metadata?.safe?.proposals?.[batchId],
-    findExecution: findSafeExecution,
+    ...safeExecutionHooks(step, state),
     persistProposal: (record: SafeProposalRecord) => {
       state.metadata = {
         ...state.metadata,
@@ -2334,10 +2694,24 @@ function buildStepSendHooks(
       : {}),
   };
 
-  const save = () => opts?.onInterimState?.(structuredClone(state));
-  const attempt = buildAttemptHooks(step, state, save, undefined, keys);
-  return { safe, smart: buildSmartStepHooks(step, state, opts), attempt };
+  const gate = buildGate(step, state, walletClient, opts, { callKeys, counted });
+  return { safe, smart: buildSmartStepHooks(step, state, opts), gate };
 }
+
+/** The gate that everything goes through that this step asks a wallet or the Safe service. */
+const buildGate = (
+  step: TransactionStep,
+  state: ConsolidationState,
+  walletClient: WalletClient<HttpTransport, Chain, Account>,
+  opts?: ExecuteOptions,
+  more: Pick<StepGateOptions, "item" | "callKeys" | "counted"> = {},
+): SendGate =>
+  stepGate(step, state, {
+    ...more,
+    walletClient,
+    save: () => opts?.onInterimState?.(structuredClone(state)),
+    onWait: (chainId) => opts?.onStepProgress?.({ kind: "settling", stepId: step.id, chainId }),
+  });
 
 async function executeStep(
   step: TransactionStep,
@@ -2352,7 +2726,16 @@ async function executeStep(
   // takes the untouched EOA path. Plain-EOA steps never diverge from the
   // pre-Safe behavior.
   let keys: string[] | undefined;
-  const hooks = buildStepSendHooks(step, state, opts, () => keys);
+  // Hashes of this step that are known to be confirmed. What is sent now comes after those.
+  const counted: Hex[] = [];
+  const hooks = buildStepSendHooks(
+    step,
+    state,
+    walletClient,
+    opts,
+    () => keys,
+    () => counted,
+  );
   const sendStepCalls = prepareStepSendCalls(walletClient, step, state, hooks);
   // A normal wallet's retry goes on after the calls that already paid. Safes
   // send everything at once, and smart wallets keep their place in the bundle record.
@@ -2360,12 +2743,18 @@ async function executeStep(
     step.execution !== undefined ||
     isSmartAccount(toAccountsMap(state.accounts), attemptSender(step, state, walletClient.account.address));
   const paidCalls = viaAccount ? [] : await confirmedCalls(step, step.retryHints);
+  counted.push(...paidCalls.map(({ hash }) => hash));
   const keysBefore = step.attempt?.callKeys;
   const sendCalls: SendCallsFn = (txId, chainId, from, calls, mode, retryHints) => {
     keys = callKeys(calls, step.inputTokens);
-    const start = indexAfterPaid(keys, paidCalls, keysBefore);
+    const start = indexAfterPaid(
+      keys,
+      paidCalls.map(({ key }) => key),
+      keysBefore,
+    );
     if (start === null) {
-      throw new SendUncertainError(`Can't tell which calls of step ${step.id} still have to be sent`);
+      const error = new SendUncertainError(`Can't tell which calls of step ${step.id} still have to be sent`);
+      throw Object.assign(error, { isPartUnknown: true });
     }
     return sendStepCalls(txId, chainId, from, start > 0 ? calls.slice(start) : calls, mode, retryHints);
   };
@@ -2735,12 +3124,10 @@ async function executeStep(
       ): Promise<void> => {
         const isFinalCall = item === order.length - 1;
         const retryHints = item === hintedItem ? step.retryHints : undefined;
-        const attempt = buildAttemptHooks(
-          step,
-          state,
-          () => opts?.onInterimState?.(structuredClone(state)),
-          order.length > 1 ? item : undefined,
-        );
+        const gate = buildGate(step, state, walletClient, opts, {
+          item: order.length > 1 ? item : undefined,
+          counted: () => [...paid.values()].filter((hash) => hash !== undefined),
+        });
         totalValue += call.value;
 
         let hash: Hex;
@@ -2749,7 +3136,7 @@ async function executeStep(
           if (refuel) keepRefuel({ ...refuel, txHash: "" });
           try {
             const smart = buildSmartStepHooks(step, state, opts, item);
-            const sendDeposit = prepareStepSendCalls(walletClient, step, state, { ...hooks, smart });
+            const sendDeposit = prepareStepSendCalls(walletClient, step, state, { ...hooks, smart, gate });
             hash = (await sendDeposit("gas-topup", sourceChainId, sourceAddress, [call]))[0] as Hex;
           } catch (error) {
             const accepted =
@@ -2760,28 +3147,25 @@ async function executeStep(
         } else {
           const sent = await estimateAndSendTransaction(
             txClient,
-            { account: sourceAddress, ...call, chain: sourceChain },
-            retryHints,
             {
-              isFinalCall,
-              hooks: {
-                ...attempt,
-                onSent: (sent) => {
-                  if (refuel) keepRefuel({ ...refuel, txHash: sent.hash });
-                  attempt.onSent?.(sent);
-                },
+              ...gate,
+              onSent: (sent) => {
+                if (refuel) keepRefuel({ ...refuel, txHash: sent.hash });
+                gate.onSent?.(sent);
               },
             },
+            { account: sourceAddress, ...call, chain: sourceChain },
+            { ownHints: retryHints, isFinalCall },
           );
-          const { receipt, hash: mined } = await waitForSent(
+          const { receipt, hash: mined } = await waitAndCheck(
             sent.hash,
             (onReplaced) => waitForTransactionReceipt(txClient, { hash: sent.hash, onReplaced }),
             {
+              ...gate,
               onReplaced: (replaced) => {
                 if (refuel && replaced.mined) keepRefuel({ ...refuel, txHash: replaced.mined });
-                attempt.onReplaced?.(replaced);
+                gate.onReplaced?.(replaced);
               },
-              onReverted: attempt.onReverted,
             },
           );
           hash = mined;
@@ -3360,6 +3744,20 @@ const CLOCK_TOLERANCE_MS = 5 * 60_000;
 
 const sameHash = (a: string | undefined, b: Hex) => a?.toLowerCase() === b.toLowerCase();
 
+/** The requests of a Safe, each with its versions, that other steps and runs had executed by `hash`. */
+type OtherUse = { requests: Hex[][] } | "none" | "unknown";
+
+/** Who else names `hash`. `unknown` when one of them isn't a request of a Safe that is known, so it can be all of it. */
+function otherUses(record: ConsolidationState, steps: TransactionStep[], hash: Hex): OtherUse {
+  const users = steps.filter((step) => savedHashes(record, [step]).some((saved) => sameHash(saved, hash)));
+  if (users.length === 0) return "none";
+  const requests = users.flatMap(({ execution }) => {
+    const proposal = execution?.via === "safe" ? record.metadata?.safe?.proposals?.[execution.batchId] : undefined;
+    return proposal ? [versionsOf(proposal)] : [];
+  });
+  return requests.length === users.length ? { requests } : "unknown";
+}
+
 /** Every hash a run saved for these steps: results, steps, attempts, bundles and Safe executions. */
 function savedHashes(record: ConsolidationState, steps: TransactionStep[]): (string | undefined)[] {
   const ids = new Set(steps.map((step) => step.id));
@@ -3382,21 +3780,39 @@ function savedHashes(record: ConsolidationState, steps: TransactionStep[]): (str
 }
 
 /** Whether another saved run names `hash` as one of its own transactions; null when the saved runs can't be read. */
-function usedByAnotherRun(state: ConsolidationState, hash: Hex): boolean | null {
+function usedByAnotherRun(state: ConsolidationState, hash: Hex): OtherUse | null {
   if (!canReadRecords()) return null;
-  return Object.values(getSnapshot()).some((record) => {
-    if (record.id === state.id) return false;
-    // A payment sent again keeps its earlier tries here: any of them may be that run's payment.
-    const tries = (record.payment?.earlierTries ?? []).flatMap((attempt) => attempt.hashes);
-    return [...savedHashes(record, record.plan), ...tries].some((saved) => sameHash(saved, hash));
-  });
+  return allUses(
+    Object.values(getSnapshot()).map((record) => {
+      if (record.id === state.id) return "none";
+      // What was sent again keeps its earlier tries here: any of them may be what did it in that run.
+      const tries = [record.payment, ...(Array.isArray(record.plan) ? record.plan : [])].flatMap((one) =>
+        (one?.earlierTries ?? []).flatMap(({ hashes }) => hashes),
+      );
+      return tries.some((saved) => sameHash(saved, hash)) ? "unknown" : otherUses(record, record.plan, hash);
+    }),
+  );
+}
+
+function allUses(uses: OtherUse[]): OtherUse {
+  if (uses.includes("unknown")) return "unknown";
+  const requests = uses.flatMap((use) => (typeof use === "string" ? [] : use.requests));
+  return requests.length > 0 ? { requests } : "none";
+}
+
+/** The logs without those of requests that count for something else. Null when one of those isn't there. */
+function logsLeft(logs: Log[], safe: Address, requests: Hex[][]): Log[] | null {
+  const executed = safeExecutionsIn(logs, safe).map(({ safeTxHash }) => safeTxHash);
+  if (!requests.every((versions) => executed.some((one) => hasRequest(versions, one)))) return null;
+  const theirs = new Set(requests.flatMap((versions) => logsOfRequest(logs, safe, versions)));
+  return logs.filter((log) => !theirs.has(log));
 }
 
 /** Whether this run saved `hash` for one of its steps other than the payment. */
-function usedByOtherStep(state: ConsolidationState, payment: TransactionStep, hash: Hex): boolean {
+function usedByOtherStep(state: ConsolidationState, payment: TransactionStep, hash: Hex): OtherUse {
   const others = state.plan.filter((step) => step.id !== payment.id);
   // A payment batched with nothing shares no bundle or proposal with them.
-  return savedHashes(state, others).some((saved) => sameHash(saved, hash));
+  return otherUses(state, others, hash);
 }
 
 /** Whether the logs show the smart wallet or Safe `holder` itself running its calls, and only with success. */
@@ -3479,12 +3895,13 @@ function callsOf(kind: "smart" | "safe", holder: Address, tx: { to: Address | nu
 export async function checkPayment(state: ConsolidationState, hash: Hex): Promise<PaymentCheck> {
   const step = paymentStep(state);
   if (!step || step.exactAmount === undefined) return { ok: false, reason: "This run has no payment." };
-  if (usedByOtherStep(state, step, hash)) {
-    return { ok: false, reason: "This transaction is one of this run's own steps." };
-  }
+  const usedHere = usedByOtherStep(state, step, hash);
+  const isOwnStep: PaymentCheck = { ok: false, reason: "This transaction is one of this run's own steps." };
+  if (usedHere === "unknown") return isOwnStep;
   const usedElsewhere = usedByAnotherRun(state, hash);
   if (usedElsewhere === null) return { ok: false, reason: PAYMENT_UNCHECKED };
-  if (usedElsewhere) return { ok: false, reason: "Another run already counts this transaction." };
+  const isCounted: PaymentCheck = { ok: false, reason: "Another run already counts this transaction." };
+  if (usedElsewhere === "unknown") return isCounted;
   const amount = step.exactAmount;
   const { token, walletAddress: recipient } = step.outputToken;
   const holder = step.inputTokens[0].walletAddress;
@@ -3498,7 +3915,14 @@ export async function checkPayment(state: ConsolidationState, hash: Hex): Promis
     if ((Number(block.timestamp) + 1) * 1000 + CLOCK_TOLERANCE_MS <= state.createdAt) {
       return { ok: false, reason: "This transaction is from before this payment." };
     }
-    const logs = (receipt.logs ?? []) as Log[];
+    let logs = (receipt.logs ?? []) as Log[];
+    // Executing requests of a Safe it can have done more than what those count it for.
+    const others = allUses([usedHere, usedElsewhere]);
+    if (typeof others !== "string") {
+      const left = logsLeft(logs, holder, others.requests);
+      if (!left || safeExecutionsIn(left, holder).length === 0) return usedHere === "none" ? isCounted : isOwnStep;
+      logs = left;
+    }
 
     if (!isAddressEqual(token, zeroAddress)) {
       const transfers = parseEventLogs({ abi: erc20Abi, eventName: "Transfer", logs });

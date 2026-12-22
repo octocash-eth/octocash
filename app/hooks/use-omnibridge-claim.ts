@@ -4,7 +4,9 @@ import { useConfig } from "wagmi";
 import { getWalletClient } from "wagmi/actions";
 import { USDC } from "~/data/token-contracts";
 import { executeOmnibridgeClaim, retrieveOmnibridgeClaims } from "~/lib/omnibridge";
+import type { GoOnAnyway } from "~/lib/open-sends";
 import { prepareSendCalls, type SendCallsFn } from "~/lib/send-calls";
+import { claimGate } from "~/lib/send-gate";
 
 /**
  * Manual recovery for a stuck Gnosis->mainnet Omnibridge transfer: given the
@@ -15,7 +17,7 @@ import { prepareSendCalls, type SendCallsFn } from "~/lib/send-calls";
 export function useOmnibridgeClaim() {
   const config = useConfig();
 
-  const claim = async (transactionHash: string, signal?: AbortSignal) => {
+  const claim = async (transactionHash: string, signal?: AbortSignal, answer?: GoOnAnyway) => {
     // Resolved lazily (not via useWalletClient) so the always-mounted
     // manual-claim dialog doesn't keep a wallet-client query subscription
     // alive that refetches over RPC on every remount while closed.
@@ -31,7 +33,10 @@ export function useOmnibridgeClaim() {
       throw new Error("No Omnibridge messages found.");
     }
 
-    const sendCalls: SendCallsFn = prepareSendCalls(walletClient as WalletClient<HttpTransport, Chain, Account>);
+    const sendCalls: SendCallsFn = prepareSendCalls(
+      walletClient as WalletClient<HttpTransport, Chain, Account>,
+      claimGate(answer),
+    );
 
     const tokenOut = {
       token: USDC[mainnet.id],

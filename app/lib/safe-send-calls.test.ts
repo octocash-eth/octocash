@@ -36,6 +36,7 @@ import { getPublicClient } from "./public-client";
 import { approvedHashSignature, mayBePosted, readSafeInfo, SafeQueueBlockedError, signSafeTx } from "./safe";
 import { nextSafeNonce, prepareStepSendCalls, type SafeStepHooks, type StepSendHooks } from "./safe-send-calls";
 import { prepareSendCalls, SendCallsError } from "./send-calls";
+import { stepGate } from "./send-gate";
 
 const SAFE = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as Address;
 const OWNER = "0x1111111111111111111111111111111111111111" as Address;
@@ -99,12 +100,14 @@ function makeHooks(state: ConsolidationState): StepSendHooks & { persisted: Safe
     persisted,
     safe,
     smart: { getBundle: () => undefined, persistBundle: vi.fn(), onProgress: vi.fn() },
+    gate: stepGate(state.plan[0], state, { walletClient, save: () => true }),
   };
 }
 
 const eoaSend = vi.fn();
 
 beforeEach(() => {
+  localStorage.clear();
   vi.clearAllMocks();
   vi.mocked(prepareSendCalls).mockReturnValue(eoaSend);
   eoaSend.mockResolvedValue(["0xexechash", [[]]]);
@@ -1065,11 +1068,20 @@ describe("the Safe's queue", () => {
     test("its number was used by another transaction: a new one from the queue", async () => {
       safeAt(10, 2);
       queue(waiting(10), waiting(11));
-      const { hooks, saved, send } = setup(record({ status: "superseded" }));
+      const { hooks, saved, send } = setup(record({ status: "superseded", outcome: "replaced" }));
       await expect(send()).rejects.toThrow();
       expect(hooks.safe.findExecution).toHaveBeenCalledTimes(1);
       expect(postedNumbers()).toEqual([12]);
       expect(saved()?.replacedTxHashes).toBeUndefined();
+    });
+
+    test("and not while the chain didn't settle what used its number: both could be executed", async () => {
+      safeAt(10, 2);
+      queue(waiting(10), waiting(11));
+      const { send } = setup(record({ status: "superseded" }));
+      await expect(send()).rejects.toBeInstanceOf(SendUncertainError);
+      expect(signSafeTx).not.toHaveBeenCalled();
+      expect(postedNumbers()).toEqual([]);
     });
 
     test("its number was used by ours: settled, nothing new", async () => {
@@ -1082,20 +1094,12 @@ describe("the Safe's queue", () => {
   });
 });
 
-describe("attempt hooks", () => {
-  const attempt = { onBeforeSend: vi.fn(), onSent: vi.fn(), onNotSent: vi.fn() };
-
-  test.each([
-    ["a plain step", EOA],
-    ["a claim sent by the owner of a Safe", OWNER],
-    ["a Safe's execTransaction", SAFE],
-  ])("%s passes them to the wallet's own transaction", async (_name, from) => {
+describe("the gate", () => {
+  test("is the one that the wallet's own transactions go through", () => {
     const step = makeStep(1);
     const state = makeState(step);
-    const sendCalls = prepareStepSendCalls(walletClient, step, state, { ...makeHooks(state), attempt });
-
-    await sendCalls("swap", 10, from, CALLS);
-
-    expect(eoaSend.mock.calls[0][6]).toBe(attempt);
+    const hooks = makeHooks(state);
+    prepareStepSendCalls(walletClient, step, state, hooks);
+    expect(prepareSendCalls).toHaveBeenCalledExactlyOnceWith(walletClient, hooks.gate);
   });
 });

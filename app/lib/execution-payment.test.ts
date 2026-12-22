@@ -17,7 +17,11 @@ import {
 } from "viem";
 import { entryPoint07Address } from "viem/account-abstraction";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import { answerOf } from "~/hooks/use-consolidation-execution";
 import { makeToken, WALLET } from "../../test/test-helpers";
+import type { GoOnAnyway } from "./open-sends";
+import { forgetUnsavedSends } from "./open-sends";
+import { withSendAgain } from "./payment-topup";
 import type { ConsolidationState, SendAttempt, TransactionStep } from "./types";
 
 // The executor with `./send-calls` real, as in execution-resume.test.ts: what counts is what the wallet is asked to send.
@@ -225,9 +229,10 @@ const makeRun = (plan: TransactionStep[], overrides: Partial<ConsolidationState>
 
 const stored = (state: ConsolidationState): ConsolidationState => parse(stringify(state));
 
-async function run(state: ConsolidationState) {
+async function run(state: ConsolidationState, goOnAnyway?: GoOnAnyway) {
   let final = state;
-  for await (const s of executeConsolidationPlan(stored(state), wallet, { onInterimState: () => true })) final = s;
+  for await (const s of executeConsolidationPlan(stored(state), wallet, { onInterimState: () => true, goOnAnyway }))
+    final = s;
   return stored(final);
 }
 
@@ -264,6 +269,8 @@ let quoted: bigint;
 let hashes: number;
 
 beforeEach(() => {
+  localStorage.clear();
+  forgetUnsavedSends();
   vi.clearAllMocks();
   localStorage.clear();
   for (const mock of [sendTransaction, walletSendCalls]) mock.mockReset();
@@ -321,6 +328,7 @@ describe("the payment sends its fixed amount", () => {
 
   test("sends exactly the amount after an earlier step brought more or less than planned", async () => {
     for (const brought of [600_000000n, 1400_000000n]) {
+      localStorage.clear(); // the same run from the start
       sendTransaction.mockClear();
       swapOutput = brought;
 
@@ -491,6 +499,7 @@ describe("the payment is never sent twice", () => {
     expect(final.status).toBe("completed");
     expect(paid()).toEqual([{ to: RECIPIENT, amount: 2000_000000n }]);
     // A Retry after a failure there sends once more only because nothing went out: the wallet refused.
+    localStorage.clear(); // the same run from the start
     sendTransaction.mockClear();
     sendTransaction.mockRejectedValueOnce(Object.assign(new Error("User rejected the request."), { code: 4001 }));
     const rejected = await run(executingPay(undefined));
@@ -525,9 +534,20 @@ describe("the payment is never sent twice", () => {
       );
     };
 
-    const sent = await run(again(2000_000000n));
+    // Nonce 4 is used by now, maybe by the first try.
+    expectPaused(await run(again(2000_000000n)), "PAYMENT_UNCERTAIN");
+    expect(sendTransaction).not.toHaveBeenCalled();
+
+    chain.latestNonce = 4;
+    localStorage.clear();
+    const shown = publicClient.getTransaction.getMockImplementation() as typeof publicClient.getTransaction;
+    publicClient.getTransaction.mockImplementation(async () => ({ nonce: 4, blockNumber: null }) as never); // a node shows it
+    const asked = await run(again(2000_000000n));
+    expectPaused(asked, "PAYMENT_UNCERTAIN");
+    const sent = await run(withSendAgain(asked) as ConsolidationState, answerOf(asked));
     expect(sent.status).toBe("completed");
     expect(sendTransaction).toHaveBeenCalledWith(expect.objectContaining({ nonce: 4 }));
+    publicClient.getTransaction.mockImplementation(shown);
 
     // The money is gone: the first try may have taken it. That is no shortfall to fill with more.
     sendTransaction.mockClear();
@@ -563,6 +583,24 @@ describe("the payment is never sent twice", () => {
 
     expect(final.results.pay.error?.code).not.toBe("PAYMENT_UNCERTAIN");
     expect(walletSendCalls).toHaveBeenCalledTimes(1);
+  });
+
+  test("a payment asked for from a normal wallet that is a smart wallet by now: pauses, and sends nothing", async () => {
+    const accounts = {
+      [WALLET]: {
+        kind: "smart" as const,
+        address: WALLET,
+        deployments: { 1: { chainId: 1, atomic: "supported" as const } },
+        fetchedAt: 0,
+      },
+    };
+    for (const sent of [attempt(5, h(1)), { startedAt: 1, nonce: 5, sent: [] }]) {
+      const paused = await run({ ...executingPay(sent), accounts } as ConsolidationState);
+      expectPaused(paused, "PAYMENT_UNCERTAIN");
+      expectPaused(await run(retry(paused)), "PAYMENT_UNCERTAIN");
+    }
+    expect(sendTransaction).not.toHaveBeenCalled();
+    expect(walletSendCalls).not.toHaveBeenCalled();
   });
 
   test("a pending payment the network knows is waited for, not sent", async () => {
@@ -776,6 +814,43 @@ describe("verifyPayment", () => {
     expect(await verifyPayment(own, h(9))).toBe(true);
   });
 
+  test("checkPayment: one transaction that executed requests of a Safe for two runs", async () => {
+    const executed = (safeTxHash: Hex) => ({
+      address: SAFE,
+      topics: [toEventSelector("ExecutionSuccess(bytes32,uint256)")],
+      data: encodeAbiParameters([{ type: "bytes32" }, { type: "uint256" }], [safeTxHash, 0n]),
+    });
+    const transfer = transferLog(USDC, SAFE, RECIPIENT, 2000_000000n);
+    const fromSafe = (id: string, safeTxHash?: Hex, transactionHash?: Hex) => ({
+      ...makeRun([
+        pay({
+          ...(transactionHash ? { status: "success", transactionHash } : {}),
+          inputTokens: [makeToken(USDC, 2000_000000n, 1, { walletAddress: SAFE })],
+          execution: { via: "safe", safeAddress: SAFE, ownerAddress: WALLET, threshold: 2, batchId: "pay" } as never,
+        }),
+      ]),
+      id,
+      ...(safeTxHash
+        ? { metadata: { safe: { proposals: { pay: { chainId: 1, safeAddress: SAFE, safeTxHash } as never } } } }
+        : {}),
+    });
+    const counted = { ok: false, reason: "Another run already counts this transaction." };
+    chain.txs.set(h(9), { from: SOMEONE, to: SOMEONE, value: 0n });
+    storeConsolidation(fromSafe("run-other", h(31), h(9)));
+
+    mine(h(9), "success", [transfer, executed(h(31)), { ...transfer }, executed(h(32))]);
+    expect(await checkPayment(fromSafe("run-mine"), h(9))).toEqual({ ok: true });
+    // The one transfer is the other run's, whatever else was executed.
+    mine(h(9), "success", [transfer, executed(h(31)), executed(h(32))]);
+    expect((await checkPayment(fromSafe("run-mine"), h(9))).ok).toBe(false);
+    mine(h(9), "success", [transfer, executed(h(31))]);
+    expect(await checkPayment(fromSafe("run-mine"), h(9))).toEqual(counted);
+    // It isn't known which request the other run had.
+    storeConsolidation(fromSafe("run-other", undefined, h(9)));
+    mine(h(9), "success", [transfer, executed(h(31)), { ...transfer }, executed(h(32))]);
+    expect(await checkPayment(fromSafe("run-mine"), h(9))).toEqual(counted);
+  });
+
   test("verifyPayment: when the saved runs can't be read, a hash is unchecked", async () => {
     withTransfer(transferLog(USDC, WALLET, RECIPIENT, 2000_000000n));
     localStorage.setItem("octocash:consolidations", "not superjson");
@@ -823,6 +898,17 @@ describe("verifyPayment", () => {
       ok: false,
       reason: "Another run already counts this transaction.",
     });
+    // So does a step that was sent again.
+    const step = pay({ status: "failed", inputTokens: [makeToken(USDC, 2000_000000n, 1)] });
+    const earlierTries = [{ at: 1, hashes: [h(12)], sameNonce: false }];
+    expect(
+      storeConsolidation(
+        makeRun([{ ...step, exactAmount: undefined, earlierTries }], { id: "run-8", status: "paused" }),
+      ),
+    ).toBe(true);
+    mine(h(12), "success", [transferLog(USDC, WALLET, RECIPIENT, 2000_000000n)]);
+    chain.txs.set(h(12), { from: WALLET, to: USDC, value: 0n });
+    expect(await checkPayment(usdcPayment(), h(12))).toMatchObject({ ok: false });
     // This run's own record doesn't count against it.
     expect(await verifyPayment({ ...other, id: "run-0" }, h(9))).toBe(true);
   });

@@ -13,12 +13,21 @@ import { isReplacedInSafe, moneyPlace, runOutcome, unsureAbout } from "~/lib/run
 import { holderWord } from "~/lib/run-scope";
 import { currentPhase, tokenText } from "~/lib/run-totals";
 import { lastTryText, type SafeWait, safeRequestOf } from "~/lib/safe-wait";
+import { mayOutliveNumber } from "~/lib/settle-proposal";
 import { getChainName } from "~/lib/tokens";
 import { type ConsolidationState, ERROR_CODES, type TransactionError } from "~/lib/types";
 import { formatAddress } from "~/lib/utils";
 import { RunAmounts } from "./run-amounts";
 import { InfoCard, Obstacles, RunLayout, withHistoryLink } from "./run-layout";
-import { type PaymentActions, paymentPauseOf, paymentPauseText, ShortChoices, UnsureChoices } from "./run-payment";
+import {
+  PaidBeforeChoices,
+  PaidBeforeList,
+  type PaymentActions,
+  paymentPauseOf,
+  paymentPauseText,
+  ShortChoices,
+  UnsureChoices,
+} from "./run-payment";
 import { CHECK_PAID_ELSEWHERE, RunSignatures, SafeLink, WaitPhase, waitInfo } from "./run-signatures";
 import { RunSteps } from "./run-steps";
 import { RunSummary } from "./run-summary";
@@ -113,11 +122,25 @@ function errorHere(
 
 /** The text of these already says that it may have been sent. */
 const SAYS_MAYBE_SENT = new Set<string>([
+  ERROR_CODES.NONCE_IGNORED,
   ERROR_CODES.SEND_UNCERTAIN,
   ERROR_CODES.TIMEOUT,
   ERROR_CODES.BUNDLE_NOT_CONFIRMED,
   ERROR_CODES.SAFE_CONFIRMATION_TIMEOUT,
 ]);
+
+/** These are answered with "Continue anyway". */
+const EARLIER_QUESTIONS = new Set<string>([
+  ERROR_CODES.EARLIER_SEND_OPEN,
+  ERROR_CODES.EARLIER_SEND_LANDED,
+  ERROR_CODES.WOULD_CANCEL_EARLIER,
+  ERROR_CODES.EARLIER_SENDS_UNREADABLE,
+]);
+
+/** What the step itself sent can still go through. These are answered with "Send again anyway". */
+const UNSURE_SENDS = new Set<string>([ERROR_CODES.SEND_UNCERTAIN, ERROR_CODES.NONCE_IGNORED]);
+/** Then there is something to look for, so the main button says that it looks. */
+const LOOKS_AGAIN = new Set<string>([...UNSURE_SENDS, ERROR_CODES.TIMEOUT, ERROR_CODES.TX_NOT_BROADCAST]);
 
 const UNSURE_ABOUT = { this: "this", earlier: "an earlier try", part: "part of this" };
 
@@ -152,6 +175,10 @@ interface RunPausedProps {
   onRetry: () => void;
   /** Makes a new request for the one with this hash, which was replaced or failed in its Safe. */
   onAskAgain?: (safeTxHash: Hex) => void;
+  /** Goes on although something sent before can still go through as well, or gets cancelled by it. */
+  onGoOnAnyway?: () => void;
+  /** Goes on, and never asks again about what it stopped for: that isn't in the wallet. */
+  onForgetEarlier?: () => void;
   onSkip: () => void;
   /** The ways out of a payment that paused: without them only Retry is offered. */
   payment?: PaymentActions;
@@ -162,9 +189,10 @@ interface RunPausedProps {
 const NO_PAYMENT_ACTIONS: PaymentActions = {
   addTopUp: () => {},
   keepMoney: () => {},
-  sendAgain: async () => undefined,
+  sendAgain: () => {},
   confirmPaid: async () => false,
   closeWithoutOutcome: () => {},
+  closeAsPaid: () => {},
 };
 
 export function RunPaused({
@@ -179,6 +207,8 @@ export function RunPaused({
   onResume,
   onRetry,
   onAskAgain = () => {},
+  onGoOnAnyway = () => {},
+  onForgetEarlier = () => {},
   onSkip,
   payment = NO_PAYMENT_ACTIONS,
   wait = null,
@@ -191,10 +221,18 @@ export function RunPaused({
     else action();
   };
   const failed = state.plan.find(({ status }) => status === "failed");
-  const isUncertain = failed?.error?.code === ERROR_CODES.SEND_UNCERTAIN;
+  const isUncertain = UNSURE_SENDS.has(failed?.error?.code ?? "");
+  // When it couldn't be sent again, asking once more helps nobody: first something has to change.
+  const isPartUnknown = failed?.error?.isPartUnknown === true;
+  const canSendAgain = isUncertain && !failed?.error?.isRepeated && !isPartUnknown;
   const mayBeSent = failed !== undefined && runOutcome(state).steps.get(failed.id)?.mayBeSent === true;
   const request = safeRequestOf(state);
-  if (wait && request) {
+  // Stopped because of something else that was sent: that has its own answer, also for a request in a Safe.
+  const isEarlierOpen = EARLIER_QUESTIONS.has(failed?.error?.code ?? "");
+  // The same payment went through. Retry isn't offered for that: it would only ask again.
+  const paidBefore = failed?.error?.paidBefore;
+  const canForget = isEarlierOpen && failed?.error?.areUntraceable === true;
+  if (wait && request && !isEarlierOpen && !paidBefore) {
     const { error } = failed ?? {};
     const said = lastTryText(wait, error?.code);
     const own = error && said === "own-text" ? errorHere(error, true) : null;
@@ -243,16 +281,22 @@ export function RunPaused({
   const isShared = safeStep !== null && safeStep.threshold > 1;
   const queueUrl = failed && safeStep ? safeAppQueueUrl(failed.chainId, safeStep.safeAddress) : undefined;
   const isBlocked = failed?.error?.code === ERROR_CODES.SAFE_QUEUE_BLOCKED;
+  // What this run would be a second one of.
+  const waiting = isEarlierOpen ? failed?.error?.inSafe : undefined;
+  const waitingUrl = waiting && safeAppQueueUrl(waiting.chainId, waiting.address);
   const missing = isConnecting ? [] : missingSigners;
   // The others can still execute a request that is in the Safe, so leaving it out could pay twice.
   const isInQueue = request !== null && request.record.status !== "superseded";
   const isSkipShown = failed !== undefined && (canSkip || isConnecting) && !isInQueue;
+  const stepRecord = safeStep && state.metadata?.safe?.proposals?.[safeStep.batchId];
+  const mayStillLand = failed && stepRecord ? mayOutliveNumber(failed, stepRecord, state) : false;
   const isDisabled = isConnecting || otherRun !== null;
   // The payment itself never goes on by Retry alone: it is short, it may be out, or Retry only looks for it.
   // "Check again" isn't for a request to other owners: with a saved one Retry looks it up, without one it can't.
   const paymentPause = paymentPauseOf(state, failed);
   const pause = isShared && paymentPause === "maybe-out" ? null : paymentPause;
-  const isPaymentAnswer = pause === "short" || pause === "unsure";
+  const isLooking = pause === "maybe-out" || LOOKS_AGAIN.has(failed?.error?.code ?? "");
+  const isPaymentAnswer = pause === "short" || pause === "unsure" || paidBefore !== undefined;
   // A payment that stopped on its own after a try that may have gone out: its money may be with the recipient.
   const pay = paymentStep(state);
   // A saved request has one number in the Safe, so it can't be paid twice.
@@ -265,11 +309,13 @@ export function RunPaused({
     (!hasRequest || (state.payment?.earlierTries?.length ?? 0) > 0);
   // A newer question (another try, or one from another tab) gets fresh answers.
   const unsureKey = `${state.payment?.earlierTries?.length ?? 0}:${pay?.attempt?.nonce ?? ""}:${pay?.attempt?.startedAt ?? ""}`;
-  const error = pause
-    ? paymentPauseText(state, pause)
-    : failed
-      ? failed.error && errorHere(failed.error, mayBeSent, isShared)
-      : INTERRUPTED;
+  const error = paidBefore
+    ? { title: failed?.error?.title ?? "", message: "Nothing new was sent." }
+    : pause
+      ? paymentPauseText(state, pause)
+      : failed
+        ? failed.error && errorHere(failed.error, mayBeSent, isShared)
+        : INTERRUPTED;
   const choices = {
     state,
     actions: payment,
@@ -293,7 +339,8 @@ export function RunPaused({
             resume.
           </p>
         )}
-        {place && !pause && !isEarlierPaymentOut && <p>{place}</p>}
+        {paidBefore && <PaidBeforeList state={state} paidBefore={paidBefore} />}
+        {place && !pause && !paidBefore && !isEarlierPaymentOut && <p>{place}</p>}
         {failed?.exactAmount !== undefined && isReplacedInSafe(state, failed) && <p>{CHECK_PAID_ELSEWHERE}</p>}
         {isEarlierPaymentOut && (
           <p>
@@ -301,10 +348,15 @@ export function RunPaused({
             {isShared ? "the queue and history of this Safe" : "your wallet's activity"} first.
           </p>
         )}
-        {mayBeSent && !pause && isShared && !isEarlierPaymentOut && (
+        {mayBeSent && !pause && isShared && !isEarlierPaymentOut && !isEarlierOpen && (
           <p>Look in this Safe's queue first: the request may be waiting there.</p>
         )}
-        {((mayBeSent && isShared) || isBlocked) && pause !== "short" && queueUrl && (
+        {waitingUrl && (
+          <p>
+            <SafeLink url={waitingUrl}>View the waiting request in Safe</SafeLink>
+          </p>
+        )}
+        {!waitingUrl && ((mayBeSent && isShared) || isBlocked) && pause !== "short" && queueUrl && (
           <p>
             <SafeLink url={queueUrl}>View it in Safe</SafeLink>
           </p>
@@ -312,16 +364,29 @@ export function RunPaused({
         {mayBeSent && !pause && !isShared && !SAYS_MAYBE_SENT.has(failed.error?.code ?? "") && (
           <p>We can't tell if {UNSURE_ABOUT[unsureAbout(failed)]} was sent, so check your wallet's activity first.</p>
         )}
+        {paidBefore && <PaidBeforeChoices {...choices} onPayAgain={confirmFirst(onGoOnAnyway)} />}
         {pause === "short" && <ShortChoices {...choices} />}
-        {pause === "unsure" && <UnsureChoices key={unsureKey} {...choices} />}
+        {pause === "unsure" && <UnsureChoices key={unsureKey} {...choices} onCheckAgain={onRetry} />}
         {isPaymentAnswer ? null : isUncertain && missing.length === 0 ? (
           <p>
+            {isPartUnknown
+              ? "Part of this step went through, but we can't tell which part is left, so it can't be sent again. Skip it, and start a new run for what is left in your wallet. "
+              : !canSendAgain
+                ? "We couldn't send it again, so nothing new was sent. Check again keeps looking. "
+                : isShared
+                  ? "Check again looks for the request. Send again anyway makes a new one, next to one that may be there already, and then the owners can execute both. "
+                  : "Check again looks if it went through, and never sends a second one next to it. If you choose Send again anyway, both can go through. "}
             {isShared
-              ? "Retry makes a new request, next to one that may be there already. Skip and continue leaves this step out, and every step that needs it, but the owners can still execute a request that is there."
-              : "Retry sends this step again. If it keeps pausing here, choose Skip and continue, which leaves out this step and every step that needs it."}
+              ? "Skip and continue leaves this step out, and every step that needs it, but the owners can still execute a request that is there."
+              : "Skip and continue leaves out this step and every step that needs it."}
           </p>
         ) : (
-          isSkipShown && <p>Skip and continue leaves this step out, and every step that needs it.</p>
+          isSkipShown && (
+            <p>
+              Skip and continue leaves this step out, and every step that needs it.
+              {mayStillLand && " What was sent may still go through, also after you skip this step."}
+            </p>
+          )
         )}
         {!isPaymentAnswer && (
           <div className="mt-2 w-full space-y-3">
@@ -342,10 +407,39 @@ export function RunPaused({
                   >
                     {isStarting
                       ? "Starting…"
-                      : isEarlierPaymentOut
-                        ? // An earlier try may have gone out (said above), so going on may pay twice.
-                          "Send again anyway"
-                        : `${pause === "maybe-out" ? "Check again" : failed ? "Retry" : "Resume"}${anyway}`}
+                      : isEarlierOpen || isEarlierPaymentOut || isLooking
+                        ? `Check again${anyway}`
+                        : `${failed ? "Retry" : "Resume"}${anyway}`}
+                  </Button>
+                )}
+                {canSendAgain && missing.length === 0 && (
+                  <Button
+                    variant="outline"
+                    onClick={confirmFirst(onGoOnAnyway)}
+                    disabled={isDisabled || isStarting}
+                    className="h-11 px-6 max-sm:h-12"
+                  >
+                    {mustConfirm ? "Send again" : "Send again anyway"}
+                  </Button>
+                )}
+                {isEarlierOpen && missing.length === 0 && (
+                  <Button
+                    variant="outline"
+                    onClick={confirmFirst(onGoOnAnyway)}
+                    disabled={isDisabled || isStarting}
+                    className="h-11 px-6 max-sm:h-12"
+                  >
+                    {mustConfirm ? "Continue" : "Continue anyway"}
+                  </Button>
+                )}
+                {canForget && missing.length === 0 && (
+                  <Button
+                    variant="outline"
+                    onClick={confirmFirst(onForgetEarlier)}
+                    disabled={isDisabled || isStarting}
+                    className="h-11 px-6 max-sm:h-auto max-sm:min-h-12 max-sm:whitespace-normal"
+                  >
+                    It isn't in my wallet, don't ask again
                   </Button>
                 )}
                 {isSkipShown && (

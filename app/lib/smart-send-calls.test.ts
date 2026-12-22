@@ -1,5 +1,6 @@
 import type { Address, Hex } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import { newGate } from "../../test/gate";
 import type { SendCallsBundleRecord, SmartStepExecution } from "./types";
 
 vi.mock("./send-calls", async (importOriginal) => ({
@@ -79,6 +80,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xbundlehash");
@@ -102,6 +104,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(sendCallsBundle).toHaveBeenCalledTimes(2);
@@ -127,6 +130,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xseq");
@@ -150,6 +154,7 @@ describe("sendCallsViaSmart", () => {
         calls: CALLS,
         mode: "atomic-batch",
         hooks: makeHooks(),
+        gate: newGate(),
       });
 
     await expect(send(true)).rejects.toThrow(/atomic/i);
@@ -169,9 +174,11 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-multicall",
       hooks,
+      gate: newGate(),
     });
 
     const sent = vi.mocked(sendCallsBundle).mock.calls[0][1];
+    if (!("calls" in sent)) throw new Error("nothing was sent");
     expect(sent.calls).toHaveLength(1);
     expect(sent.calls[0].to).toBe("0xcA11bde05977b3631167028862bE2a173976CA11");
     expect(sent.calls[0].data).toContain("82ad56cb"); // aggregate3 selector
@@ -190,6 +197,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xbundlehash");
@@ -213,6 +221,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xminedhash");
@@ -234,6 +243,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xanchored");
@@ -254,6 +264,7 @@ describe("sendCallsViaSmart", () => {
         calls: CALLS,
         mode: "atomic-steps",
         hooks,
+        gate: newGate(),
       }),
     ).rejects.toThrow(/Cannot verify the previous call bundle/);
     expect(sendCallsBundle).not.toHaveBeenCalled();
@@ -275,6 +286,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     expect(hash).toBe("0xbundlehash");
@@ -299,6 +311,7 @@ describe("sendCallsViaSmart", () => {
         calls: CALLS,
         mode: "atomic-steps",
         hooks,
+        gate: newGate(),
       }),
     ).rejects.toMatchObject({ name: "SendUncertainError" });
     expect(sendCallsBundle).not.toHaveBeenCalled();
@@ -320,6 +333,7 @@ describe("sendCallsViaSmart", () => {
       calls: CALLS,
       mode: "atomic-steps",
       hooks,
+      gate: newGate(),
     });
 
     // Only call index 1 is re-sent — call 0 already mined.
@@ -343,6 +357,7 @@ describe("sendCallsViaSmart", () => {
         calls: CALLS,
         mode: "atomic-steps",
         hooks,
+        gate: newGate(),
       }),
     ).rejects.toMatchObject({ name: "SendCallsError", bundleId: "bundle-x" });
   });

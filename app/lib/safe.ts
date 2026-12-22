@@ -23,6 +23,7 @@ import {
 import { multiSendCallOnlyFor } from "~/data/safe-contracts";
 import { getPublicClient, retryOnRateLimit } from "~/lib/public-client";
 import type { SafeProposalRecord } from "~/lib/types";
+import { type Permission, spendPermission } from "./send-permission";
 
 /**
  * Minimal Gnosis Safe (>=1.3.0) transaction primitives, hand-rolled on viem —
@@ -239,7 +240,7 @@ export function hashSafeTx(chainId: number, safe: Address, tx: SafeTxData): Hex 
  * EIP-712 signature over the SafeTx, requested from `owner` — which the
  * connector may expose alongside other accounts (the same multi-account
  * assumption eoaSend's `from` forwarding relies on), so the signer need not
- * be the wallet's active account.
+ * be the wallet's active account. `permission` comes from the gate (send-gate.ts).
  */
 export async function signSafeTx(
   client: WalletClient<HttpTransport, Chain, ViemAccount>,
@@ -247,7 +248,10 @@ export async function signSafeTx(
   safe: Address,
   tx: SafeTxData,
   owner: Address,
+  permission: Permission,
 ): Promise<Hex> {
+  const safeTxHash = hashSafeTx(chainId, safe, tx);
+  spendPermission(permission, { kind: "sign", chainId, wallet: owner, safe, number: tx.nonce, safeTxHash });
   return client.signTypedData({ account: owner, ...safeTxTypedData(chainId, safe, tx) });
 }
 
@@ -275,6 +279,15 @@ export function mayBePosted(record: SafeProposalRecord): boolean {
 }
 
 /**
+ * The Safe's mark for "approved on chain": v is 1 and r the owner. The middle part says nothing, so a service may fill
+ * it in differently.
+ */
+export function isApprovalMark(owner: Address, signature: Hex): boolean {
+  const mark = signature.toLowerCase();
+  return mark.length === 132 && mark.endsWith("01") && mark.slice(26, 66) === owner.slice(2).toLowerCase();
+}
+
+/**
  * Whether the execTransaction of this request is also valid at a later number. A real signature is for the request's
  * hash, which has the number in it: once that is used, it can never be executed. But the sentinel of whoever sends it is
  * accepted for any hash. The Safe only checks as many signatures as it needs then, so one such sentinel is enough. Also
@@ -283,9 +296,7 @@ export function mayBePosted(record: SafeProposalRecord): boolean {
 export function isValidAtAnyNumber({ confirmations, executor, sentBefore }: SafeProposalRecord): boolean {
   if (sentBefore?.isAnyNumber) return true;
   return confirmations.some(
-    ({ owner, signature }) =>
-      owner.toLowerCase() === executor.toLowerCase() &&
-      signature.toLowerCase() === approvedHashSignature(owner).toLowerCase(),
+    ({ owner, signature }) => owner.toLowerCase() === executor.toLowerCase() && isApprovalMark(owner, signature),
   );
 }
 
@@ -400,16 +411,41 @@ const EXECUTION_EVENTS_INDEXED = parseAbi([
 
 /** The Safe transactions `logs` show as executed by `safe`, and whether their calls succeeded. */
 export function safeExecutionsIn(logs: Log[], safe: Address): { safeTxHash: Hex; success: boolean; hash: Hex }[] {
-  return parseEventLogs({ abi: [...EXECUTION_EVENTS, ...EXECUTION_EVENTS_INDEXED], logs })
-    .filter((log) => log.address.toLowerCase() === safe.toLowerCase())
-    .map((log) => ({
-      safeTxHash: log.args.txHash,
-      success: log.eventName === "ExecutionSuccess",
-      hash: log.transactionHash as Hex,
-    }));
+  const own = logs.filter((log) => log.address.toLowerCase() === safe.toLowerCase());
+  return parseEventLogs({ abi: [...EXECUTION_EVENTS, ...EXECUTION_EVENTS_INDEXED], logs: own }).map((log) => ({
+    safeTxHash: log.args.txHash,
+    success: log.eventName === "ExecutionSuccess",
+    hash: log.transactionHash as Hex,
+  }));
 }
 
-export type SafeExecution = { kind: "success" | "failure"; hash: Hex } | { kind: "none" };
+/**
+ * The logs of one request, without those of other requests that the same transaction executed. A Safe ends each with
+ * its event, so what came since the event before belongs to it. All of them when none of `hashes` is there.
+ */
+export function logsOfRequest<T extends Pick<Log, "address">>(logs: T[], safe: Address, hashes: Hex[]): T[] {
+  let start = 0;
+  for (const [index, log] of logs.entries()) {
+    const [execution] = safeExecutionsIn([log as unknown as Log], safe);
+    if (!execution) continue;
+    if (hasRequest(hashes, execution.safeTxHash)) return logs.slice(start, index + 1);
+    start = index + 1;
+  }
+  return logs;
+}
+
+/** A request with the earlier versions that it replaced: one of them can be executed instead. */
+export const versionsOf = (record: Pick<SafeProposalRecord, "safeTxHash" | "replacedTxHashes">): Hex[] => [
+  record.safeTxHash,
+  ...(record.replacedTxHashes ?? []),
+];
+export const hasRequest = (hashes: Hex[], one: Hex): boolean =>
+  hashes.some((hash) => hash.toLowerCase() === one.toLowerCase());
+
+/** `executed`: all the requests of this Safe that the transaction executed, with `safeTxHash` as ours. */
+export type SafeExecution =
+  | { kind: "success" | "failure"; hash: Hex; safeTxHash?: Hex; executed?: Hex[] }
+  | { kind: "none" };
 
 /** First step back when looking for the block that used a Safe nonce; each next step is four times larger. */
 const NONCE_SEARCH_START = 1_000n;
@@ -458,8 +494,9 @@ export async function findSafeExecution(
     else unused = middle;
   }
 
-  // Our nonce was the next one right before this block. Anything else means the search went wrong.
-  if (used === 0n || (await nonceAt(used - 1n)) !== BigInt(tx.safeNonce)) {
+  // Our nonce was still free right before this block. Anything else means the search went wrong.
+  const before = used === 0n ? undefined : await nonceAt(used - 1n);
+  if (before === undefined || before > BigInt(tx.safeNonce)) {
     throw new Error(`Safe ${tx.safeAddress}: can't read when nonce ${tx.safeNonce} was used`);
   }
 
@@ -467,11 +504,31 @@ export async function findSafeExecution(
     client.getLogs({ address: tx.safeAddress, events: EXECUTION_EVENTS, fromBlock: used, toBlock: used }),
   );
   const executions = safeExecutionsIn(logs as Log[], tx.safeAddress);
-  // Using a nonce always leaves an event, so none at all means the logs are incomplete.
-  if (executions.length === 0) throw new Error(`Safe ${tx.safeAddress}: no execution event in block ${used}`);
-  const hashes = [tx.safeTxHash, ...(tx.replacedTxHashes ?? [])].map((hash) => hash.toLowerCase());
-  const ours = executions.find((execution) => hashes.includes(execution.safeTxHash.toLowerCase()));
-  return ours ? { kind: ours.success ? "success" : "failure", hash: ours.hash } : { kind: "none" };
+  const ours = executions.find(({ safeTxHash }) => hasRequest(versionsOf(tx), safeTxHash));
+  if (!ours) {
+    // Every nonce used in this block leaves an event, so fewer means that the logs are incomplete.
+    const count = (await nonceAt(used)) - before;
+    if (BigInt(executions.length) < count) {
+      throw new Error(`Safe ${tx.safeAddress}: not every execution event in block ${used}`);
+    }
+    return { kind: "none" };
+  }
+  const { hash, safeTxHash, success } = ours;
+  const executed = executions.filter((one) => one.hash === hash).map((one) => one.safeTxHash);
+  return { kind: success ? "success" : "failure", hash, safeTxHash, executed };
+}
+
+/** Whether the Safe had used `number` by that block. Throws when the node can't tell. */
+export async function isNumberUsedAt(
+  chainId: number,
+  safe: Address,
+  number: number,
+  blockNumber: bigint,
+): Promise<boolean> {
+  const nonce = await retryOnRateLimit(() =>
+    getPublicClient(chainId).readContract({ address: safe, abi: SAFE_ABI, functionName: "nonce", blockNumber }),
+  );
+  return nonce > BigInt(number);
 }
 
 /** True when `owner` (case-insensitive) is among the Safe's owners. */

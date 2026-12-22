@@ -143,7 +143,7 @@ interface RunProps {
 
 function Run({ id, view, state, wait }: RunProps) {
   const actions = useRunActions();
-  const { start, resume, retry, askAgain, skip, replan } = actions;
+  const { start, resume, retry, askAgain, goOnAnyway, skip, replan } = actions;
   const { status: walletStatus } = useAccount();
   const otherRun = useOtherRun(id);
   const formatFiat = useFormatFiat();
@@ -153,10 +153,10 @@ function Run({ id, view, state, wait }: RunProps) {
   const payment: PaymentActions = {
     addTopUp: (source) => void actions.addTopUp(id, source),
     keepMoney: () => void actions.keepMoney(id),
-    sendAgain: (evenIfPaidTwice) =>
-      evenIfPaidTwice ? actions.sendPaymentAgain(id, { evenIfPaidTwice: true }) : actions.sendPaymentAgain(id),
+    sendAgain: () => void actions.sendPaymentAgain(id),
     confirmPaid: (hash) => actions.confirmPaid(id, hash),
     closeWithoutOutcome: () => void actions.closeWithoutOutcome(id),
+    closeAsPaid: () => void actions.closeAsPaid(id),
   };
 
   const heading = useRef<HTMLHeadingElement>(null);
@@ -241,6 +241,8 @@ function Run({ id, view, state, wait }: RunProps) {
           onResume={() => void resume(id)}
           onRetry={() => void retry(id)}
           onAskAgain={(safeTxHash) => void askAgain(id, safeTxHash)}
+          onGoOnAnyway={() => void goOnAnyway(id)}
+          onForgetEarlier={() => void goOnAnyway(id, { forget: true })}
           onSkip={() => void skip(id)}
           payment={payment}
           wait={wait}

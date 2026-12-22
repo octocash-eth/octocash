@@ -25,6 +25,11 @@ export function refuelStageMessage(refuels: RefuelProgress[]): string {
   return `Delivering gas to ${pending.map((r) => chainNameOf(r.toChainId)).join(" + ")}…`;
 }
 
+/** While nothing is sent, because the network can still undo an earlier transaction. */
+export function settlingMessage(chainId: number): string {
+  return `Waiting until ${chainNameOf(chainId)} has confirmed an earlier transaction for good…`;
+}
+
 /** Friendly line for a CCTP attestation wait. Circle exposes no intermediate substatus, so we just say we're waiting. */
 export function attestationStageMessage(): string {
   return "Waiting for Circle attestation…";

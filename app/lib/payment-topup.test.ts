@@ -28,7 +28,14 @@ vi.mock("./gas", () => ({ getNativeBalance: vi.fn().mockResolvedValue(2n ** 128n
 
 import { type Attestation, executeCCTPBurn, executeCCTPMint, retrieveAttestations } from "./cctp";
 import { executeConsolidationPlan } from "./execution";
-import { heldForPayment, insertTopUp, missingAfterTopUp, suggestTopUp, withKeptMoney } from "./payment-topup";
+import {
+  heldForPayment,
+  insertTopUp,
+  missingAfterTopUp,
+  suggestTopUp,
+  withAlreadyPaid,
+  withKeptMoney,
+} from "./payment-topup";
 import { prepareSendCalls } from "./send-calls";
 
 const ARBITRUM = 42161;
@@ -423,6 +430,30 @@ describe("insertTopUp", () => {
   });
 });
 
+describe("withAlreadyPaid", () => {
+  test("a payment that paused for another reason isn't closed as paid", () => {
+    expect(withKeptMoney(pausedShort())).not.toBeNull();
+    expect(withAlreadyPaid(pausedShort())).toBeNull();
+  });
+
+  test.each([
+    [undefined, "not-sent"],
+    [[{ at: 1, hashes: [`0x${"1".repeat(64)}` as Hex], sameNonce: false }], undefined],
+  ])("it only counts as not sent when no try of this run can arrive (tries: %j)", (earlierTries, outcome) => {
+    const paidBefore = [
+      { id: "a", hash: `0x${"2".repeat(64)}` as Hex, chainId: ARBITRUM, from: WALLET, isLanded: true },
+    ];
+    const error = { ...shortfall(0n), code: "EARLIER_SEND_LANDED" as const, paidBefore };
+    const state = pausedShort();
+    state.plan[1] = { ...state.plan[1], error };
+    state.results["step-2"] = { ...state.results["step-2"], error };
+    const payment = { ...state.payment, recipient: RECIPIENT, amount: 500_000000n, earlierTries };
+    const closed = withAlreadyPaid({ ...state, payment });
+    expect(closed?.payment?.paidBefore).toEqual(paidBefore);
+    expect(closed?.payment?.outcome).toBe(outcome);
+  });
+});
+
 describe("missingAfterTopUp", () => {
   const source = makeToken(USDT_OP, 3_240000n, OPTIMISM, { symbol: "USDT" });
 
@@ -496,6 +527,7 @@ describe("a top-up through the executor", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear(); // the runs of these tests have the same id
     vi.mocked(executeCCTPBurn).mockResolvedValue([SECOND_BURN, 1]);
     vi.mocked(retrieveAttestations).mockImplementation(async (txs) =>
       txs.map(([hash]) => (hash === FIRST_BURN ? FIRST : SECOND)),

@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import { WouldCancelError } from "~/lib/errors";
 import ManualClaimDialog from "./manual-claim-dialog";
 
 // Mock hooks
@@ -313,7 +314,7 @@ describe("ManualClaimDialog", () => {
 
     // Wait for the async call to complete
     await vi.waitFor(() => {
-      expect(mockClaim).toHaveBeenCalledWith("0xabc123", 1, expect.any(AbortSignal));
+      expect(mockClaim).toHaveBeenCalledWith("0xabc123", 1, expect.any(AbortSignal), undefined);
     });
   });
 
@@ -338,7 +339,7 @@ describe("ManualClaimDialog", () => {
     await user.click(submitButton);
 
     await vi.waitFor(() => {
-      expect(mockClaim).toHaveBeenCalledWith("0xdef456", 10, expect.any(AbortSignal));
+      expect(mockClaim).toHaveBeenCalledWith("0xdef456", 10, expect.any(AbortSignal), undefined);
     });
   });
 
@@ -363,7 +364,7 @@ describe("ManualClaimDialog", () => {
     await user.click(submitButton);
 
     await vi.waitFor(() => {
-      expect(mockClaim).toHaveBeenCalledWith("0xghi789", 8453, expect.any(AbortSignal));
+      expect(mockClaim).toHaveBeenCalledWith("0xghi789", 8453, expect.any(AbortSignal), undefined);
     });
   });
 
@@ -388,7 +389,7 @@ describe("ManualClaimDialog", () => {
     await user.click(submitButton);
 
     await vi.waitFor(() => {
-      expect(mockOmnibridgeClaim).toHaveBeenCalledWith("0xburn100", expect.any(AbortSignal));
+      expect(mockOmnibridgeClaim).toHaveBeenCalledWith("0xburn100", expect.any(AbortSignal), undefined);
     });
     expect(mockClaim).not.toHaveBeenCalled();
   });
@@ -656,7 +657,7 @@ describe("ManualClaimDialog - URL validation logic", () => {
     await user.click(submitButton);
 
     await vi.waitFor(() => {
-      expect(mockClaim).toHaveBeenCalledWith("0x1234567890abcdef", 1, expect.any(AbortSignal));
+      expect(mockClaim).toHaveBeenCalledWith("0x1234567890abcdef", 1, expect.any(AbortSignal), undefined);
     });
   });
 
@@ -678,7 +679,7 @@ describe("ManualClaimDialog - URL validation logic", () => {
     await user.click(submitButton);
 
     await vi.waitFor(() => {
-      expect(mockClaim).toHaveBeenCalledWith("0xpolygontx", 137, expect.any(AbortSignal));
+      expect(mockClaim).toHaveBeenCalledWith("0xpolygontx", 137, expect.any(AbortSignal), undefined);
     });
   });
 
@@ -700,7 +701,45 @@ describe("ManualClaimDialog - URL validation logic", () => {
     await user.click(submitButton);
 
     await vi.waitFor(() => {
-      expect(mockClaim).toHaveBeenCalledWith("0xarbitrumtx", 42161, expect.any(AbortSignal));
+      expect(mockClaim).toHaveBeenCalledWith("0xarbitrumtx", 42161, expect.any(AbortSignal), undefined);
+    });
+  });
+
+  describe("something sent before would lose its nonce to the claim", () => {
+    const ask = async (hashes: string[]) => {
+      const user = userEvent.setup();
+      mockClaim.mockReset().mockRejectedValueOnce(new WouldCancelError([{ id: "a", hashes }]));
+      mockClaim.mockResolvedValue({ mintTx: "0xmint", logs: [] });
+      render(<ManualClaimDialog />);
+      await user.type(screen.getByTestId("transaction-url-input"), "https://etherscan.io/tx/0xabc123");
+      await user.click(screen.getByText("Claim"));
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("An earlier transaction is still waiting");
+      expect(alert).toHaveTextContent("If you continue this claim, this transaction takes its place");
+      expect(mockClaim).toHaveBeenCalledTimes(1);
+      return user;
+    };
+
+    test("says so, and goes on when the person says so", async () => {
+      const user = await ask(["0x1"]);
+      expect(screen.queryByText("It isn't in my wallet, don't ask again")).not.toBeInTheDocument();
+      await user.click(screen.getByText("Continue anyway"));
+      const answer = { sends: ["a"], isReplacing: true };
+      expect(mockClaim).toHaveBeenLastCalledWith("0xabc123", 1, expect.any(AbortSignal), answer);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    test("without a hash the person can also say that it isn't there", async () => {
+      const user = await ask([]);
+      await user.click(screen.getByText("It isn't in my wallet, don't ask again"));
+      const answer = { sends: ["a"], forget: true, isReplacing: true };
+      expect(mockClaim).toHaveBeenLastCalledWith("0xabc123", 1, expect.any(AbortSignal), answer);
+    });
+
+    test("Check again looks without an answer", async () => {
+      const user = await ask(["0x1"]);
+      await user.click(screen.getByText("Check again"));
+      expect(mockClaim).toHaveBeenLastCalledWith("0xabc123", 1, expect.any(AbortSignal), undefined);
     });
   });
 });

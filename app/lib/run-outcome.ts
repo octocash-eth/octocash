@@ -1,10 +1,11 @@
 import { zeroAddress } from "viem";
 import { gnosis } from "viem/chains";
 import { isSmartAccount, toAccountsMap } from "./accounts";
+import { allSends, isPosted, mayTryLand, type OpenSend, openSends, undoneIn } from "./open-sends";
 import { isHeldLess } from "./payment";
 import { priceKey, WAIT_STEPS } from "./run-record";
 import { mayBePosted } from "./safe";
-import { attemptSender, bundleKey, depositOrder, maySendPartly, surelyNothingPaid } from "./send-attempt";
+import { attemptSender, bundleKey, depositOrder, maySendPartly, surelyNothingPaid } from "./step-sends";
 import { consolidateTokenAmounts, isSameToken } from "./tokens";
 import {
   type ConsolidationState,
@@ -55,6 +56,8 @@ export interface StepOutcome {
   fate: StepFate;
   /** It may have been sent, also when it can still be tried again. */
   mayBeSent: boolean;
+  /** It was done, and the network undid that: it may still go through (`open`), or something else took its place. */
+  undone?: "open" | "lost";
   /** Where to look, also when the step isn't done. */
   hash?: string;
   /** Gas was paid for it, or will be. */
@@ -128,12 +131,18 @@ const NOTHING_SENT = new Set<string>([
   ERROR_CODES.SAFE_NOT_DEPLOYED,
   ERROR_CODES.SAFE_NOT_OWNER,
   ERROR_CODES.SAFE_QUEUE_BLOCKED,
+  ERROR_CODES.EARLIER_SEND_OPEN,
+  ERROR_CODES.EARLIER_SEND_LANDED,
+  ERROR_CODES.WOULD_CANCEL_EARLIER,
+  ERROR_CODES.EARLIER_SENDS_UNREADABLE,
+  ERROR_CODES.NOT_FINAL,
   ERROR_CODES.SMART_ACCOUNT_NOT_DEPLOYED,
 ]);
 /** These are about something that was sent or proposed. */
 const MAYBE_SENT = new Set<string>([
   ERROR_CODES.SEND_UNCERTAIN,
   ERROR_CODES.PAYMENT_UNCERTAIN,
+  ERROR_CODES.NONCE_IGNORED,
   ERROR_CODES.TIMEOUT,
   ERROR_CODES.TX_NOT_BROADCAST,
   ERROR_CODES.BUNDLE_NOT_CONFIRMED,
@@ -143,13 +152,23 @@ const MAYBE_SENT = new Set<string>([
   ERROR_CODES.SAFE_SERVICE_ERROR,
 ]);
 
+/** These are about something else that was sent, which may have spent the money of this step. */
+const ABOUT_AN_EARLIER_SEND = new Set<string>([
+  ERROR_CODES.EARLIER_SEND_OPEN,
+  ERROR_CODES.EARLIER_SEND_LANDED,
+  ERROR_CODES.WOULD_CANCEL_EARLIER,
+  ERROR_CODES.EARLIER_SENDS_UNREADABLE,
+  ERROR_CODES.NOT_FINAL,
+]);
+
 /** The hash that a step or its result names, without those that only the attempt knows. */
 const sentHash = (state: ConsolidationState, step: TransactionStep): string | undefined =>
   state.results[step.id]?.transactionHash ?? step.transactionHash;
 
 function hashOf(state: ConsolidationState, step: TransactionStep): string | undefined {
   const sent = [...(step.attempt?.earlier ?? []), ...(step.attempt?.sent ?? [])].filter((entry) => !entry.cancelled);
-  return sentHash(state, step) ?? (sent.filter((entry) => entry.isFinalCall).at(-1) ?? sent.at(-1))?.hash;
+  const last = sent.filter((entry) => entry.isFinalCall).at(-1) ?? sent.at(-1);
+  return sentHash(state, step) ?? last?.hash ?? step.earlierTries?.at(-1)?.hashes.at(-1);
 }
 
 /** Whether it is certain that another transaction used the number of the step's request in its Safe. */
@@ -158,10 +177,23 @@ export function isReplacedInSafe(state: ConsolidationState, step: TransactionSte
   return execution?.via === "safe" && state.metadata?.safe?.proposals?.[execution.batchId]?.outcome === "replaced";
 }
 
+/** Another tab can have sent it, with a storage that had no room to say so in the run. */
+const isOnList = (state: ConsolidationState, step: TransactionStep): boolean =>
+  allSends().some(
+    (send) =>
+      send.runId === state.id &&
+      send.stepIds.includes(step.id) &&
+      !isPosted(send) &&
+      !send.isOver &&
+      (send.hashes.length > 0 || send.bundleId !== undefined),
+  );
+
 /** Whether it is certain that nothing of a step that isn't done was sent. When in doubt it isn't. */
 function isSurelyUnsent(state: ConsolidationState, step: TransactionStep): boolean {
   if (WAIT_STEPS.has(step.type) || step.status === "pending") return true;
   if (step.status === "executing") return false;
+  // What became of the last try says nothing about one before it.
+  if (mayTryLand(step.earlierTries)) return false;
 
   // Any trace of a request. One that the wallet refused is taken off the step again.
   const { safe, smart } = state.metadata ?? {};
@@ -181,7 +213,7 @@ function isSurelyUnsent(state: ConsolidationState, step: TransactionStep): boole
   const savesRequests = state.prices !== undefined;
 
   if (step.attempt) return isNormalWallet && isAttemptUnpaid(state, step, step.attempt);
-  if (step.retryHints || hashOf(state, step)) return false;
+  if (step.retryHints || hashOf(state, step) || isOnList(state, step)) return false;
   const isNotAsked = code === ERROR_CODES.USER_REJECTED || code === ERROR_CODES.SAFE_QUEUE_BLOCKED;
   if (step.execution?.via === "safe" && isNotAsked) {
     // Only a request to the wallet can have executed a proposal that was never posted. The last one was refused, or
@@ -201,9 +233,23 @@ function isSurelyUnsent(state: ConsolidationState, step: TransactionStep): boole
   return NOTHING_SENT.has(code) && (step.tracked === true || !maySendPartly(step));
 }
 
+/**
+ * What failed can go through after all, when the network undoes its block. Another run can be the one that saw it. Or
+ * another tab did the step, and this one has the run from before.
+ */
+function wentThroughLater(state: ConsolidationState, step: TransactionStep): boolean {
+  if (step.attempt === undefined) return false;
+  const isOwn = (send: OpenSend) => send.runId === state.id && send.stepIds.includes(step.id);
+  return (
+    openSends().some((send) => isOwn(send) && send.toldHash) ||
+    allSends().some((send) => isOwn(send) && send.isRunDone && !send.doneBy?.isMissing)
+  );
+}
+
 /** Whether the attempt of a normal wallet shows that its money didn't move. */
 function isAttemptUnpaid(state: ConsolidationState, step: TransactionStep, attempt: SendAttempt): boolean {
-  if (attempt.reported || attempt.unanswered) return false;
+  // A request that never got an answer can still go through: what failed at its nonce can be undone.
+  if (attempt.reported || attempt.unanswered || attempt.mayMiss) return false;
   // A claim can fail because somebody else claimed first. Then the money has arrived.
   const isApproval = attempt.sent.every((entry) => !entry.isFinalCall);
   if (CLAIMS.has(step.type) && !isApproval) return false;
@@ -224,10 +270,16 @@ function isAttemptUnpaid(state: ConsolidationState, step: TransactionStep, attem
  * part of what the step sends.
  */
 export function unsureAbout(step: TransactionStep): "this" | "earlier" | "part" {
-  const { attempt } = step;
+  const { attempt, earlierTries } = step;
   if (!NOTHING_SENT.has(step.error?.code ?? "")) return attempt && maySendPartly(step) ? "part" : "this";
   if (maySendPartly(step)) return "part";
-  return attempt || step.transactionHash || step.retryHints ? "earlier" : "this";
+  return attempt || earlierTries || step.transactionHash || step.retryHints ? "earlier" : "this";
+}
+
+/** The first step that was done and that the network undid, as far as somebody looked. */
+export function undoneOf({ steps }: RunOutcome): StepOutcome | undefined {
+  const undone = [...steps.values()].filter((outcome) => outcome.undone);
+  return undone.find((outcome) => outcome.undone === "open") ?? undone[0];
 }
 
 const isShort = (step: TransactionStep) => step.error?.code === ERROR_CODES.INSUFFICIENT_INPUT_BALANCE;
@@ -279,8 +331,9 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
   const moving = movingSteps(plan);
   const steps = new Map<string, StepOutcome>();
   const isLive = (id: string | undefined) => {
-    const fate = id === undefined ? undefined : steps.get(id)?.fate;
-    return fate === "done" || fate === "open";
+    const { fate, undone } = (id !== undefined && steps.get(id)) || {};
+    // A run that isn't over still goes on from it.
+    return fate === "done" || fate === "open" || (undone !== undefined && !isOver);
   };
   const isAtDestination = (token: TokenAmount) =>
     destinationToken.railgunAddress === undefined && isSameToken(token, destinationToken);
@@ -305,14 +358,19 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
   const movingIds = new Set(moving.map(({ id }) => id));
 
   for (const step of plan) {
-    const isDone = step.status === "success";
-    const mayBeSent = !isDone && step.status !== "executing" && !isSurelyUnsent(state, step);
+    const undone = step.status === "success" ? undoneIn(state.id, step.id) : undefined;
+    const isDone = step.status === "success" && !undone;
+    const mayBeSent =
+      !isDone &&
+      undone !== "lost" &&
+      step.status !== "executing" &&
+      (!isSurelyUnsent(state, step) || wentThroughLater(state, step));
     const isGone = (input: TokenAmount) =>
       input.provenance !== undefined && movingIds.has(input.provenance) && !isLive(input.provenance);
     const inputs = step.inputTokens.filter((input) => !isGone(input));
     // The first version saved its waits and claims without inputs. That isn't the same as having lost them all.
     const hasLostInputs = inputs.length === 0 && step.inputTokens.length > 0;
-    const isLeftOut = step.status === "skipped" || isOver || hasLostInputs;
+    const isLeftOut = undone !== undefined || step.status === "skipped" || isOver || hasLostInputs;
     const fate: StepFate = isDone
       ? "done"
       : !isLeftOut
@@ -325,6 +383,7 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
     const isUnsure = mayBeSent || fate === "unsure";
     const common = {
       fate,
+      ...(undone ? { undone } : {}),
       mayBeSent: isUnsure,
       // The approval before a payment that was never made isn't what this step did.
       hash: isDone || isUnsure || step.status === "executing" ? hashOf(state, step) : sentHash(state, step),
@@ -607,7 +666,7 @@ function unnotedPlace(state: ConsolidationState, stopped: TransactionStep): Mone
 
 /**
  * Where the money of the step that stopped is. Null unless it is certain that nothing of that step was sent, and that no
- * other transaction replaced it in its Safe: that one may have spent the money.
+ * other transaction replaced it in its Safe, or was sent before it: that one may have spent the money.
  */
 export function moneyPlace(state: ConsolidationState): MoneyPlace | null {
   // More than one when they were sent as a batch.
@@ -615,6 +674,7 @@ export function moneyPlace(state: ConsolidationState): MoneyPlace | null {
   const [first] = stopped;
   if (!first || !stopped.every((step) => isSurelyUnsent(state, step) && !isShort(step))) return null;
   if (stopped.some((step) => isReplacedInSafe(state, step))) return null;
+  if (ABOUT_AN_EARLIER_SEND.has(first.error?.code ?? "")) return null;
 
   if (WAIT_STEPS.has(first.type) || CLAIMS.has(first.type)) {
     if (first.inputTokens.length === 0) return unnotedPlace(state, first);

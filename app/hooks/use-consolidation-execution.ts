@@ -3,8 +3,10 @@ import type { Account, Address, Chain, Hex, HttpTransport, WalletClient } from "
 import { mainnet } from "viem/chains";
 import { useWalletClient } from "wagmi";
 import { chains } from "~/data/supported-chains";
-import { executeConsolidationPlan, type StepProgressEvent } from "~/lib/execution";
+import { answerTo } from "~/lib/errors";
+import { type ExecuteOptions, executeConsolidationPlan, type StepProgressEvent } from "~/lib/execution";
 import { getNativeBalance } from "~/lib/gas";
+import type { GoOnAnyway } from "~/lib/open-sends";
 import { WAIT_STEPS } from "~/lib/run-record";
 import {
   attestationStageMessage,
@@ -12,6 +14,7 @@ import {
   omnibridgeStageMessage,
   refuelStageMessage,
   safeStageMessage,
+  settlingMessage,
   smartStageMessage,
 } from "~/lib/step-progress";
 import type { ConsolidationState, TransactionStep } from "~/lib/types";
@@ -40,6 +43,10 @@ function firstStage(step: TransactionStep): string {
   if (step.type === "gnosis-wait") return omnibridgeStageMessage(step.chainId === mainnet.id ? "exit" : "enter");
   return refuelStageMessage([]);
 }
+
+/** What "Continue anyway" answers on the page of this stopped run. */
+export const answerOf = (state: ConsolidationState, forget = false): GoOnAnyway =>
+  answerTo(state.plan.find(({ status }) => status === "failed")?.error, forget);
 
 /**
  * The last failed step with the others of its batch: members of a batch group
@@ -189,6 +196,8 @@ export function useConsolidationExecution({
         byTx[e.txHash] = { fromChainId: e.fromChainId, toChainId: e.toChainId, delivered: e.delivered };
         refuelsRef.current[e.stepId] = byTx;
         stage = refuelStageMessage(Object.values(byTx));
+      } else if (e.kind === "settling") {
+        stage = settlingMessage(e.chainId);
       } else if (e.kind === "omnibridge") {
         stage = omnibridgeStageMessage(e.direction);
       } else {
@@ -265,7 +274,7 @@ export function useConsolidationExecution({
 
   // Core execution helper
   const runExecution = useCallback(
-    async (nextState: ConsolidationState, askAgain?: Hex) => {
+    async (nextState: ConsolidationState, answer: Pick<ExecuteOptions, "askAgain" | "goOnAnyway"> = {}) => {
       // The ref also stops a second call that comes before the next render.
       if (!walletClient || executingRef.current) return;
 
@@ -278,7 +287,7 @@ export function useConsolidationExecution({
           walletClient as WalletClient<HttpTransport, Chain, Account>,
           {
             onStepProgress: handleStepProgress,
-            askAgain,
+            ...answer,
             // Mid-step persistence: a freshly-POSTed Safe proposal must
             // survive a tab close even though the generator only yields
             // between steps.
@@ -318,24 +327,39 @@ export function useConsolidationExecution({
   );
 
   // Public actions
-  const executeOrResume = useCallback(async () => {
-    if (stateRef.current) await runExecution(stateRef.current);
-  }, [runExecution]);
+  const executeOrResume = useCallback(
+    async (answer?: Pick<ExecuteOptions, "goOnAnyway">) => {
+      if (stateRef.current) await runExecution(stateRef.current, answer);
+    },
+    [runExecution],
+  );
 
   const runChanged = useCallback(
-    async (change: (state: ConsolidationState) => ConsolidationState | null, askAgain?: Hex) => {
+    async (
+      change: (state: ConsolidationState) => ConsolidationState | null,
+      answer?: Pick<ExecuteOptions, "askAgain" | "goOnAnyway">,
+    ) => {
       const next = stateRef.current && !executingRef.current ? change(stateRef.current) : null;
       if (!next) return;
       updateState(next);
       saveRef.current(next);
-      await runExecution(next, askAgain);
+      await runExecution(next, answer);
     },
     [runExecution, updateState],
   );
   const retryFailedStep = useCallback(() => runChanged(withRetry), [runChanged]);
   /** Goes on with a new request for the one in a Safe with this hash, once the chain shows that it is over. */
   const askAgain = useCallback(
-    (safeTxHash: Hex) => runChanged((state) => withRetry(state) ?? state, safeTxHash),
+    (safeTxHash: Hex) => runChanged((state) => withRetry(state) ?? state, { askAgain: safeTxHash }),
+    [runChanged],
+  );
+  /**
+   * The answer to the question about earlier sends that the run stopped with, only for the ones it named. `forget`: they
+   * aren't in the wallet.
+   */
+  const goOnAnyway = useCallback(
+    (forget = false) =>
+      runChanged(withRetry, { goOnAnyway: stateRef.current ? answerOf(stateRef.current, forget) : undefined }),
     [runChanged],
   );
   const skipFailedStep = useCallback(() => runChanged(withSkip), [runChanged]);
@@ -413,6 +437,7 @@ export function useConsolidationExecution({
     executeOrResume,
     retryFailedStep,
     askAgain,
+    goOnAnyway,
     skipFailedStep,
     liveProgress,
   };

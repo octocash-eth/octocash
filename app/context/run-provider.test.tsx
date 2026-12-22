@@ -10,8 +10,10 @@ import { RunBar } from "~/components/run/run-bar";
 import type { AccountsMap } from "~/lib/accounts";
 import { forgetUnsavedConsolidations, getSnapshot } from "~/lib/consolidation-store";
 import type { ExecuteOptions } from "~/lib/execution";
+import { addSend, allSends, forgetUnsavedSends } from "~/lib/open-sends";
 import { type DashboardForm, EMPTY_FORM, type RunRequest } from "~/lib/run-record";
 import type { ConsolidationState, TransactionError, TransactionStep } from "~/lib/types";
+import { ERROR_CODES } from "~/lib/types";
 import {
   RunProvider,
   type RunView,
@@ -83,6 +85,7 @@ const chain = vi.hoisted(() => ({
   /** When a balance is answered. */
   answer: async () => {},
   nonce: 5,
+  isDown: false,
   /** Contract wallets, by lowercase address. */
   contracts: new Set<string>(),
 }));
@@ -98,7 +101,10 @@ vi.mock("~/lib/public-client", () => ({
     getBalance: async () => 2n ** 128n,
     getCode: async ({ address }: { address: string }) =>
       chain.contracts.has(address.toLowerCase()) ? "0x6080" : undefined,
-    getTransactionCount: async () => chain.nonce,
+    getTransactionCount: async () => {
+      if (chain.isDown) throw new Error("the node is down");
+      return chain.nonce;
+    },
     getTransactionReceipt: async () => {
       throw Object.assign(new Error("not found"), { name: "TransactionReceiptNotFoundError" });
     },
@@ -299,6 +305,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
   forgetUnsavedConsolidations();
+  forgetUnsavedSends();
   locks = installLocks();
   storage.full = () => false;
   Storage.prototype.setItem = function (key: string, value: string) {
@@ -311,6 +318,7 @@ beforeEach(() => {
   chain.balances.clear();
   chain.answer = async () => {};
   chain.nonce = 5;
+  chain.isDown = false;
   chain.contracts.clear();
   renders.bystander = 0;
   path.current = "/dashboard";
@@ -356,6 +364,32 @@ describe("a request in a Safe", () => {
     await renderApp();
     await call(() => actions.askAgain("run-1", hash(70)));
     expect(run.runs[0].options.askAgain).toBe(hash(70));
+    await run.end("paused");
+  });
+
+  test("goOnAnyway is passed on once; retry never does", async () => {
+    const run = holdExecution();
+    writeRecord(waitingRun({}, ERROR_CODES.EARLIER_SEND_OPEN));
+    await renderApp();
+    await call(() => actions.goOnAnyway("run-1"));
+    expect(run.runs[0].options.goOnAnyway).toEqual({ sends: [] });
+    await run.end("paused");
+    writeRecord(waitingRun({}, ERROR_CODES.EARLIER_SEND_OPEN, { updatedAt: Date.now() + 1 }));
+    await call(() => actions.retry("run-1"));
+    expect(run.runs[1].options.goOnAnyway).toBeUndefined();
+    await run.end("paused");
+  });
+
+  test("'It isn't in my wallet' is passed on with what it was asked about", async () => {
+    const run = holdExecution();
+    const state = waitingRun({}, ERROR_CODES.EARLIER_SEND_OPEN);
+    const plan = state.plan.map((step) =>
+      step.error ? { ...step, error: { ...step.error, sends: ["a"], areUntraceable: true as const } } : step,
+    );
+    writeRecord({ ...state, plan });
+    await renderApp();
+    await call(() => actions.goOnAnyway("run-1", { forget: true }));
+    expect(run.runs[0].options.goOnAnyway).toEqual({ sends: ["a"], forget: true });
     await run.end("paused");
   });
 
@@ -1572,66 +1606,34 @@ describe("a payment that paused", () => {
     expect(mockExecute).not.toHaveBeenCalled();
   });
 
-  test("Send again uses the saved nonce while it is unused", async () => {
+  test("Send again sends it once more, and says only beside which ones", async () => {
     const run = holdExecution();
-    chain.nonce = 5; // the next nonce is still 5: the first try's isn't used
-    writeRecord(unsure(sent(5)));
+    const asked = unsure(sent(5));
+    for (const step of asked.plan) if (step.error) step.error = { ...step.error, sends: ["first"] };
+    writeRecord(asked);
     await renderApp();
 
-    let answer: string | undefined = "not yet";
-    await call(async () => {
-      answer = await actions.sendPaymentAgain("run-1");
-    });
-
-    const started = mockExecute.mock.calls[0][0] as ConsolidationState;
-    expect(payStep(started)).toMatchObject({
-      status: "pending",
-      attempt: undefined,
-      retryHints: { nonce: 5, maxFeePerGas: 7n, maxPriorityFeePerGas: 1n },
-    });
-    expect(started.payment?.earlierTries).toEqual([{ at: expect.any(Number), hashes: [HASH], sameNonce: true }]);
+    await call(() => actions.sendPaymentAgain("run-1"));
+    const [started, , options] = mockExecute.mock.calls[0] as unknown as [ConsolidationState, unknown, object];
+    expect(payStep(started)).toMatchObject({ status: "pending", attempt: undefined, retryHints: undefined });
+    expect(options).toMatchObject({ goOnAnyway: { sends: [], sendAgain: ["first"] } });
+    expect(started.payment?.earlierTries).toEqual([{ at: expect.any(Number), hashes: [HASH], sameNonce: false }]);
     // Saved before it is sent.
-    expect(payStep(readRecords()["run-1"])?.retryHints?.nonce).toBe(5);
+    expect(payStep(readRecords()["run-1"])?.attempt).toBeUndefined();
     await run.end("completed");
-    expect(answer).toBeUndefined();
   });
 
-  test("Send again with that nonce used or unknown asks a second time, then sends fresh", async () => {
-    holdExecution();
-    chain.nonce = 6; // something was mined at the first try's nonce 5
+  test("Check again on an unsure payment is no yes to a second one", async () => {
+    const run = holdExecution();
     writeRecord(unsure(sent(5)));
     await renderApp();
-
-    expect(await act(() => actions.sendPaymentAgain("run-1"))).toBe("ask-first");
-    expect(mockExecute).not.toHaveBeenCalled();
-    expect(readRecords()["run-1"]).toEqual(unsure(sent(5)));
-
-    // Unknown: no nonce was saved, or a smart wallet sent it.
-    for (const record of [
-      unsure({ startedAt: 1, sent: [], reported: true }, { id: "run-2" }),
-      unsure(sent(9), {
-        id: "run-3",
-        accounts: {
-          [WALLET]: {
-            kind: "smart",
-            address: WALLET,
-            deployments: { 1: { chainId: 1, atomic: "supported" } },
-            fetchedAt: 0,
-          },
-        },
-      }),
-    ]) {
-      writeRecord(record);
-      expect(await act(() => actions.sendPaymentAgain(record.id))).toBe("ask-first");
-    }
-    expect(mockExecute).not.toHaveBeenCalled();
-
-    // The person was asked and still wants it sent.
-    await call(async () => void (await actions.sendPaymentAgain("run-1", { evenIfPaidTwice: true })));
-    const started = mockExecute.mock.calls[0][0] as ConsolidationState;
-    expect(payStep(started)).toMatchObject({ status: "pending", attempt: undefined, retryHints: undefined });
-    expect(started.payment?.earlierTries).toEqual([{ at: expect.any(Number), hashes: [HASH], sameNonce: false }]);
-    expect(payStep(readRecords()["run-1"])?.attempt).toBeUndefined();
+    await call(() => actions.retry("run-1"));
+    expect(mockExecute.mock.calls[0]).toHaveLength(3);
+    expect((mockExecute.mock.calls[0] as unknown as [unknown, unknown, object])[2]).not.toHaveProperty(
+      "goOnAnyway",
+      expect.anything(),
+    );
+    await run.end("completed");
   });
 
   test("confirmPaid with a wrong hash changes nothing; with the right one completes the run", async () => {
@@ -1654,6 +1656,31 @@ describe("a payment that paused", () => {
     expect(payStep(paid)).toMatchObject({ status: "success", transactionHash: right });
     expect(mockExecute).not.toHaveBeenCalled();
     expect(view.phase).toBe("done");
+  });
+
+  test("closeAsPaid ends a payment that had arrived already: it sends nothing and can't go on", async () => {
+    const asked = { chainId: 1, wallet: RECIPIENT, holder: RECIPIENT, tokens: [], askedAt: 1 };
+    const id = addSend({ ...asked, runId: "earlier", stepIds: ["pay"], nonce: 5, hashes: [HASH] }) as string;
+    const paidBefore = [{ id, hash: HASH, chainId: 1, from: RECIPIENT, isLanded: true }];
+    const state = pausedPayment({ ...pausedError("EARLIER_SEND_LANDED"), paidBefore }, {});
+    writeRecord(state);
+    await renderApp();
+    await act(() => actions.closeAsPaid("run-1"));
+    const closed = readRecords()["run-1"];
+    expect(closed).toMatchObject({ status: "partial", payment: { outcome: "not-sent", paidBefore } });
+    expect(payStep(closed)?.status).toBe("skipped");
+    expect(allSends().find((send) => send.id === id)).toMatchObject({
+      toldHash: HASH,
+      acceptedBy: ["run-1:closed:paid"],
+    });
+    expect(view.phase).toBe("done");
+    for (const action of [actions.resume, actions.retry, actions.goOnAnyway]) await act(() => action("run-1"));
+    expect(mockExecute).not.toHaveBeenCalled();
+    expect(readRecords()["run-1"]).toEqual(closed);
+
+    writeRecord(short({ id: "run-2" }));
+    await act(() => actions.closeAsPaid("run-2"));
+    expect(readRecords()["run-2"]).toEqual(short({ id: "run-2" }));
   });
 
   test("closeWithoutOutcome ends a payment nobody can tell was sent: neither paid nor not sent, and it sends nothing", async () => {

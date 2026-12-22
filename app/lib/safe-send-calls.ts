@@ -1,9 +1,12 @@
-import type { Account, Address, Call, Chain, Hex, HttpTransport, WalletClient } from "viem";
+import type { Account, Address, Call, Chain, Hex, HttpTransport, Log, WalletClient } from "viem";
 import { isAddressEqual } from "viem";
 import { accountFor, atomicOn, toAccountsMap } from "./accounts";
 import { getPendingSafeTxs, getSafeTx, proposeSafeTx, type SafeServiceTx } from "./api/safe-transaction-service";
 import { simulateCallLogs } from "./delora";
-import { isUserRejection, RunNotSavedError, SendUncertainError } from "./errors";
+import { isUserRejection, NotAllowedError, RunNotSavedError, SendUncertainError } from "./errors";
+import { NotFinalError } from "./finality";
+import type { Proof } from "./open-sends";
+import { noteBlock } from "./open-sends";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 import {
   approvedHashSignature,
@@ -11,8 +14,10 @@ import {
   callsInSafeTx,
   encodeExecTransaction,
   hashSafeTx,
+  isApprovalMark,
   isOwnerOf,
   isValidAtAnyNumber,
+  logsOfRequest,
   mayBePosted,
   readSafeInfo,
   SafeConfirmationTimeoutError,
@@ -23,9 +28,12 @@ import {
   SafeSignatureRefusedError,
   type SafeTxData,
   SafeTxSupersededError,
+  safeExecutionsIn,
   signSafeTx,
+  versionsOf,
 } from "./safe";
-import { type AttemptHooks, prepareSendCalls, SendCallsError, type SendCallsFn, switchChain } from "./send-calls";
+import { prepareSendCalls, SendCallsError, type SendCallsFn, switchChain } from "./send-calls";
+import type { SendGate } from "./send-gate";
 import { type SmartStepHooks, sendCallsViaSmart } from "./smart-send-calls";
 import type {
   ConsolidationState,
@@ -84,13 +92,15 @@ export interface SafeStepHooks {
    * without it a used nonce counts as replaced, also when our own transaction used it.
    */
   findExecution?: (record: SafeProposalRecord) => Promise<SafeExecution>;
+  /** False when this execution counts for another run or step, so not for this one. Throws when that can't be told. */
+  claim?: (proof: Proof) => boolean;
 }
 
 export interface StepSendHooks {
   safe: SafeStepHooks;
   smart: SmartStepHooks;
-  /** Saves each wallet request of this step, whichever account it is for. */
-  attempt?: AttemptHooks;
+  /** Decides for each request of this step whether it may go out, and saves it, whichever account it is for. */
+  gate: SendGate;
 }
 
 /**
@@ -111,8 +121,8 @@ export const prepareStepSendCalls = (
   state: ConsolidationState,
   hooks: StepSendHooks,
 ): SendCallsFn => {
-  const { attempt } = hooks;
-  const eoaSend = withAttempt(prepareSendCalls(client), attempt);
+  const { gate } = hooks;
+  const eoaSend = prepareSendCalls(client, gate);
   const accounts = toAccountsMap(state.accounts);
   const execution = step.execution;
   return async (txId, chainId, from, calls, mode, retryHints) => {
@@ -127,6 +137,7 @@ export const prepareStepSendCalls = (
         stepIds: batchStepIds(state, execution),
         calls,
         hooks: hooks.safe,
+        gate,
         retryHints,
         quotedAt: step.quotedAt,
       });
@@ -151,7 +162,7 @@ export const prepareStepSendCalls = (
         inputs: batchInputs(state, step),
         mode,
         hooks: hooks.smart,
-        attempt,
+        gate,
       });
     }
 
@@ -177,25 +188,20 @@ export async function resumeProposal(
   const resumed = await reconcileProposal(
     {
       client,
-      eoaSend: withAttempt(prepareSendCalls(client), hooks.attempt),
+      eoaSend: prepareSendCalls(client, hooks.gate),
       txId,
       chainId: step.chainId,
       execution,
       stepIds: batchStepIds(state, execution),
       calls: [],
       hooks: hooks.safe,
+      gate: hooks.gate,
       retryHints: step.retryHints,
       quotedAt: step.quotedAt,
     },
     record,
   );
   return resumed ? resumed[0] : null;
-}
-
-/** Passes the attempt hooks on with every send. */
-function withAttempt(send: SendCallsFn, attempt: AttemptHooks | undefined): SendCallsFn {
-  if (!attempt) return send;
-  return (txId, chainId, from, calls, mode, retryHints) => send(txId, chainId, from, calls, mode, retryHints, attempt);
 }
 
 /** All plan steps sharing the step's batch group (order preserved). */
@@ -259,11 +265,7 @@ function mergeConfirmations(
  * submits now. EIP-712 signatures never match the sentinel shape.
  */
 function isForeignApprovedHash(confirmation: { owner: Address; signature: Hex }, executor: Address): boolean {
-  return (
-    confirmation.signature.toLowerCase().endsWith("01") &&
-    confirmation.signature.toLowerCase().includes(confirmation.owner.toLowerCase().slice(2)) &&
-    !isAddressEqual(confirmation.owner, executor)
-  );
+  return isApprovalMark(confirmation.owner, confirmation.signature) && !isAddressEqual(confirmation.owner, executor);
 }
 
 /** The signatures the Safe accepts now: one of a former owner makes it refuse all of them. */
@@ -351,10 +353,24 @@ interface SafeSendContext {
   stepIds: string[];
   calls: Call[];
   hooks: SafeStepHooks;
+  gate: SendGate;
   retryHints?: Parameters<SendCallsFn>[5];
   quotedAt?: number;
   /** Set on the one allowed refresh attempt to prevent rebuild loops. */
   isRefreshAttempt?: boolean;
+}
+
+/** Asks `owner` to sign `tx`. `isShared`: the other owners get it. */
+async function signRequest(
+  { client, chainId, execution, gate, retryHints: hints }: SafeSendContext,
+  tx: SafeTxData,
+  owner: Address,
+  isShared: boolean,
+): Promise<Hex> {
+  const safe = execution.safeAddress;
+  const safeTxHash = hashSafeTx(chainId, safe, tx);
+  const request = { chainId, wallet: owner, safe, number: tx.nonce, safeTxHash, isShared, hints };
+  return signSafeTx(client, chainId, safe, tx, owner, await gate.askSafe({ kind: "sign", ...request }));
 }
 
 /**
@@ -453,13 +469,13 @@ async function sendCallsViaSafe(
     // earlier one can still be executed — one EIP-712 signature from the owner.
     await assertTurnBeforeSigning(record, info.nonce);
     hooks.onProgress?.({ phase: "signing", confirmed: 0, threshold: info.threshold, chainId });
-    record.confirmations = [{ owner, signature: await signSafeTx(client, chainId, safe, safeTx, owner) }];
+    record.confirmations = [{ owner, signature: await signRequest(context, safeTx, owner, false) }];
     return executeSafeTx(context, record);
   }
 
   // SIGN + PROPOSE
   hooks.onProgress?.({ phase: "signing", confirmed: 0, threshold: info.threshold, chainId });
-  const signature = await signSafeTx(client, chainId, safe, safeTx, owner);
+  const signature = await signRequest(context, safeTx, owner, true);
   record.confirmations = [{ owner, signature }];
   const posted = await saveAndPropose(context, record);
   hooks.onProgress?.({ phase: "proposed", confirmed: 1, threshold: info.threshold, safeTxHash, chainId });
@@ -533,31 +549,31 @@ function saveBeforeSending(hooks: SafeStepHooks, record: SafeProposalRecord): vo
  */
 async function saveAndPropose(context: SafeSendContext, unposted: SafeProposalRecord): Promise<SafeProposalRecord> {
   const { hooks, execution } = context;
-  const saved = hooks.getProposal();
-  if (context.retryHints && saved && isValidAtAnyNumber(saved)) {
-    // Ours is pending and valid at any number, so the others must not get one to execute besides it.
-    throw new SendUncertainError(`What was sent for Safe transaction ${saved.safeTxHash} can still land`);
-  }
   // Before the post, since one that fails or times out may have arrived.
   const record: SafeProposalRecord = { ...unposted, posted: true, status: "proposed" };
   const sender = execution.ownerAddress;
   const own = record.confirmations.find((confirmation) => isAddressEqual(confirmation.owner, sender));
   if (!own) throw new SafeNotOwnerError(sender, record.safeAddress, record.chainId);
+  const { chainId, safeAddress: safe, safeNonce: number, safeTxHash } = record;
+  const { retryHints: hints, gate } = context;
+  const request = { chainId, wallet: sender, safe, number, safeTxHash, isShared: true, hints };
+  const permission = await gate.askSafe({ kind: "post", ...request });
   saveBeforeSending(hooks, record);
+  const payload = {
+    ...record.tx,
+    safeTxGas: "0",
+    baseGas: "0",
+    gasPrice: "0",
+    gasToken: "0x0000000000000000000000000000000000000000" as Address,
+    refundReceiver: "0x0000000000000000000000000000000000000000" as Address,
+    nonce: number,
+    contractTransactionHash: safeTxHash,
+    sender,
+    signature: own.signature,
+    origin: JSON.stringify({ name: "octo.cash", url: "https://octo.cash" }),
+  };
   try {
-    await proposeSafeTx(record.chainId, record.safeAddress, {
-      ...record.tx,
-      safeTxGas: "0",
-      baseGas: "0",
-      gasPrice: "0",
-      gasToken: "0x0000000000000000000000000000000000000000",
-      refundReceiver: "0x0000000000000000000000000000000000000000",
-      nonce: record.safeNonce,
-      contractTransactionHash: record.safeTxHash,
-      sender,
-      signature: own.signature,
-      origin: JSON.stringify({ name: "octo.cash", url: "https://octo.cash" }),
-    });
+    await proposeSafeTx(chainId, safe, payload, permission);
   } catch (error) {
     const refused = error instanceof Error && /^SafeServiceError.*\(4(?!08|29)\d\d\)/.test(error.message);
     if (refused) hooks.persistProposal({ ...record, status: "superseded" });
@@ -588,13 +604,17 @@ async function postSaved(
   const others = record.confirmations.filter((confirmation) => !isOwn(confirmation));
   await switchChain(client, chainId);
   hooks.onProgress?.({ phase: "signing", confirmed: others.length, threshold: info.threshold, chainId });
-  const signature = await signSafeTx(client, chainId, safe, txFromRecord(record), owner);
+  const signature = await signRequest(context, txFromRecord(record), owner, true);
   return saveAndPropose(context, {
     ...record,
     threshold: info.threshold,
     confirmations: [...others, { owner, signature }],
   });
 }
+
+type SentLogs = { address: Address; data: Hex; topics: Hex[] }[];
+const ownLogs = (record: SafeProposalRecord, logs: unknown) =>
+  logsOfRequest((logs ?? []) as SentLogs, record.safeAddress, versionsOf(record));
 
 /**
  * The proposal's Safe nonce is used: settles when our transaction used it, and
@@ -615,8 +635,9 @@ async function settleIfExecuted(
   if (execution.kind !== "success") return null;
   const { hash } = execution;
   const receipt = await retryOnRateLimit(() => getPublicClient(chainId).getTransactionReceipt({ hash }));
+  noteBlock(hash, receipt);
   hooks.persistProposal({ ...record, status: "executed", executedTxHash: hash });
-  return [hash, [(receipt.logs ?? []) as { address: Address; data: Hex; topics: Hex[] }[]]];
+  return [hash, [ownLogs(record, receipt.logs)]];
 }
 
 /**
@@ -725,9 +746,15 @@ async function settleExecutedElsewhere(
       transactionHash: executedHash,
     });
   }
+  const { safeTxHash, safeAddress } = record;
+  const executed = safeExecutionsIn((receipt.logs ?? []) as Log[], safeAddress).map((one) => one.safeTxHash);
+  if (hooks.claim?.({ chainId, hash: executedHash as Hex, safeTxHash, executed }) === false) {
+    hooks.persistProposal({ ...record, status: "superseded" });
+    throw new SafeTxSupersededError(safeTxHash, "it was executed for an equal request of another run");
+  }
+  noteBlock(executedHash as Hex, receipt);
   hooks.persistProposal({ ...record, status: "executed", executedTxHash: executedHash });
-  const logs = (receipt.logs ?? []) as { address: Address; data: Hex; topics: Hex[] }[];
-  return [executedHash, [logs]];
+  return [executedHash, [ownLogs(record, receipt.logs)]];
 }
 
 /** CHECK: adds the signatures the service has (`seen`, when it was just read), then EXEC, which needs enough of them. */
@@ -771,11 +798,28 @@ async function executeSafeTx(
     }
     return settleUsedNonce(context, record, "its Safe nonce was used before our execution");
   }
-  const signatures = ownerSignatures(record, info);
+  let signatures = ownerSignatures(record, info);
   if (signatures.length < info.threshold) pauseForSignatures(hooks, record, signatures.length);
   if (info.nonce < record.safeNonce || (await isAnotherWaiting(record))) {
     keepSignatures(hooks, record);
     throw new SafeQueueBlockedError(chainId, execution.safeAddress);
+  }
+
+  // The mark of whoever sends is valid at every number. When others can execute this request too, ours could then go
+  // through after theirs, as soon as the Safe needs one signature. So it goes out with signatures for this number only.
+  if (info.threshold > 1 || mayBePosted(record)) {
+    const isMark = (one: { owner: Address; signature: Hex }) =>
+      isAddressEqual(one.owner, executor) && isApprovalMark(one.owner, one.signature);
+    if (signatures.some(isMark)) {
+      const others = signatures.filter((one) => !isMark(one));
+      if (others.length < info.threshold) {
+        await switchChain(context.client, chainId);
+        const signature = await signRequest(context, txFromRecord(record), executor, false);
+        others.push({ owner: executor, signature });
+      }
+      signatures = others;
+      record.confirmations = others;
+    }
   }
 
   const execCall: Call = {
@@ -797,7 +841,7 @@ async function executeSafeTx(
     hooks.persistProposal({ ...record, status: "executed", executor, executedTxHash: hash as Hex });
     return [hash, logs];
   } catch (error) {
-    if (error instanceof RunNotSavedError) throw error; // nothing was sent
+    if ([RunNotSavedError, NotAllowedError, NotFinalError].some((one) => error instanceof one)) throw error; // nothing was sent
     // A revert here means the exact proposal can no longer execute. Probe the
     // nonce first: an advanced nonce means a competing/rejection tx won the
     // slot, or this one landed after all. Otherwise, for quote-bearing steps,
@@ -855,7 +899,7 @@ async function refreshProposal(
   context: SafeSendContext,
   staleRecord: SafeProposalRecord,
 ): Promise<[string, { address: Address; data: Hex; topics: Hex[] }[][]]> {
-  const { client, chainId, execution, hooks } = context;
+  const { chainId, execution, hooks } = context;
   const safe = execution.safeAddress;
   const owner = execution.ownerAddress;
   const submitter = execution.executorAddress ?? execution.ownerAddress;
@@ -887,12 +931,12 @@ async function refreshProposal(
       record.confirmations = [{ owner, signature: approvedHashSignature(owner) }];
     } else {
       await assertTurnBeforeSigning(record, info.nonce);
-      record.confirmations = [{ owner, signature: await signSafeTx(client, chainId, safe, safeTx, owner) }];
+      record.confirmations = [{ owner, signature: await signRequest(context, safeTx, owner, false) }];
     }
     return executeSafeTx({ ...context, isRefreshAttempt: true }, record);
   }
 
-  const signature = await signSafeTx(client, chainId, safe, safeTx, owner);
+  const signature = await signRequest(context, safeTx, owner, true);
   record.confirmations = [{ owner, signature }];
   const posted = await saveAndPropose(context, { ...record, refreshed: true });
   return pauseForSignatures(hooks, posted, 1);

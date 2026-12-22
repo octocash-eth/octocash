@@ -2,6 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { parse, stringify } from "superjson";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { findRecord, forgetUnsavedConsolidations, getSnapshot } from "~/lib/consolidation-store";
+import { openSends } from "~/lib/open-sends";
 import type { ConsolidationState } from "~/lib/types";
 import { storeConsolidation, useConsolidationRecords } from "./use-consolidation-records";
 
@@ -152,6 +153,17 @@ describe("hooks and direct writes", () => {
     act(() => result.current.removeConsolidation("b"));
     const stored = parse(localStorage.getItem(KEY) ?? "") as Record<string, ConsolidationState>;
     expect(Object.keys(stored)).toEqual(["c"]);
+  });
+
+  test.each(["removeConsolidation", "clearAll"] as const)("%s keeps what an older run may still have out", (how) => {
+    const token = { token: `0x${"1".repeat(40)}`, amount: 1n, chainId: 1, walletAddress: `0x${"2".repeat(40)}` };
+    const attempt = { nonce: 5, startedAt: 1, sent: [{ hash: `0x${"3".repeat(64)}`, isFinalCall: true }] };
+    const step = { id: "swap", type: "swap", status: "skipped", chainId: 1, inputTokens: [token], outputToken: token };
+    localStorage.setItem(KEY, stringify({ a: makeState({ plan: [{ ...step, attempt }] as never }) }));
+    const { result } = renderHook(() => useConsolidationRecords());
+    act(() => (how === "clearAll" ? result.current.clearAll([]) : result.current.removeConsolidation("a")));
+    expect(result.current.consolidations).toEqual([]);
+    expect(openSends()).toMatchObject([{ runId: "a", nonce: 5 }]);
   });
 
   test("clearAll doesn't drop a record another tab added", () => {

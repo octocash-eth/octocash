@@ -4,6 +4,7 @@ import {
   omnibridgeStageMessage,
   refuelStageMessage,
   safeStageMessage,
+  settlingMessage,
   smartStageMessage,
 } from "./step-progress";
 
@@ -11,6 +12,10 @@ const refuel = (fromChainId: number, toChainId: number, delivered: boolean) => (
   fromChainId,
   toChainId,
   delivered,
+});
+
+test("settlingMessage says what it waits for, without a count", () => {
+  expect(settlingMessage(1)).toBe("Waiting until Ethereum has confirmed an earlier transaction for good…");
 });
 
 describe("refuelStageMessage", () => {

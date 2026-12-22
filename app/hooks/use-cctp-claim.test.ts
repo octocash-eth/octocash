@@ -137,7 +137,7 @@ describe("useCCTPClaim", () => {
         await result.current.claim("0xaabbccdd", 1);
       });
 
-      expect(mockPrepareSendCalls).toHaveBeenCalledWith(mockWalletClient);
+      expect(mockPrepareSendCalls).toHaveBeenCalledWith(mockWalletClient, expect.anything());
       expect(mockExecuteCCTPMint).toHaveBeenCalledWith(
         attestations,
         expect.objectContaining({

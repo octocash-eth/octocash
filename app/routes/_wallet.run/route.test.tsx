@@ -24,10 +24,12 @@ import { makeState, makeStep, makeToken, WALLET } from "test/test-helpers";
 import { type Address, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { RunView } from "~/context/run-provider";
+import { safeAppQueueUrl } from "~/data/safe-contracts";
 import { toAccountsMap } from "~/lib/accounts";
 import { getPendingSafeTxs, getSafeTx } from "~/lib/api/safe-transaction-service";
-import { getErrorMessage } from "~/lib/errors";
-import { withKeptMoney } from "~/lib/payment-topup";
+import { createTransactionError, EarlierSendOpenError, getErrorMessage } from "~/lib/errors";
+import { addSend, retireSends } from "~/lib/open-sends";
+import { withAlreadyPaid, withKeptMoney } from "~/lib/payment-topup";
 import type { RunRequest } from "~/lib/run-record";
 import { EMPTY_FORM, priceKey } from "~/lib/run-record";
 import { findSafeExecution, readSafeInfo } from "~/lib/safe";
@@ -56,9 +58,11 @@ const run = vi.hoisted(() => ({
     addTopUp: vi.fn(),
     keepMoney: vi.fn(),
     askAgain: vi.fn(),
+    goOnAnyway: vi.fn(),
     sendPaymentAgain: vi.fn(),
     confirmPaid: vi.fn(),
     closeWithoutOutcome: vi.fn(),
+    closeAsPaid: vi.fn(),
   },
 }));
 vi.mock("~/context/run-provider", () => ({
@@ -534,7 +538,7 @@ describe("paused", () => {
   const paused = (code: ErrorCode, over: Partial<TransactionStep> = {}) =>
     makeRun({ status: "paused", plan: withSteps(failure(code, over)) });
 
-  test("paused: Retry and Skip and continue; SEND_UNCERTAIN shows its text, that Retry sends this step again, and that Skip is the way out if it keeps pausing", async () => {
+  test("paused: Retry and Skip and continue; SEND_UNCERTAIN has Check again, which only looks, and Send again anyway", async () => {
     const { update } = show({ phase: "paused", state: paused(ERROR_CODES.USER_REJECTED) });
     expect(heading()).toHaveTextContent("Consolidation paused");
     const alert = () => screen.getByRole("alert");
@@ -550,14 +554,188 @@ describe("paused", () => {
     expect(alert()).toHaveTextContent(
       "Check your wallet's activity. If the request is still open in your wallet, reject it first.",
     );
-    expect(alert()).toHaveTextContent("Retry sends this step again.");
-    expect(alert()).toHaveTextContent("If it keeps pausing here, choose Skip and continue");
+    expect(alert()).toHaveTextContent(
+      "Check again looks if it went through, and never sends a second one next to it. If you choose Send again anyway, both can go through.",
+    );
     expect(alert().textContent?.match(/activity/g)).toHaveLength(1);
     expect(within(alert()).getAllByText(/./, { selector: "p" })).toHaveLength(2);
     expect(text(steps()[0])).toMatch(/^Not sure if it was sent: Swap /);
     expect(alert()).not.toHaveTextContent("The money is");
-    expect(button("Retry")).toBeEnabled();
+    noButton("Retry");
+    run.actions.retry.mockClear();
+    await userEvent.click(button("Check again"));
+    expect(run.actions.retry).toHaveBeenCalledExactlyOnceWith("run-1");
+    expect(run.actions.goOnAnyway).not.toHaveBeenCalled();
+    await userEvent.click(button("Send again anyway"));
+    expect(run.actions.goOnAnyway).toHaveBeenCalledExactlyOnceWith("run-1");
+    expect(run.actions.retry).toHaveBeenCalledTimes(1);
     expect(button("Skip and continue")).toBeEnabled();
+  });
+
+  test("SEND_UNCERTAIN after Send again anyway that sent nothing: only Check again is left", () => {
+    const state = paused(ERROR_CODES.SEND_UNCERTAIN);
+    const again = {
+      ...state,
+      plan: state.plan.map((step) => ({
+        ...step,
+        ...(step.error ? { error: { ...step.error, isRepeated: true as const } } : {}),
+      })),
+    };
+    show({ phase: "paused", state: again });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "We couldn't send it again, so nothing new was sent. Check again keeps looking.",
+    );
+    noButton("Send again anyway");
+    expect(button("Check again")).toBeEnabled();
+    expect(button("Skip and continue")).toBeEnabled();
+  });
+
+  test("SEND_UNCERTAIN, and nobody can tell which part is left: the page says why, and Skip is the way on", async () => {
+    const state = paused(ERROR_CODES.SEND_UNCERTAIN);
+    const plan = state.plan.map((step) =>
+      step.error ? { ...step, error: { ...step.error, isPartUnknown: true as const } } : step,
+    );
+    show({ phase: "paused", state: { ...state, plan } });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Part of this step went through, but we can't tell which part is left, so it can't be sent again. Skip it, and start a new run for what is left in your wallet.",
+    );
+    noButton("Send again anyway");
+    await userEvent.click(button("Skip and continue"));
+    expect(run.actions.skip).toHaveBeenCalledTimes(1);
+  });
+
+  describe("something sent before", () => {
+    const alert = () => screen.getByRole("alert");
+
+    test("can still go through: look again, or go on and know that both can", async () => {
+      show({ phase: "paused", state: paused(ERROR_CODES.EARLIER_SEND_OPEN) });
+      expect(alert()).toHaveTextContent("An earlier transaction may still go through");
+      expect(alert()).toHaveTextContent("If you continue this run, both can go through.");
+      expect(alert()).not.toHaveTextContent("The money is");
+      noButton("Retry");
+      await userEvent.click(button("Check again"));
+      expect(run.actions.retry).toHaveBeenCalledWith("run-1");
+      expect(run.actions.goOnAnyway).not.toHaveBeenCalled();
+      await userEvent.click(button("Continue anyway"));
+      expect(run.actions.goOnAnyway).toHaveBeenCalledExactlyOnceWith("run-1");
+      expect(button("Skip and continue")).toBeEnabled();
+    });
+
+    test("would be cancelled: says so, and only goes on when the person says so", async () => {
+      show({ phase: "paused", state: paused(ERROR_CODES.WOULD_CANCEL_EARLIER) });
+      expect(alert()).toHaveTextContent("An earlier transaction is still waiting");
+      expect(alert()).toHaveTextContent("this transaction takes its place, and the earlier one won't go through.");
+      noButton("Retry");
+      await userEvent.click(button("Continue anyway"));
+      expect(run.actions.goOnAnyway).toHaveBeenCalledExactlyOnceWith("run-1");
+    });
+
+    test("can't be read: says that one may be missing", async () => {
+      show({ phase: "paused", state: paused(ERROR_CODES.EARLIER_SENDS_UNREADABLE) });
+      expect(alert()).toHaveTextContent("We can't read all your earlier transactions");
+      expect(alert()).toHaveTextContent("Check your wallet's activity before you continue.");
+      noButton("It isn't in my wallet, don't ask again");
+      await userEvent.click(button("Continue anyway"));
+      expect(run.actions.goOnAnyway).toHaveBeenCalledExactlyOnceWith("run-1");
+    });
+
+    test("has no hash or id: only then it can be put aside for good", async () => {
+      const run1 = (areUntraceable?: true) => {
+        const state = paused(ERROR_CODES.EARLIER_SEND_OPEN);
+        const plan = state.plan.map((step) =>
+          step.error ? { ...step, error: { ...step.error, sends: ["a"], areUntraceable } } : step,
+        );
+        return { ...state, plan };
+      };
+      const { update } = show({ phase: "paused", state: run1() });
+      noButton("It isn't in my wallet, don't ask again");
+      update({ phase: "paused", state: run1(true) });
+      await userEvent.click(button("It isn't in my wallet, don't ask again"));
+      expect(run.actions.goOnAnyway).toHaveBeenCalledExactlyOnceWith("run-1", { forget: true });
+    });
+
+    test("is the same payment, and waits in a Safe: says so, with a link to it", async () => {
+      const safe = { address: SAFE };
+      const about = [{ id: "a", hashes: [], kind: "payment-in-safe" as const, chainId: 1, safe }];
+      const error = createTransactionError(new EarlierSendOpenError(about));
+      const state = paused(ERROR_CODES.EARLIER_SEND_OPEN);
+      show({ phase: "paused", state: { ...state, plan: state.plan.map((s) => (s.error ? { ...s, error } : s)) } });
+      expect(alert()).toHaveTextContent("The same payment already waits for signatures");
+      expect(alert()).toHaveTextContent("Wait for that one, or continue this run to send a second payment.");
+      expect(screen.getByRole("link", { name: /View the waiting request in Safe/ })).toHaveAttribute(
+        "href",
+        safeAppQueueUrl(1, SAFE),
+      );
+      noButton("It isn't in my wallet, don't ask again");
+      await userEvent.click(button("Continue anyway"));
+      expect(run.actions.goOnAnyway).toHaveBeenCalledExactlyOnceWith("run-1");
+    });
+
+    test("the same for a run from a Safe", async () => {
+      const state = waitingRun({ confirmations: neverPosted().confirmations }, ERROR_CODES.EARLIER_SEND_OPEN);
+      show({ phase: "paused", state });
+      expect(alert()).toHaveTextContent("An earlier transaction may still go through");
+      expect(alert()).not.toHaveTextContent("the request may be waiting"); // it isn't about this step's request
+      await userEvent.click(button("Continue anyway"));
+      expect(run.actions.goOnAnyway).toHaveBeenCalledExactlyOnceWith("run-1");
+    });
+
+    test("went through after all: says so, and nothing new was sent", async () => {
+      show({ phase: "paused", state: paused(ERROR_CODES.EARLIER_SEND_LANDED) });
+      expect(alert()).toHaveTextContent("An earlier transaction went through after all");
+      expect(alert()).toHaveTextContent("Nothing new was sent.");
+      expect(alert()).not.toHaveTextContent("The money is"); // it may have been that money
+      noButton("Retry");
+      expect(button("Check again")).toBeEnabled();
+      await userEvent.click(button("Continue anyway"));
+      expect(run.actions.goOnAnyway).toHaveBeenCalledExactlyOnceWith("run-1");
+    });
+
+    test.each([ERROR_CODES.TIMEOUT, ERROR_CODES.TX_NOT_BROADCAST])("%s: the main button only looks", (code) => {
+      show({ phase: "paused", state: paused(code) });
+      noButton("Retry");
+      noButton("Send again anyway");
+      expect(button("Check again")).toBeEnabled();
+    });
+
+    test("the wallet didn't replace it: both can go through, and nobody says that nothing was sent", () => {
+      show({ phase: "paused", state: paused(ERROR_CODES.NONCE_IGNORED) });
+      expect(alert()).toHaveTextContent("Your wallet didn't replace the earlier transaction");
+      expect(alert()).toHaveTextContent("both can go through");
+      expect(alert()).not.toHaveTextContent("The money is");
+      expect(alert()).not.toHaveTextContent("We can't tell");
+      expect(button("Check again")).toBeEnabled();
+      expect(button("Send again anyway")).toBeEnabled();
+      noButton("Retry");
+    });
+
+    test("isn't final yet: not called a failure, and Retry keeps waiting", () => {
+      show({ phase: "paused", state: paused(ERROR_CODES.NOT_FINAL) });
+      expect(alert()).toHaveTextContent("Waiting for the network");
+      expect(button("Retry")).toBeEnabled();
+    });
+
+    test("while it waits for that, the step says what for", () => {
+      const stage = "Waiting until Ethereum has confirmed an earlier transaction for good…";
+      const state = makeRun({ status: "executing" });
+      show({ phase: "running", state, liveProgress: { [state.plan[0].id]: { startedAt: Date.now(), stage } } });
+      expect(text(steps()[0])).toContain(stage);
+    });
+  });
+
+  test("what was sent for a Safe's step may still go through: said next to Skip", () => {
+    const MAY_GO_THROUGH = "What was sent may still go through, also after you skip this step.";
+    const state = waitingRun(neverPosted(), ERROR_CODES.TIMEOUT);
+    const attempt = { nonce: 5, startedAt: 1, sent: [{ hash: `0x${"4".repeat(64)}` as const, isFinalCall: true }] };
+    const plan = state.plan.map((step) => {
+      if (step.status !== "failed" || step.execution?.via !== "safe") return step;
+      return { ...step, attempt, execution: { ...step.execution, threshold: 1 } };
+    });
+    const { update } = show({ phase: "paused", state: { ...state, plan } });
+    expect(button("Skip and continue")).toBeEnabled();
+    expect(document.body).toHaveTextContent(MAY_GO_THROUGH);
+    update({ phase: "paused", state: paused(ERROR_CODES.USER_REJECTED) });
+    expect(document.body).not.toHaveTextContent(MAY_GO_THROUGH);
   });
 
   test("money in a bridge is on its way", () => {
@@ -1003,6 +1181,87 @@ describe("payments", () => {
     live.prices = { ...PRICES, [priceKey(ethArb)]: 4781.18, [priceKey(usdt(0))]: 1 };
   });
 
+  describe("the same payment had arrived already", () => {
+    const paidBefore = [
+      {
+        id: "a",
+        hash: `0x${"ab".repeat(32)}` as `0x${string}`,
+        chainId: BASE,
+        from: WALLET,
+        at: Date.UTC(2026, 11, 17, 10),
+        isLanded: true,
+      },
+    ];
+    const arrived = { ...error(ERROR_CODES.EARLIER_SEND_LANDED), title: "This payment already arrived", paidBefore };
+    const alert = () => screen.getByRole("alert");
+
+    test("says what arrived, where, from whom and when, with a link; the main button ends it, the other pays again", async () => {
+      show({ phase: "paused", state: unsure({ error: arrived }) });
+      expect(heading()).toHaveTextContent("Payment paused");
+      expect(alert()).toHaveTextContent("This payment already arrived");
+      expect(alert()).toHaveTextContent(
+        /2,000\.00 USDC arrived at 0x\w{4}\.\.\w{4} on Base from 0x1234\.\.7890, Dec 17/,
+      );
+      expect(alert()).toHaveTextContent("Nothing new was sent.");
+      expect(alert()).not.toHaveTextContent("some of the same tokens");
+      expect(within(alert()).getByRole("link", { name: "View transaction" })).toHaveAttribute(
+        "href",
+        `https://basescan.org/tx/${paidBefore[0].hash}`,
+      );
+      noButton("Retry");
+      noButton("Skip and continue");
+      await userEvent.click(button("Close, it's paid"));
+      expect(run.actions.closeAsPaid).toHaveBeenCalledExactlyOnceWith("run-1");
+      expect(run.actions.goOnAnyway).not.toHaveBeenCalled();
+      await userEvent.click(button("Send a second payment"));
+      expect(run.actions.goOnAnyway).toHaveBeenCalledExactlyOnceWith("run-1");
+      expect(run.actions.retry).not.toHaveBeenCalled();
+    });
+
+    test("without the wallet it can still be closed", () => {
+      show({ phase: "paused", state: unsure({ error: arrived }), missingSigners: [WALLET] });
+      expect(button("Close, it's paid")).toBeEnabled();
+      expect(button("Send a second payment")).toBeDisabled();
+    });
+
+    test("the closed run says it too, and not that it sent nothing: its swaps went through", () => {
+      const state = withAlreadyPaid(
+        unsure({ error: arrived, attempt: undefined, transactionHash: undefined }),
+      ) as ConsolidationState;
+      expect(state.plan.map(({ status }) => status)).toEqual(["success", "success", "success", "skipped"]);
+      show({ phase: "done", state });
+      expect(heading()).toHaveTextContent("This payment had already arrived");
+      expect(alert()).toHaveTextContent(/2,000\.00 USDC arrived at .* This run didn't pay them\./);
+      // They did receive it, from another one.
+      expect(line("They received")).toBe("Nothing from this run");
+      expect(document.body).not.toHaveTextContent(/sent nothing|nothing (more )?was sent/i);
+    });
+
+    test("the closed run, when a try of its own may still go through: it doesn't say that it didn't pay", () => {
+      const tries = { at: 1, hashes: [`0x${"cd".repeat(32)}` as const], sameNonce: false };
+      const before = unsure({ error: arrived });
+      const payment = { ...(before.payment as NonNullable<ConsolidationState["payment"]>), earlierTries: [tries] };
+      const state = withAlreadyPaid({ ...before, payment }) as ConsolidationState;
+      show({ phase: "done", state });
+      expect(alert()).toHaveTextContent("A try of this run may still go through too.");
+      expect(document.body).not.toHaveTextContent(/didn't pay|sent nothing|nothing (more )?was sent/i);
+    });
+  });
+
+  test("a payment that a node shows waiting: the text says so, and Check again looks without sending", async () => {
+    const waiting = {
+      ...error(ERROR_CODES.PAYMENT_UNCERTAIN),
+      title: "This payment is still waiting",
+      isWaiting: true as const,
+    };
+    show({ phase: "paused", state: unsure({ error: waiting }) });
+    expect(screen.getByRole("alert")).toHaveTextContent("This payment is still waiting");
+    await userEvent.click(button("Check again"));
+    expect(run.actions.retry).toHaveBeenCalledWith("run-1");
+    expect(run.actions.sendPaymentAgain).not.toHaveBeenCalled();
+    expect(button("Send again")).toBeEnabled();
+  });
+
   test("review: 'Review payment', 'They receive exactly', 'Stays in', button 'Send 2,000.00 USDC'", async () => {
     show(payDraft());
     expect(heading()).toHaveTextContent("Review payment");
@@ -1122,7 +1381,6 @@ describe("payments", () => {
   });
 
   test("uncertain: 'Send again' and 'It was sent'; no button sends on its own", async () => {
-    run.actions.sendPaymentAgain.mockResolvedValue("ask-first");
     run.actions.confirmPaid.mockResolvedValue(false);
     const { update } = show({ phase: "paused", state: unsure(), canSkip: false });
     expect(heading()).toHaveTextContent("Payment paused");
@@ -1131,18 +1389,19 @@ describe("payments", () => {
     expect(alertButtons()).toEqual(["Send again", "It was sent"]);
     for (const action of Object.values(run.actions)) expect(action).not.toHaveBeenCalled();
 
-    // The first try's nonce is used or unknown: it asks a second time, and only that answer sends.
+    // It asks a second time, and only that answer sends.
     await userEvent.click(button("Send again"));
-    expect(run.actions.sendPaymentAgain).toHaveBeenCalledTimes(1);
-    expect(run.actions.sendPaymentAgain).toHaveBeenCalledWith("run-1");
-    expect(await screen.findByText("If the first payment went through, they will be paid twice.")).toBeInTheDocument();
-    expect(run.actions.sendPaymentAgain).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByText(
+        "We can't stop the first payment. If it went through, or still does, both arrive and they are paid twice.",
+      ),
+    ).toBeInTheDocument();
+    expect(run.actions.sendPaymentAgain).not.toHaveBeenCalled();
     await userEvent.click(button("Cancel"));
     expect(screen.queryByText(/paid twice/)).not.toBeInTheDocument();
     await userEvent.click(button("Send again"));
     await userEvent.click(await screen.findByRole("button", { name: "Send again anyway" }));
-    expect(run.actions.sendPaymentAgain).toHaveBeenCalledTimes(3);
-    expect(run.actions.sendPaymentAgain).toHaveBeenLastCalledWith("run-1", { evenIfPaidTwice: true });
+    expect(run.actions.sendPaymentAgain).toHaveBeenCalledExactlyOnceWith("run-1");
 
     // "It was sent" asks for the hash and has it checked.
     await userEvent.click(button("It was sent"));
@@ -1181,6 +1440,33 @@ describe("payments", () => {
     await user.click(button("Copy transaction link"));
     expect(writeText).toHaveBeenCalledWith(`https://basescan.org/tx/${HASH}`);
     expect(await screen.findByRole("button", { name: "Copied" })).toBeInTheDocument();
+  });
+
+  test("done, and then undone by the network: it doesn't say that it was sent", () => {
+    const state = payRun({
+      status: "completed",
+      plan: payPlan(756.33, { status: "success" }, true),
+      payment: { recipient: EXTERNAL, amount: PAID, outcome: "paid" },
+    });
+    state.results.pay = { ...state.results.pay, transactionHash: HASH };
+    const sent = {
+      ...{ runId: state.id, stepIds: ["pay"], chainId: 8453, wallet: WALLET, holder: WALLET, tokens: [] },
+      ...{ askedAt: 1, nonce: 5, isNonceSeen: true as const, hashes: [HASH as `0x${string}`] },
+    };
+    addSend({ ...sent, doneBy: { hash: HASH as `0x${string}`, isMissing: true }, isRunDone: true });
+    const { update } = show({ phase: "done", state });
+    expect(heading()).toHaveTextContent("The network undid this payment");
+    expect(alert()).toHaveTextContent("It may still go through, so check your wallet's activity before you pay again.");
+    expect(text(steps().at(-1) ?? null)).toContain("Undone by the network");
+    expect(screen.queryByText("Payment complete")).not.toBeInTheDocument();
+    noButton("Copy transaction link");
+
+    retireSends(() => true);
+    update({ phase: "done", state: { ...state } });
+    expect(heading()).toHaveTextContent("The network undid this payment");
+    expect(alert()).toHaveTextContent("another transaction took its place.");
+    expect(alert()).not.toHaveTextContent("may still go through");
+    localStorage.clear();
   });
 
   test("a payment that timed out may still go out: Retry only checks, and nothing says 'override'", async () => {
@@ -1303,8 +1589,9 @@ describe("payments", () => {
     show({ phase: "paused", state: rejected, canSkip: false });
     expect(alert()).not.toHaveTextContent("The money is in your wallet");
     expect(alert()).toHaveTextContent("An earlier try of this payment may have gone out");
-    // Going on may send it a second time: the button says so.
-    expect(button("Send again anyway")).toBeInTheDocument();
+    // It looks first, and what it finds has its own question.
+    noButton("Send again anyway");
+    expect(button("Check again")).toBeInTheDocument();
     noButton("Retry");
   });
 
@@ -1354,7 +1641,6 @@ describe("payments", () => {
   });
 
   test("a newer try or tab asks afresh: an old 'Send again anyway' can't answer it", async () => {
-    run.actions.sendPaymentAgain.mockResolvedValue("ask-first");
     const { update } = show({ phase: "paused", state: unsure(), canSkip: false });
     await userEvent.click(button("Send again"));
     expect(await screen.findByRole("button", { name: "Send again anyway" })).toBeInTheDocument();
@@ -1916,7 +2202,7 @@ describe("a run from a Safe", () => {
     }
   });
 
-  test("an old run without a saved request: the Safe's queue first, then Retry", () => {
+  test("an old run without a saved request: the Safe's queue first, then Check again", () => {
     const state = waitingRun({}, ERROR_CODES.SEND_UNCERTAIN, { metadata: {}, prices: undefined });
     show(pausedView(state));
     const alert = screen.getByRole("alert");
@@ -1925,8 +2211,10 @@ describe("a run from a Safe", () => {
     expect(alert).not.toHaveTextContent("your wallet");
     const link = within(alert).getByRole("link", { name: /View it in Safe/ });
     expect(link).toHaveAttribute("href", QUEUE);
-    expect(link.compareDocumentPosition(button("Retry"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(button("Retry")).toBeEnabled();
+    expect(link.compareDocumentPosition(button("Check again"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(alert).toHaveTextContent("Send again anyway makes a new one, next to one that may be there already");
+    noButton("Retry");
+    expect(button("Send again anyway")).toBeEnabled();
   });
 
   test("an old payment without a saved request: where to look, and sending again asks first", async () => {

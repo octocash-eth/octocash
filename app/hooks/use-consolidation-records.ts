@@ -8,6 +8,7 @@ import {
   saveConsolidationRecord,
   subscribe,
 } from "~/lib/consolidation-store";
+import { type NoRoom, removeRuns, whatMakesRoom } from "~/lib/earlier-sends";
 import { isObject, warnLeftOut } from "~/lib/history-record";
 import type { ConsolidationState } from "~/lib/types";
 
@@ -42,8 +43,23 @@ export function useConsolidationRecords() {
     consolidations,
     saveConsolidation: saveConsolidationRecord,
     getConsolidation,
-    removeConsolidation: removeConsolidationRecord,
-    /** Removes every record but the given ones, such as a run that is in progress. */
-    clearAll: (keepIds: string[]) => clearConsolidationRecords(Object.keys(records), keepIds),
+    /** Null when it is gone. It stays when what it sent can't be remembered. */
+    removeConsolidation: (id: string): NoRoom | null =>
+      removeRuns([id], ([one]) => removeConsolidationRecord(one)).length === 0 ? null : whatMakesRoom(id),
+    /**
+     * Removes every record but the given ones, such as a run that is in progress. Says how many are gone, and how many
+     * stay because what they sent can't be remembered.
+     */
+    clearAll: (keepIds: string[]): { removed: number; left: number } => {
+      const all = Object.keys(records);
+      const ids = all.filter((id) => !keepIds.includes(id));
+      const keepOthers = (gone: string[]) =>
+        clearConsolidationRecords(
+          all,
+          [...all, ...keepIds].filter((id) => !gone.includes(id)),
+        );
+      const left = removeRuns(ids, keepOthers).length;
+      return { removed: ids.length - left, left };
+    },
   };
 }

@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createTransactionError,
+  EarlierSendLandedError,
+  EarlierSendOpenError,
   ERROR_MESSAGES,
   getErrorMessage,
+  isSurelyNotSent,
   RunNotSavedError,
   SendUncertainError,
 } from "./errors";
@@ -61,7 +64,7 @@ describe("errors", () => {
     it("should return correct message for TIMEOUT", () => {
       const [title, message] = getErrorMessage(ERROR_CODES.TIMEOUT);
       expect(title).toBe("Transaction took too long");
-      expect(message).toBe("It may still be processing, retry to override the transaction.");
+      expect(message).toBe("It may still be processing. Check again to see if it went through.");
     });
 
     it("should return correct message for ATTESTATION_TIMEOUT", () => {
@@ -544,4 +547,54 @@ describe("RunNotSavedError", () => {
       message: "Your browser's storage is full, so nothing was sent. Delete old runs in History, then try again.",
     });
   });
+});
+
+describe("isSurelyNotSent", () => {
+  const coded = (code: number, message = "no") => Object.assign(new Error(message), { code });
+  it.each([4001, 4100, 4200, 4902, -32601, -32602, 5700, 5710, 5740, 5750, 5760])(
+    "%d: the wallet did nothing",
+    (code) => {
+      expect(isSurelyNotSent(coded(code))).toBe(true);
+      expect(isSurelyNotSent(new Error("outer", { cause: new Error("middle", { cause: coded(code) }) }))).toBe(true);
+    },
+  );
+
+  it.each([
+    coded(-32000, "nonce too low"),
+    coded(-32603, "internal error"),
+    new Error("insufficient funds"),
+    new Error("failed to fetch"),
+    undefined,
+    null,
+  ])("anything else may have gone out: %s", (error) => {
+    expect(isSurelyNotSent(error)).toBe(false);
+  });
+});
+
+describe("how many earlier transactions a question is about", () => {
+  const [a, b, c] = ["0xaa", "0xbb", "0xcc"] as const;
+  const open = (id: string, hashes: string[], kind: "tokens" | "replacing" | "forgotten" = "tokens") => ({
+    id,
+    hashes,
+    kind,
+  });
+  const landed = (id: string, hash: `0x${string}`) => ({ id, hash, isLanded: true });
+
+  it.each<[string, Error]>([
+    ["An earlier transaction may still go through", new EarlierSendOpenError([open("1", [a])])],
+    ["Two earlier transactions may still go through", new EarlierSendOpenError([open("1", [a]), open("2", [b])])],
+    [
+      "3 earlier transactions may still go through",
+      new EarlierSendOpenError([a, b, c].map((hash) => open(hash, [hash]))),
+    ],
+    [
+      "Two earlier transactions may still go through",
+      new EarlierSendOpenError([open("1", [a], "replacing"), open("2", [b])]),
+    ],
+    // The same one was asked for twice.
+    ["An earlier transaction may still go through", new EarlierSendOpenError([open("1", [a]), open("2", [a])])],
+    ["An older transaction may still be waiting", new EarlierSendOpenError([open("2", [], "forgotten")])],
+    ["An earlier transaction went through after all", new EarlierSendLandedError([landed("1", a), landed("2", a)])],
+    ["Two earlier transactions went through after all", new EarlierSendLandedError([landed("1", a), landed("2", b)])],
+  ])("%s", (title, error) => expect(createTransactionError(error).title).toBe(title));
 });

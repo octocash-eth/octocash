@@ -12,8 +12,14 @@ import { missingText, paymentMayBeOut, withKeptMoney } from "~/lib/payment-topup
 import { runOutcome } from "~/lib/run-outcome";
 import { holderWord, runScope } from "~/lib/run-scope";
 import { formatAdaptiveAmount, getChainName } from "~/lib/tokens";
-import { type ConsolidationState, ERROR_CODES, type TokenAmount, type TransactionStep } from "~/lib/types";
-import { cn, formatAddress } from "~/lib/utils";
+import {
+  type ConsolidationState,
+  ERROR_CODES,
+  type PaidBefore,
+  type TokenAmount,
+  type TransactionStep,
+} from "~/lib/types";
+import { cn, dateText, formatAddress } from "~/lib/utils";
 import { CopyLinkButton } from "./copy-link-button";
 import { Obstacles } from "./run-layout";
 
@@ -64,11 +70,13 @@ export function PlannedTooLittle({
 export interface PaymentActions {
   addTopUp: (source: TokenAmount) => void;
   keepMoney: () => void;
-  /** Sends nothing and gives "ask-first" when the first try's nonce is used or unknown. */
-  sendAgain: (evenIfPaidTwice?: boolean) => Promise<"ask-first" | undefined>;
+  /** Once the person read that both payments can arrive. */
+  sendAgain: () => void;
   /** False when the hash isn't this payment; the reason is the start error. */
   confirmPaid: (hash: Hex) => Promise<boolean>;
   closeWithoutOutcome: () => void;
+  /** Ends the run: the same payment had arrived already. */
+  closeAsPaid: () => void;
 }
 
 /**
@@ -91,6 +99,9 @@ export function paymentPauseOf(state: ConsolidationState, failed: TransactionSte
 /** The title and text of a paused payment. */
 export function paymentPauseText(state: ConsolidationState, pause: PaymentPause): { title: string; message: string } {
   if (pause === "unsure") {
+    const pay = paymentStep(state);
+    const error = pay && (state.results[pay.id]?.error ?? pay.error);
+    if (error?.isWaiting) return { title: error.title, message: error.message };
     return {
       title: "We can't tell if this payment was sent",
       message:
@@ -206,6 +217,64 @@ export function ShortChoices({ state, actions, isDisabled, isStarting, ...obstac
   );
 }
 
+/** "2,000.00 USDC arrived at 0x1234..7890 on Base from 0xaaaa..bbbb, Dec 17, 10:42 AM." */
+export function paidBeforeText(state: ConsolidationState, { chainId, from, at }: PaidBefore): string {
+  const to = formatAddress(state.payment?.recipient ?? "");
+  const when = at === undefined ? "" : `, ${dateText(at)}`;
+  return `${paymentText(state)} arrived at ${to} on ${getChainName(chainId)} from ${formatAddress(from)}${when}.`;
+}
+
+const explorerLink = (chainId: number, hash: string): string | undefined => {
+  const explorer = supportedChains.find(({ id }) => id === chainId)?.explorerUrl;
+  return explorer && `${explorer}/tx/${hash}`;
+};
+
+/** Each equal payment that arrived, with a link to it. */
+export function PaidBeforeList({ state, paidBefore }: { state: ConsolidationState; paidBefore: PaidBefore[] }) {
+  return paidBefore.map((one) => {
+    const url = explorerLink(one.chainId, one.hash);
+    return (
+      <p key={one.hash}>
+        {paidBeforeText(state, one)}{" "}
+        {url && (
+          <a href={url} target="_blank" rel="noreferrer" className="font-medium underline">
+            View transaction
+          </a>
+        )}
+      </p>
+    );
+  });
+}
+
+/** The same payment had arrived already: end this run, or pay them once more on purpose. */
+export function PaidBeforeChoices({
+  actions,
+  onPayAgain,
+  isDisabled,
+  isStarting,
+  ...obstacles
+}: ChoicesProps & { onPayAgain: () => void }) {
+  const isOff = isDisabled || isStarting;
+  return (
+    <div className="mt-2 w-full space-y-3">
+      <Obstacles {...obstacles} neededTo="send a second payment" />
+      <div className={rowClass}>
+        <Button onClick={actions.closeAsPaid} disabled={isOff} className={buttonClass}>
+          Close, it's paid
+        </Button>
+        <Button
+          variant="outline"
+          onClick={onPayAgain}
+          disabled={isOff || obstacles.missingSigners.length > 0}
+          className={buttonClass}
+        >
+          Send a second payment
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 const HASH = /^0x[0-9a-fA-F]{64}$/;
 
 /**
@@ -219,8 +288,11 @@ export function UnsureChoices({
   isStarting,
   startError,
   isInSafe = false,
+  onCheckAgain,
   ...obstacles
 }: ChoicesProps & {
+  /** Looks whether it went through meanwhile. Offered while a node shows it waiting. */
+  onCheckAgain?: () => void;
   /** It was a request in a Safe. That is never sent again from here: Continue looks what became of it. */
   isInSafe?: boolean;
 }) {
@@ -232,12 +304,13 @@ export function UnsureChoices({
   const fieldId = useId();
   const errorId = useId();
   const isOff = isDisabled || isStarting;
+  const pay = paymentStep(state);
+  const isWaiting = pay !== undefined && (state.results[pay.id]?.error ?? pay.error)?.isWaiting === true;
   const wasSentAgain = (state.payment?.earlierTries?.length ?? 0) > 0;
 
-  const sendAgain = async (evenIfPaidTwice: boolean) => {
-    const answer = await actions.sendAgain(evenIfPaidTwice);
-    // The second answer is final: it never asks a third time.
-    setMode(answer === "ask-first" && !evenIfPaidTwice ? "ask" : "choose");
+  const sendAgain = () => {
+    actions.sendAgain();
+    setMode("choose");
   };
   const check = async (event: FormEvent) => {
     event.preventDefault();
@@ -263,8 +336,18 @@ export function UnsureChoices({
       {mode === "choose" && (
         <>
           <div className={rowClass}>
+            {isWaiting && onCheckAgain && (
+              <Button
+                onClick={onCheckAgain}
+                isLoading={isStarting}
+                disabled={isOff || obstacles.missingSigners.length > 0}
+                className={buttonClass}
+              >
+                Check again
+              </Button>
+            )}
             {!isInSafe && (
-              <Button variant="outline" onClick={() => void sendAgain(false)} disabled={isOff} className={buttonClass}>
+              <Button variant="outline" onClick={() => setMode("ask")} disabled={isOff} className={buttonClass}>
                 Send again
               </Button>
             )}
@@ -284,9 +367,11 @@ export function UnsureChoices({
       )}
       {mode === "ask" && (
         <div className="space-y-2">
-          <p className="font-medium">If the first payment went through, they will be paid twice.</p>
+          <p className="font-medium">
+            We can't stop the first payment. If it went through, or still does, both arrive and they are paid twice.
+          </p>
           <div className={rowClass}>
-            <Button onClick={() => void sendAgain(true)} disabled={isOff} className={buttonClass}>
+            <Button onClick={sendAgain} disabled={isOff} className={buttonClass}>
               Send again anyway
             </Button>
             <Button variant="outline" onClick={() => setMode("choose")} className={buttonClass}>
@@ -335,18 +420,22 @@ export function UnsureChoices({
 
 /** "Sent 2,000.00 USDC", "Not sent", or that nobody can tell. */
 export function paymentResultTitle(state: ConsolidationState): string {
-  const fate = runOutcome(state).payment?.fate;
+  if (state.payment?.paidBefore) return "This payment had already arrived";
+  const { payment, steps } = runOutcome(state);
+  const fate = payment?.fate;
+  if (payment && steps.get(payment.step.id)?.undone) return "The network undid this payment";
   if (fate === "done") return `Sent ${paymentText(state)}`;
   return fate === "unsure" ? "We can't tell if this payment was sent" : "Not sent";
 }
 
 /** Where to see the payment on the chain, once it went out. */
 export function paymentLink(state: ConsolidationState): string | undefined {
+  const [before] = state.payment?.paidBefore ?? [];
+  if (before) return explorerLink(before.chainId, before.hash);
   const { payment: outcome, steps } = runOutcome(state);
   if (outcome?.fate !== "done") return undefined;
   const hash = steps.get(outcome.step.id)?.hash;
-  const explorer = supportedChains.find(({ id }) => id === outcome.step.chainId)?.explorerUrl;
-  return hash && explorer ? `${explorer}/tx/${hash}` : undefined;
+  return hash && explorerLink(outcome.step.chainId, hash);
 }
 
 export function CopyTransactionLink({ url, className }: { url: string; className?: string }) {

@@ -40,6 +40,7 @@ const isToken: Check = (value) => isObject(value) && isDestination(value) && isB
 
 const isAttempt: Check = (value) =>
   isObject(value) && listOf(isObject)(value.sent) && optional(listOf(isObject))(value.earlier);
+const areTries: Check = optional(listOf((each) => isObject(each) && listOf(isText)(each.hashes)));
 const isStep: Check = (value) =>
   isObject(value) &&
   isText(value.id) &&
@@ -53,16 +54,14 @@ const isStep: Check = (value) =>
   optional(isBigint)(value.uncutOutput) &&
   optional(isText)(value.transactionHash) &&
   optional(isAttempt)(value.attempt) &&
+  areTries(value.earlierTries) &&
   optional(listOf(isObject))(value.gasTopUpDestinations);
 const isResult: Check = (value) =>
   isObject(value) &&
   optional(isText)(value.transactionHash) &&
   optional((output) => isObject(output) && isBigint(output.amount))(value.actualOutput);
 const isPayment: Check = (value) =>
-  isObject(value) &&
-  isWalletOrToken(value.recipient) &&
-  isBigint(value.amount) &&
-  optional(listOf((each) => isObject(each) && listOf(isText)(each.hashes)))(value.earlierTries);
+  isObject(value) && isWalletOrToken(value.recipient) && isBigint(value.amount) && areTries(value.earlierTries);
 
 /** The same value without the fields that are null, also deeper. The very same when there are none. */
 function withoutNulls<T>(value: T): T {

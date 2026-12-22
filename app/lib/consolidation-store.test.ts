@@ -133,7 +133,7 @@ describe("U2: a large unsaved record doesn't block a small write", () => {
     const limit = superjson.stringify({ s: smallNew }).length + 10;
     const restore = limitStorage(limit);
     saveConsolidationRecord(big);
-    expect(saveConsolidationRecord(smallOld)).toBeUndefined();
+    expect(saveConsolidationRecord(smallOld)).toBe(true);
     expect(storeConsolidation(smallNew)).toBe(true);
     restore();
     expect(getSnapshot().s.status).toBe("completed");

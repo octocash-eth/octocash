@@ -1,22 +1,13 @@
 import { type Address, type Hex, isAddressEqual, zeroAddress } from "viem";
 import { accountFor, controlledOn, type SmartAccount, stepGasPayer, toAccountsMap, toAccountsRecord } from "./accounts";
+import { blocksOf, openSends } from "./open-sends";
 import { formatPaymentAmount, gatheredAmount, isHeldLess, paymentNeed, paymentStep } from "./payment";
 import { needs, type PickerTarget, toPickerTokens } from "./payment-picker";
 import { type HeldNative, planConsolidation } from "./planning";
-import { getPublicClient, retryOnRateLimit } from "./public-client";
 import { involvedTokens, priceKey } from "./run-record";
 import { assertOneScope, holdersForScope, holderWord, runScope } from "./run-scope";
-import { mayBePosted } from "./safe";
-import { bundleKey } from "./send-attempt";
-import type { RetryHints } from "./send-calls";
-import {
-  type ConsolidationState,
-  ERROR_CODES,
-  type SafeStepExecution,
-  type StepResult,
-  type TokenAmount,
-  type TransactionStep,
-} from "./types";
+import { bundleKey } from "./step-sends";
+import { type ConsolidationState, ERROR_CODES, type StepResult, type TokenAmount, type TransactionStep } from "./types";
 
 /**
  * The ways out of a paused payment: add a token when too little arrived, keep the money, send again, or say it was
@@ -298,6 +289,38 @@ export function withKeptMoney(state: ConsolidationState, isPlaceUnknown = false)
 }
 
 /**
+ * The run ended because the same payment had arrived already, from another run: nothing more is sent, and what was
+ * gathered for it stays. When a try of this run may still go through as well, it isn't "not sent". Null unless the
+ * payment paused for that.
+ */
+export function withAlreadyPaid(state: ConsolidationState): ConsolidationState | null {
+  const found = unpaid(state);
+  if (!found || !state.payment || !paymentPause(state)) return null;
+  const { paidBefore } = state.results[found.step.id]?.error ?? found.step.error ?? {};
+  if (!paidBefore || paidBefore.length === 0) return null;
+  const skipped = {
+    stepId: found.step.id,
+    chainId: found.step.chainId,
+    status: "skipped" as const,
+    skipReason: "Not sent: the same payment had arrived already",
+  };
+  return {
+    ...state,
+    plan: state.plan.map((step) => (step.id === found.step.id ? { ...step, status: "skipped" as const } : step)),
+    results: { ...state.results, [found.step.id]: skipped },
+    status: "partial",
+    currentStepIndex: state.plan.length,
+    payment: {
+      ...state.payment,
+      paidBefore,
+      ...(paymentMayBeOut(state) ? {} : { outcome: "not-sent" as const }),
+      ...(isHeldLess(state) ? { heldLess: true as const } : {}),
+    },
+    updatedAt: Date.now(),
+  };
+}
+
+/**
  * The run closed while nobody can tell whether its payment went out: after a send again at a fresh nonce the money was
  * gone, so neither sending nor adding money can help, and the person can't find the hash. Nothing runs or is sent, it
  * can't be resumed, and it keeps no outcome: it is neither "paid" nor "not sent". What the tries sent stays on it.
@@ -327,6 +350,7 @@ export function withPaid(state: ConsolidationState, hash: Hex): ConsolidationSta
   if (!found || !state.payment) return null;
   const { step } = found;
   const amount = step.exactAmount as bigint;
+  const minedIn = blocksOf(state.id, step.id, hash);
   const results: Record<string, StepResult> = {
     ...state.results,
     [step.id]: {
@@ -335,6 +359,7 @@ export function withPaid(state: ConsolidationState, hash: Hex): ConsolidationSta
       chainId: step.chainId,
       transactionHash: hash,
       actualOutput: { ...step.outputToken, amount, provenance: step.id },
+      ...(minedIn ? { minedIn } : {}),
     },
   };
   const others = Object.values(results);
@@ -363,11 +388,10 @@ export function withPaid(state: ConsolidationState, hash: Hex): ConsolidationSta
 }
 
 /**
- * The run with its payment ready to be sent again. With `hints` it goes out at the first try's nonce, so only one of
- * the two can be mined; without, at a fresh one, which the person chose knowing both may arrive. What the first try
- * sent is kept on the payment record.
+ * The run with its payment ready to be sent again, which the person chose knowing that both may arrive. What the first
+ * try sent is kept on the payment record. The gate asks the wallet to replace it where it can (send-gate.ts).
  */
-export function withSendAgain(state: ConsolidationState, hints: RetryHints | undefined): ConsolidationState | null {
+export function withSendAgain(state: ConsolidationState): ConsolidationState | null {
   const found = unpaid(state);
   if (!found || !state.payment || paymentPause(state) !== ERROR_CODES.PAYMENT_UNCERTAIN) return null;
   const { step, index } = found;
@@ -379,9 +403,21 @@ export function withSendAgain(state: ConsolidationState, hints: RetryHints | und
     step.transactionHash as Hex | undefined,
     bundle?.transactionHash,
   ].filter((hash): hash is Hex => hash !== undefined);
+  // Stopped before anything was asked for: then this is still about what the list has of this step.
+  const isUnasked = !step.attempt && !bundle && tried.length === 0;
+  const isListed =
+    step.attempt?.isListed ||
+    bundle?.isListed ||
+    (isUnasked &&
+      (step.isListed || openSends().some((send) => send.runId === state.id && send.stepIds.includes(step.id))));
   const earlierTries = [
     ...(state.payment.earlierTries ?? []),
-    { at: Date.now(), hashes: [...new Set(tried)], sameNonce: hints !== undefined },
+    {
+      at: Date.now(),
+      hashes: [...new Set(tried)],
+      sameNonce: false,
+      ...(isListed ? { isListed: true as const } : {}),
+    },
   ];
 
   const { [step.id]: _, ...results } = state.results;
@@ -400,7 +436,7 @@ export function withSendAgain(state: ConsolidationState, hints: RetryHints | und
             error: undefined,
             attempt: undefined,
             transactionHash: undefined,
-            retryHints: hints,
+            retryHints: undefined,
           }
         : planStep,
     ),
@@ -410,45 +446,6 @@ export function withSendAgain(state: ConsolidationState, hints: RetryHints | und
     status: "ready",
     currentStepIndex: index,
     updatedAt: Date.now(),
-  };
-}
-
-/** The wallet that sent a Safe's request, when it is the one that sends now and no other owner can have the request. */
-function onlySender(state: ConsolidationState, execution: SafeStepExecution): Address | undefined {
-  const record = state.metadata?.safe?.proposals?.[execution.batchId];
-  if (!record || mayBePosted(record) || record.threshold > 1) return undefined;
-  const submitter = execution.executorAddress ?? execution.ownerAddress;
-  return isAddressEqual(record.executor, submitter) ? submitter : undefined;
-}
-
-/**
- * Nonce and fees to send the payment again in place of its first try, while that nonce is unused: then only one of
- * the two can be mined. Undefined when it is used or unknown, also for a smart wallet, whose nonce isn't the app's.
- * For a Safe it is the nonce of the wallet that sent the request, when nobody else can have that.
- */
-export async function firstTryHints(state: ConsolidationState): Promise<RetryHints | undefined> {
-  const step = paymentStep(state);
-  if (!step) return undefined;
-  const holder = step.inputTokens[0].walletAddress;
-  const sender = step.execution?.via === "safe" ? onlySender(state, step.execution) : holder;
-  if (!sender || accountFor(toAccountsMap(state.accounts), sender).kind !== "eoa") return undefined;
-  const nonce = step.attempt?.nonce ?? step.retryHints?.nonce;
-  if (nonce === undefined) return undefined;
-  try {
-    const latest = await retryOnRateLimit(() =>
-      getPublicClient(step.chainId).getTransactionCount({ address: sender, blockTag: "latest" }),
-    );
-    if (latest > nonce) return undefined;
-  } catch (error) {
-    console.warn(`[payment] can't read the nonce of ${sender}`, error);
-    return undefined;
-  }
-  const last = step.attempt?.sent.at(-1);
-  // 0 when no fee was saved: the send path takes the higher of this and the current fee.
-  return {
-    nonce,
-    maxFeePerGas: last?.maxFeePerGas ?? step.retryHints?.maxFeePerGas ?? 0n,
-    maxPriorityFeePerGas: last?.maxPriorityFeePerGas ?? step.retryHints?.maxPriorityFeePerGas,
   };
 }
 

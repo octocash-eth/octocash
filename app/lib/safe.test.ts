@@ -11,6 +11,7 @@ import {
   isOwnerOf,
   signSafeTx,
 } from "./safe";
+import { issuePermission } from "./send-permission";
 
 // Golden vector: a real executed multiSend transaction of mainnet Safe
 // 0x8CF6…D1D1 (v1.3.0) at nonce 66, fetched from the Safe Transaction Service:
@@ -97,7 +98,13 @@ describe("signSafeTx", () => {
     const client = { account: { address: OWNER_HIGH }, signTypedData } as never;
     const tx = buildSafeTx([{ to: OWNER_LOW, value: 0n, data: "0x" }], 0, "1.4.1");
 
-    await signSafeTx(client, 10, GOLDEN_SAFE, tx, OWNER_LOW);
+    const what = { chainId: 10, wallet: OWNER_LOW, safe: GOLDEN_SAFE, number: 0 };
+    const other = issuePermission({ kind: "sign", ...what, safeTxHash: "0x00" });
+    await expect(signSafeTx(client, 10, GOLDEN_SAFE, tx, OWNER_LOW, other)).rejects.toThrow("Refused");
+    expect(signTypedData).not.toHaveBeenCalled();
+
+    const permission = issuePermission({ kind: "sign", ...what, safeTxHash: hashSafeTx(10, GOLDEN_SAFE, tx) });
+    await signSafeTx(client, 10, GOLDEN_SAFE, tx, OWNER_LOW, permission);
 
     expect(signTypedData).toHaveBeenCalledTimes(1);
     expect(signTypedData.mock.calls[0][0]).toMatchObject({ account: OWNER_LOW, primaryType: "SafeTx" });

@@ -12,6 +12,7 @@ import {
 } from "viem";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { withRetry, withSkip } from "~/hooks/use-consolidation-execution";
+import { forgetUnsavedSends } from "~/lib/open-sends";
 import { runOutcome } from "~/lib/run-outcome";
 import { runTotals } from "~/lib/run-totals";
 import type { ConsolidationState, TokenAmount, TransactionStep } from "~/lib/types";
@@ -139,6 +140,8 @@ function shownSteps(state: ConsolidationState): string[] {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  localStorage.clear();
+  forgetUnsavedSends();
   sendTransaction.mockReset().mockResolvedValue(HASH);
   vi.mocked(waitForTransactionReceipt)
     .mockReset()

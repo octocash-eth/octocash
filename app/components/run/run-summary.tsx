@@ -28,6 +28,7 @@ export function receivedText(state: ConsolidationState, tense: "will" | "did"): 
     if (certainty !== "exact") return "Not certain";
     // Another transaction may have paid them.
     if (state.payment.placeUnknown && amount === 0n) return "Nothing from this request";
+    if (state.payment.paidBefore && amount === 0n) return "Nothing from this run";
     return amount === 0n ? "Nothing" : `${formatExactAmount(amount, decimals)} ${symbol}`;
   }
   if (certainty === "less-than-planned") return "Less than planned";

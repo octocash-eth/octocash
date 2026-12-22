@@ -1,5 +1,6 @@
 import { type Address, getAddress, type Hex } from "viem";
 import { SAFE_TX_SERVICE_SLUG } from "~/data/safe-contracts";
+import { type Permission, spendPermission } from "../send-permission";
 
 /**
  * Hand-rolled client for the Safe Transaction Service REST API. The service is
@@ -114,6 +115,9 @@ const MAX_THROTTLE_RETRIES = 3;
 /** For one answer, with everything that has to be waited for. */
 const READ_LIMIT_MS = 20_000;
 
+/** For posting a request. After this it may still have arrived. */
+const POST_LIMIT_MS = 30_000;
+
 /** Null for what the service doesn't know. Throws when it fails, or doesn't answer in time. */
 async function getJson<T>(url: string): Promise<T | null> {
   const controller = new AbortController();
@@ -205,17 +209,37 @@ export async function getSafeCreation(chainId: number, safe: Address): Promise<S
  * Idempotent in practice: re-proposing the same payload yields the same
  * safeTxHash, and the service's "already exists" rejection is treated as
  * success so a crash between POST and local persistence is harmless.
+ * `permission` comes from the gate (send-gate.ts).
  */
-export async function proposeSafeTx(chainId: number, safe: Address, payload: ProposeSafeTxPayload): Promise<void> {
+export async function proposeSafeTx(
+  chainId: number,
+  safe: Address,
+  payload: ProposeSafeTxPayload,
+  permission: Permission,
+): Promise<void> {
+  const { sender, nonce, contractTransactionHash: safeTxHash } = payload;
+  spendPermission(permission, { kind: "post", chainId, wallet: sender, safe, number: nonce, safeTxHash });
   const url = `${serviceBase(chainId)}/v1/safes/${safe}/multisig-transactions/`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: requestHeaders(true),
-    body: JSON.stringify(payload),
-  });
-  if (response.ok) return;
-
-  const body = await response.text().catch(() => "");
+  const controller = new AbortController();
+  const late = new Error("ExternalAPIError: Safe Transaction Service didn't answer in time");
+  const timer = setTimeout(() => controller.abort(late), POST_LIMIT_MS);
+  let response: Response;
+  let body = "";
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: requestHeaders(true),
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (response.ok) return;
+    body = await response.text().catch(() => "");
+  } catch (error) {
+    // The browser can give its own error for an answer that was cut off.
+    throw controller.signal.aborted ? late : error;
+  } finally {
+    clearTimeout(timer);
+  }
   // 422 with a "already exists"/"duplicated" style message means the exact
   // proposal (same safeTxHash) is already on the service.
   if (response.status === 422 && /exist|duplicate/i.test(body)) return;

@@ -112,19 +112,56 @@ export function canReadRecords(): boolean {
   return readStored().ok;
 }
 
+// The record as it is stored, so as it is after a reload.
+export function storedRecord(id: string): ConsolidationState | undefined {
+  const stored = readStored();
+  return stored.ok ? findRecord(stored.records, id) : undefined;
+}
+
+// Since when no record was removed. A run that is gone can have sent something that nothing else tells of any more.
+// Written before the first record is saved and before every removal, so it is never later than what it covers. When it
+// can't be written it goes, and then it tells nothing.
+const KEPT_KEY = "octocash:runs-kept-since";
+
+export function keptSince(): number | undefined {
+  try {
+    const at = Number(localStorage.getItem(KEPT_KEY) ?? Number.NaN);
+    return Number.isFinite(at) ? at : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function noteKept(): void {
+  try {
+    localStorage.setItem(KEPT_KEY, String(Date.now()));
+  } catch {
+    try {
+      localStorage.removeItem(KEPT_KEY);
+    } catch {
+      // Then it can't be read either.
+    }
+  }
+}
+
 // Writes one record. False when it couldn't be written; what is kept in memory stays as it was,
 // the caller decides what to do.
 export function storeConsolidation(state: ConsolidationState): boolean {
+  if (keptSince() === undefined) noteKept();
   return write([state.id], (records) => {
     records[state.id] = state;
   });
 }
 
-export function saveConsolidationRecord(state: ConsolidationState) {
-  if (!storeConsolidation(state)) keep(state.id, state);
+// The same, and this tab keeps what couldn't be written.
+export function saveConsolidationRecord(state: ConsolidationState): boolean {
+  const isStored = storeConsolidation(state);
+  if (!isStored) keep(state.id, state);
+  return isStored;
 }
 
 export function removeConsolidationRecord(id: string) {
+  noteKept();
   const stored = readStored();
   const updatedAt = knownUpdatedAt(id, stored);
   if (write([id], (records) => delete records[id])) return;
@@ -134,6 +171,7 @@ export function removeConsolidationRecord(id: string) {
 // Removes the given records (the ones shown in this tab), except those to keep; one another tab added a moment ago
 // stays too.
 export function clearConsolidationRecords(all: string[], keepIds: string[]) {
+  noteKept();
   const shown = all.filter((id) => !keepIds.includes(id));
   const stored = readStored();
   const updates = shown.map((id) => [id, knownUpdatedAt(id, stored)] as const);
@@ -161,6 +199,25 @@ export function clearConsolidationRecords(all: string[], keepIds: string[]) {
   notify();
 }
 
+// Gives what puts the records back as they are now, for when removing some turns out not to be allowed.
+export function backUpRecords(): () => void {
+  const raw = readRaw();
+  const kept = new Map(unsaved);
+  return () => {
+    unsaved.clear();
+    try {
+      if (typeof raw === "string") localStorage.setItem(STORAGE_KEY, raw);
+    } catch {
+      // Another tab took the room: only this tab has them now.
+      const stored = parseStored(raw);
+      if (stored.ok) for (const [id, state] of Object.entries(stored.records)) keep(id, state);
+    }
+    for (const [id, change] of kept) unsaved.set(id, change);
+    unsavedVersion++;
+    notify();
+  };
+}
+
 // The updatedAt of what this tab shows for the id, from storage and unsaved; undefined if nothing.
 function knownUpdatedAt(id: string, stored: Stored): number | undefined {
   const times = [stored.ok ? findRecord(stored.records, id)?.updatedAt : undefined, unsaved.get(id)?.updatedAt];
@@ -183,6 +240,18 @@ export function forgetUnsavedConsolidations() {
   unsaved.clear();
   unsavedVersion++;
   notify();
+}
+
+// For tests: the other tab. Puts aside what only this one knows, and gives what brings it back.
+export function leaveRecordsTab(): () => void {
+  const kept = new Map(unsaved);
+  forgetUnsavedConsolidations();
+  return () => {
+    unsaved.clear();
+    for (const [id, change] of kept) unsaved.set(id, change);
+    unsavedVersion++;
+    notify();
+  };
 }
 
 // useSyncExternalStore: the snapshot is the same object until the raw string or the unsaved changes change.

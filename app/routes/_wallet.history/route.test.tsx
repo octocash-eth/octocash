@@ -7,7 +7,14 @@ import { consolidation, dai, finishedRuns, paidWithSkip, payment, toBase, usdt, 
 import { ANA, hash, inService, onChain, safePayment, waitingRun, YOU } from "test/safe-records";
 import { afterAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { getPendingSafeTxs, getSafeTx } from "~/lib/api/safe-transaction-service";
-import { forgetUnsavedConsolidations, getSnapshot } from "~/lib/consolidation-store";
+import {
+  forgetUnsavedConsolidations,
+  getSnapshot,
+  saveConsolidationRecord,
+  storeConsolidation,
+  storedRecord,
+} from "~/lib/consolidation-store";
+import { allSends, forgetUnsavedSends } from "~/lib/open-sends";
 import { ACTIVE_RUN_KEY, acquireRunLock } from "~/lib/run-lock";
 import { readSafeInfo } from "~/lib/safe";
 import type { ConsolidationState } from "~/lib/types";
@@ -90,6 +97,7 @@ beforeEach(() => {
   localStorage.clear();
   client = new QueryClient();
   forgetUnsavedConsolidations();
+  forgetUnsavedSends();
   active.run = null;
   setViewport("desktop");
 });
@@ -418,6 +426,112 @@ describe("clear all", () => {
       await vi.waitFor(() => expect(storedIds()).toEqual(["started"]));
     } finally {
       release?.();
+    }
+  });
+});
+
+describe("when what was sent can't be remembered", () => {
+  /** Stopped in a version that kept its sends in the run only. */
+  const open = (id: string) => {
+    const state = paused(id);
+    const plan = state.plan.map((step, index) =>
+      index === 0
+        ? {
+            ...step,
+            status: "failed" as const,
+            attempt: { nonce: 5, startedAt: 1, sent: [{ hash: "0x01" as const, isFinalCall: true }] },
+          }
+        : step,
+    );
+    return { ...state, plan, prices: {} };
+  };
+  const fill = () => {
+    const setItem = Storage.prototype.setItem;
+    return vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (key === "octocash:sends") throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+  };
+
+  test("nothing is deleted or cleared, and the page says why", async () => {
+    const { user } = show(open("a"), open("b"));
+    const full = fill();
+    try {
+      await user.click(toggleOf(cards()[0]));
+      await user.click(await screen.findByRole("button", { name: "Delete" }));
+      const dialog = within(await screen.findByRole("dialog"));
+      await user.click(dialog.getByRole("button", { name: "Delete" }));
+      expect(await dialog.findByRole("alert")).toHaveTextContent(
+        "This run wasn't deleted. Your browser's storage is full, so we can't remember what it sent. Delete another run first, then try again.",
+      );
+      await user.click(dialog.getByRole("button", { name: "Cancel" }));
+      const all = within(await askToClear(user));
+      await user.click(all.getByRole("button", { name: "Clear all" }));
+      expect(await all.findByRole("alert")).toHaveTextContent(
+        "Nothing was deleted. Your browser's storage is full, so we can't remember what they sent, and that may still go through.",
+      );
+      expect(storedIds()).toEqual(["a", "b"]);
+    } finally {
+      full.mockRestore();
+    }
+  });
+
+  test("Clear all deletes the runs that leave nothing to remember, and says that the other one stayed", async () => {
+    const { user } = show(open("a"), consolidation({ id: "done" }), consolidation({ id: "done-2" }));
+    const full = fill();
+    try {
+      const all = within(await askToClear(user));
+      await user.click(all.getByRole("button", { name: "Clear all" }));
+      expect(await all.findByRole("alert")).toHaveTextContent(
+        "1 run stayed, and the others are deleted. Your browser's storage is full, so we can't remember what it sent, and that may still go through.",
+      );
+      expect(all.queryByText(/will be lost/)).not.toBeInTheDocument(); // it stayed, so that isn't true
+      expect(storedIds()).toEqual(["a"]);
+    } finally {
+      full.mockRestore();
+    }
+  });
+
+  test("from full storage to a History that saves again, by doing what it says", async () => {
+    const { user } = show(consolidation({ id: "done" }), consolidation({ id: "done-2" }));
+    const setItem = Storage.prototype.setItem;
+    const sizeOf = () => Object.values({ ...localStorage }).reduce((sum, value) => sum + String(value).length, 0);
+    const limit = sizeOf();
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (sizeOf() - (this.getItem(key)?.length ?? 0) + value.length > limit) {
+        throw new DOMException("full", "QuotaExceededError");
+      }
+      setItem.call(this, key, value);
+    });
+    try {
+      // This one never fitted, so only this tab has it, and deleting it makes no room.
+      act(() => void saveConsolidationRecord(open("stuck")));
+      expect([storedRecord("stuck"), storedRecord("done")?.id]).toEqual([undefined, "done"]);
+      const remove = async (index: number) => {
+        const button = screen.queryByRole("button", { name: "Delete" });
+        if (!button) await user.click(toggleOf(cards()[index]));
+        await user.click(await screen.findByRole("button", { name: "Delete" }));
+        const dialog = within(await screen.findByRole("dialog"));
+        await user.click(dialog.getByRole("button", { name: "Delete" }));
+        return dialog;
+      };
+      const isStuck = (card: HTMLElement) => within(card).queryByText("Paused") !== null;
+      const dialog = await remove(cards().findIndex(isStuck));
+      expect(await dialog.findByRole("alert")).toHaveTextContent("Delete a finished run first, then try again.");
+      await user.click(dialog.getByRole("button", { name: "Cancel" }));
+      await user.click(toggleOf(cards().find(isStuck) as HTMLElement));
+
+      await remove(cards().findIndex((card) => !isStuck(card)));
+      await vi.waitFor(() => expect(storedIds()).toHaveLength(2));
+      await remove(cards().findIndex(isStuck));
+      await vi.waitFor(() => expect(storedIds()).toHaveLength(1));
+      expect(storedIds()).not.toContain("stuck");
+      // What it sent is remembered, and there is room for a new run again.
+      const state = open("new");
+      expect(allSends()).toMatchObject([{ runId: "stuck", hashes: ["0x01"] }]);
+      expect(storeConsolidation({ ...state, plan: state.plan.slice(0, 1) })).toBe(true);
+    } finally {
+      full.mockRestore();
     }
   });
 });

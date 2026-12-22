@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { issuePermission } from "../send-permission";
 import {
   getPendingSafeTxs,
   getSafeCreation,
@@ -106,9 +107,25 @@ describe("proposeSafeTx", () => {
     signature: "0xdeadbeef" as const,
   };
 
+  const what = { chainId: 1, wallet: OWNER, safe: SAFE, number: 66, safeTxHash: HASH } as const;
+  const allowed = () => issuePermission({ kind: "post", ...what });
+
+  test("posts nothing without permission for this very request", async () => {
+    const others = [
+      issuePermission({ kind: "sign", ...what }),
+      issuePermission({ kind: "post", ...what, chainId: 10 }),
+      issuePermission({ kind: "post", ...what, number: 67 }),
+      undefined as never,
+    ];
+    for (const permission of others) {
+      await expect(proposeSafeTx(1, SAFE, payload, permission)).rejects.toThrow("Refused to ask for a post");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   test("POSTs the payload to the propose endpoint", async () => {
     fetchMock.mockResolvedValueOnce(json({}, 201));
-    await proposeSafeTx(1, SAFE, payload);
+    await proposeSafeTx(1, SAFE, payload, allowed());
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe(`https://api.safe.global/tx-service/eth/api/v1/safes/${SAFE}/multisig-transactions/`);
     expect(init.method).toBe("POST");
@@ -121,12 +138,32 @@ describe("proposeSafeTx", () => {
       status: 422,
       text: async () => '{"nonFieldErrors":["Tx with safe-tx-hash ... already exists"]}',
     });
-    await expect(proposeSafeTx(1, SAFE, payload)).resolves.toBeUndefined();
+    await expect(proposeSafeTx(1, SAFE, payload, allowed())).resolves.toBeUndefined();
   });
 
   test("other rejections throw a SafeServiceError", async () => {
     fetchMock.mockResolvedValueOnce({ ok: false, status: 422, text: async () => "Invalid signature" });
-    await expect(proposeSafeTx(1, SAFE, payload)).rejects.toThrow(/SafeServiceError.*Invalid signature/);
+    await expect(proposeSafeTx(1, SAFE, payload, allowed())).rejects.toThrow(/SafeServiceError.*Invalid signature/);
+  });
+
+  test("without an answer it stops after 30 seconds, with an error that doesn't say it was refused", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockImplementation(
+      (_, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        }),
+    );
+    const onError = vi.fn();
+    proposeSafeTx(1, SAFE, payload, allowed()).catch(onError);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(onError).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringMatching(/^ExternalAPIError.*in time/) }),
+    );
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
   });
 });
 

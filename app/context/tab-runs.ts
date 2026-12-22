@@ -10,15 +10,16 @@ import {
   saveConsolidationRecord,
   storeConsolidation,
 } from "~/lib/consolidation-store";
-import { getErrorMessage, RUNS_UNREADABLE } from "~/lib/errors";
+import { answerTo, getErrorMessage, RUNS_UNREADABLE } from "~/lib/errors";
 import { checkPayment, provenUnpaid } from "~/lib/execution";
+import { noteHeard } from "~/lib/open-sends";
 import { formatPaymentAmount, gatheredAmount, paymentNeed, paymentStep } from "~/lib/payment";
 import {
-  firstTryHints,
   insertTopUp,
   missingAfterTopUp,
   paymentPause,
   planTopUp,
+  withAlreadyPaid,
   withKeptMoney,
   withoutOutcome,
   withPaid,
@@ -81,6 +82,11 @@ export interface RunActions {
    * first proves that from the chain. `resume` and `retry` never make a second request, they stop there.
    */
   askAgain(id: string, safeTxHash: Hex): Promise<void>;
+  /**
+   * Goes on with the step that stopped at a question about something sent before (see send-gate.ts). With `forget` the
+   * person says that this isn't in their wallet, so nothing asks about it again.
+   */
+  goOnAnyway(id: string, options?: { forget?: boolean }): Promise<void>;
   /** Leaves the last failed step out and goes on. */
   skip(id: string): Promise<void>;
   /** Makes the draft's plan again. */
@@ -96,17 +102,15 @@ export interface RunActions {
    * When it has a request in a Safe, the executor first proves from the chain that this can't pay any more.
    */
   keepMoney(id: string): Promise<void>;
-  /**
-   * For a payment that may or may not have been sent: sends it again at its first try's nonce while that is unused,
-   * so only one of the two can go through. Otherwise it sends nothing and gives "ask-first": the page asks the person
-   * ("If the first payment went through, they will be paid twice.") and calls again with `evenIfPaidTwice`.
-   */
-  sendPaymentAgain(id: string, options?: { evenIfPaidTwice?: boolean }): Promise<"ask-first" | undefined>;
+  /** For a payment that may or may not have been sent, once the person read that both payments can arrive. */
+  sendPaymentAgain(id: string): Promise<void>;
   /**
    * Closes a payment nobody can tell was sent, for when nothing else helps (sent again, and then the money was gone).
    * It sends nothing, can't be resumed, and saves no outcome: neither "paid" nor "not sent".
    */
   closeWithoutOutcome(id: string): Promise<void>;
+  /** Ends a payment that paused because the same one had arrived already. It sends nothing and can't be resumed. */
+  closeAsPaid(id: string): Promise<void>;
   /** Checks on chain that `hash` is this payment; true when it is and the run is saved as paid. A wrong one changes nothing. */
   confirmPaid(id: string, hash: Hex): Promise<boolean>;
   /** Changes what is chosen on the dashboard. */
@@ -325,7 +329,7 @@ function createTabRuns(): TabRuns {
   /** The run to go on with, as it is stored now; null when it can't go on. */
   const prepareContinue = async (
     id: string,
-    action: "continue" | "skip",
+    action: "continue" | "skip" | "anyway" | "forget",
     askAgain?: Hex,
   ): Promise<PreparedRun | null> => {
     await waitForWallet();
@@ -333,12 +337,16 @@ function createTabRuns(): TabRuns {
     const state = findRecord(getRecords(), id);
     if (!state || state.status === "completed" || state.status === "partial" || !engine.current) return null;
     const { connected, execution } = engine.current;
-    const missing = missingToGoOn(state, action, connected);
+    const missing = missingToGoOn(state, action === "skip" ? "skip" : "continue", connected);
     if (missing === null || missing.length > 0) return null; // shown by useRun
     if (!hasWallet(id)) return null;
     const { executeOrResume, retryFailedStep, skipFailedStep } = execution;
     const hasFailed = state.plan.some((step) => step.status === "failed");
     const goOn = hasFailed ? retryFailedStep : executeOrResume;
+    if (action === "anyway" || action === "forget") {
+      const execute = () => execution.goOnAnyway(action === "forget");
+      return { isNew: false, run: { state, ...ownOf(id) }, execution, execute };
+    }
     const execute = action === "skip" ? skipFailedStep : askAgain ? () => execution.askAgain(askAgain) : goOn;
     return { isNew: false, run: { state, ...ownOf(id) }, execution, execute };
   };
@@ -514,6 +522,7 @@ function createTabRuns(): TabRuns {
     resume: goOn,
     retry: goOn,
     askAgain: (id, safeTxHash) => perform(id, () => prepareContinue(id, "continue", safeTxHash)),
+    goOnAnyway: (id, { forget = false } = {}) => perform(id, () => prepareContinue(id, forget ? "forget" : "anyway")),
     skip: (id) => perform(id, () => prepareContinue(id, "skip")),
     replan: () => {
       store.set({ startError: null });
@@ -546,6 +555,18 @@ function createTabRuns(): TabRuns {
         }
         return changed(id, kept, async () => {});
       }),
+    closeAsPaid: (id) =>
+      perform(id, async () => {
+        const state = findRecord(getRecords(), id);
+        if (!state) return null;
+        const closed = withAlreadyPaid(state);
+        if (!closed) {
+          fail(id, NOT_PAUSED_AT_PAYMENT);
+          return null;
+        }
+        const paidBefore = closed.payment?.paidBefore ?? [];
+        return changed(id, closed, async () => noteHeard(id, paidBefore, true, true));
+      }),
     closeWithoutOutcome: (id) =>
       perform(id, async () => {
         const state = findRecord(getRecords(), id);
@@ -557,9 +578,8 @@ function createTabRuns(): TabRuns {
         }
         return changed(id, closed, async () => {});
       }),
-    sendPaymentAgain: async (id, { evenIfPaidTwice = false } = {}) => {
-      let askFirst = false;
-      await perform(id, async () => {
+    sendPaymentAgain: (id) =>
+      perform(id, async () => {
         await waitForWallet();
         const state = findRecord(getRecords(), id);
         if (!state || !engine.current) return null;
@@ -570,17 +590,12 @@ function createTabRuns(): TabRuns {
         const missing = missingToGoOn(state, "continue", engine.current.connected);
         if (missing === null || missing.length > 0) return null; // shown by useRun
         if (!hasWallet(id)) return null;
-        // Read under the lock, right before it is sent: a nonce used meanwhile makes the new one fail, never pay twice.
-        const hints = await firstTryHints(state);
-        if (!hints && !evenIfPaidTwice) {
-          askFirst = true;
-          return null;
-        }
-        const next = withSendAgain(state, hints);
-        return next && changed(id, next);
-      });
-      return askFirst ? "ask-first" : undefined;
-    },
+        const next = withSendAgain(state);
+        // From the state before that: it names what can go through as well.
+        const goOnAnyway = answerTo(paymentStep(state)?.error);
+        const { execution } = engine.current;
+        return next && changed(id, next, () => execution.executeOrResume({ goOnAnyway }));
+      }),
     confirmPaid: async (id, hash) => {
       let isPaid = false;
       await perform(id, async () => {

@@ -9,7 +9,7 @@ import {
   type SafeExecution,
   type SafeOnChainInfo,
 } from "./safe";
-import { mayOutliveNumber } from "./send-attempt";
+import { mayOutliveNumber } from "./settle-proposal";
 import {
   type ConsolidationState,
   ERROR_CODES,
@@ -61,6 +61,8 @@ export interface SafeRequest {
   step: TransactionStep;
   execution: SafeStepExecution;
   record: SafeProposalRecord;
+  /** Those of the run: without them an earlier version saved it. */
+  prices?: ConsolidationState["prices"];
   /** The code the step stopped with, and when. */
   code?: string;
   stoppedAt?: number;
@@ -79,7 +81,7 @@ export function safeRequestOf(state: ConsolidationState | null): SafeRequest | n
   const { code, timestamp } = state.results[step.id]?.error ?? step.error ?? {};
   // A payment that lacks money has its own ways out, and none of them sends it twice.
   if (!record || !mayBePosted(record) || code === ERROR_CODES.PAYMENT_SHORTFALL) return null;
-  return { step, execution: step.execution, record, code, stoppedAt: timestamp };
+  return { step, execution: step.execution, record, prices: state.prices, code, stoppedAt: timestamp };
 }
 
 /** What the chain and the service say. Who is connected is left out, so that every page can share it. */
@@ -151,14 +153,14 @@ export function safeWaitFrom(
 
   if (service?.isExecuted) {
     if (service.isSuccessful !== false) return { kind: "executed", link };
-    return { kind: mayOutliveNumber(request.step, record) ? "unsure" : "failed", link };
+    return { kind: mayOutliveNumber(request.step, record, request) ? "unsure" : "failed", link };
   }
   if (!info) return unreachable;
   if (info.nonce > record.safeNonce) {
     const kinds = { success: "executed", failure: "failed", none: "replaced", unknown: "unsure" } as const;
     const kind = kinds[facts.execution?.kind ?? "unknown"];
     // Only the executor can tell that what our own wallet sent is over as well.
-    return { kind: kind !== "executed" && mayOutliveNumber(request.step, record) ? "unsure" : kind, link };
+    return { kind: kind !== "executed" && mayOutliveNumber(request.step, record, request) ? "unsure" : kind, link };
   }
   if (record.status === "superseded") {
     // It was replaced, but this node doesn't show that yet.

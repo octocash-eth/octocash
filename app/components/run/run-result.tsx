@@ -2,7 +2,7 @@ import { CircleCheck, Info, ShieldCheck, TriangleAlert } from "lucide-react";
 import { Link } from "react-router";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Button } from "~/components/ui/button";
-import { type Leftover, runOutcome } from "~/lib/run-outcome";
+import { type Leftover, runOutcome, undoneOf } from "~/lib/run-outcome";
 import { holderWord, runScope } from "~/lib/run-scope";
 import { tokenText } from "~/lib/run-totals";
 import { consolidateTokenAmounts, getChainName } from "~/lib/tokens";
@@ -10,7 +10,7 @@ import type { ConsolidationState } from "~/lib/types";
 import { formatAddress } from "~/lib/utils";
 import { RunAmounts } from "./run-amounts";
 import { homeOf, RunLayout } from "./run-layout";
-import { CopyTransactionLink, paymentLink, paymentResultTitle } from "./run-payment";
+import { CopyTransactionLink, paidBeforeText, paymentLink, paymentResultTitle } from "./run-payment";
 import { RunSteps } from "./run-steps";
 import { RunSummary } from "./run-summary";
 
@@ -19,13 +19,18 @@ const SCREENING_MS = 2 * 60 * 60_000;
 
 export function resultTitle(state: ConsolidationState): string {
   if (state.payment) return paymentResultTitle(state);
+  if (undoneOf(runOutcome(state))) return "Not everything went through";
   return state.status === "completed" ? "Consolidation complete" : "Partly complete";
 }
 
 /** The text under the title: about what is left over, not only about what was skipped. */
 function outcomeText(state: ConsolidationState, leftovers: Leftover[]): string {
+  const outcome = runOutcome(state);
+  const undone = undoneOf(outcome)?.undone;
+  if (undone) return undone === "open" ? "It may still go through" : "Another transaction took its place";
   if (state.payment) {
-    const fate = runOutcome(state).payment?.fate;
+    const fate = outcome.payment?.fate;
+    if (state.payment.paidBefore && fate !== "unsure") return "This run didn't pay them";
     return fate === "done"
       ? "Payment complete"
       : fate === "unsure"
@@ -92,8 +97,26 @@ function paymentNotice(state: ConsolidationState, leftovers: Leftover[]): { titl
   const fate = runOutcome(state).payment?.fate;
   if (!payment || fate === "done" || fate === "open") return null;
   const to = formatAddress(payment.recipient);
+  const undone = undoneOf(runOutcome(state))?.undone;
   const inSafe = runScope(state).kind === "safe";
   const holder = inSafe ? "this Safe" : "your wallet";
+  if (payment.paidBefore) {
+    const arrived = payment.paidBefore.map((one) => paidBeforeText(state, one)).join(" ");
+    const more = fate === "unsure" ? " A try of this run may still go through too." : " This run didn't pay them.";
+    return { title: "Paid before", text: `${arrived}${more}` };
+  }
+  if (undone) {
+    const look = `check ${inSafe ? "the history of this Safe" : "your wallet's activity"} before you pay again.`;
+    return undone === "open"
+      ? {
+          title: "The network undid this payment",
+          text: `It had gone out to ${to}, but its block was undone. It may still go through, so ${look}`,
+        }
+      : {
+          title: "The network undid this payment",
+          text: `It had gone out to ${to}, but its block was undone, and another transaction took its place. If that one didn't pay ${to}, nothing was sent.`,
+        };
+  }
   if (fate === "unsure") {
     return {
       title: "We can't tell if this payment was sent",
@@ -136,6 +159,7 @@ export function RunResult({ state }: { state: ConsolidationState }) {
     .map((leftover) => noticeOf(state, leftover))
     .filter((notice) => notice !== null);
   const payment = paymentNotice(state, leftovers);
+  const undone = payment ? undefined : undoneOf(runOutcome(state));
   const link = paymentLink(state);
   const isScreening =
     state.plan.some((step) => step.type === "shield" && step.status === "success") &&
@@ -176,6 +200,19 @@ export function RunResult({ state }: { state: ConsolidationState }) {
           <AlertTitle className="line-clamp-none">{payment.title}</AlertTitle>
           <AlertDescription>
             <p>{payment.text}</p>
+          </AlertDescription>
+        </Alert>
+      )}
+      {undone && (
+        <Alert>
+          <TriangleAlert />
+          <AlertTitle className="line-clamp-none">The network undid a finished step</AlertTitle>
+          <AlertDescription>
+            <p>
+              {undone.undone === "open"
+                ? "It may still go through, so check your wallet's activity before you send this again."
+                : "Another transaction took its place, so that step moved nothing."}
+            </p>
           </AlertDescription>
         </Alert>
       )}

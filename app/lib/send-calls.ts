@@ -8,9 +8,13 @@ import {
   waitForTransactionReceipt,
 } from "viem/actions";
 import { chains } from "~/data/supported-chains";
-import { isUserRejection, RunNotSavedError, SendUncertainError } from "./errors";
+import { isSurelyNotSent, NotAllowedError, RunNotSavedError, SendUncertainError } from "./errors";
+import { NotFinalError } from "./finality";
 import { fetchFastFees } from "./gas-estimation";
+import { noteBlock } from "./open-sends";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
+import type { SendGate } from "./send-gate";
+import { spendPermission } from "./send-permission";
 
 /**
  * Context describing how a transaction was submitted, attached to errors so a
@@ -115,19 +119,43 @@ export interface RetryHints {
   maxPriorityFeePerGas?: bigint;
 }
 
-/**
- * Called around every wallet request of a normal wallet, so the run can save
- * what it is about to send before it can go out.
- */
+/** What the wallet is asked to send. */
+export interface SentCall {
+  to?: Address | null;
+  data?: Hex;
+  value?: bigint;
+}
+
+/** One request to a wallet. `part`: which payment of its step it is, see send-gate.ts. */
+export interface SentRequest {
+  /** Missing for a smart wallet, or when the RPC couldn't tell. */
+  nonce?: number;
+  from: Address;
+  calls: SentCall[];
+  part?: string;
+  isReplacement?: boolean;
+}
+
+/** Called after every request to a wallet, so the run saves what became of it. */
 export interface AttemptHooks {
-  /** Right before the wallet is asked, which a throw prevents; `nonce` is missing when the RPC couldn't tell. */
-  onBeforeSend?: (a: { nonce?: number }) => void;
+  /** It succeeded. The step can still fail after that. */
+  onConfirmed?: (a: { hash: Hex; blockNumber?: bigint; blockHash?: Hex; bundleId?: string }) => void;
+  /** After the wait, however that ended. Throws when the wallet gave it another nonce beside one it had to replace. */
+  checkNonce?: (a: { hash: Hex; isStuck: boolean }) => Promise<void>;
+  /** The wallet gave an id for the calls it was asked to send. */
+  onBundleSent?: (a: { id: string }) => void;
   /** As soon as the wallet returns a hash, before any waiting. */
   onSent?: (a: { hash: Hex; isFinalCall: boolean; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint }) => void;
-  /** The wallet certainly didn't send it: the user rejected. Never called for a timeout or an unknown error. */
+  /** The network refused it because its nonce was used. `refused` is the nonce in the refusal. It may still be ours. */
+  onRefused?: (a: { refused?: number }) => void;
+  /** A node shows it at this nonce, before it is mined. */
+  onSeen?: (a: { hash: Hex; nonce: number }) => void;
+  /** It went through under a hash that the wallet never gave. */
+  onFound?: (a: { hash: Hex; nonce?: number; isFinalCall: boolean }) => void;
+  /** The wallet certainly didn't send it: the user rejected, or it can't do this. Never called for an unknown error. */
   onNotSent?: () => void;
-  /** The user sped up `hash` in the wallet, so it was mined as `mined`; null when they cancelled it. */
-  onReplaced?: (a: { hash: Hex; mined: Hex | null }) => void;
+  /** The user sped up `hash` in the wallet, so it was mined as `mined`; null when they cancelled it. Both had `nonce`. */
+  onReplaced?: (a: { hash: Hex; mined: Hex | null; nonce?: number }) => void;
   /** Its receipt says that it failed. Only to remember that: what happens next doesn't depend on it. */
   onReverted?: (a: { hash: Hex }) => void;
 }
@@ -152,19 +180,38 @@ export async function waitForSent(
     if (replacement.reason !== "cancelled" || replacement.transaction.input !== "0x") {
       throw new SendUncertainError(`Transaction ${hash} was replaced by another one, ${receipt.transactionHash}`);
     }
-    hooks?.onReplaced?.({ hash, mined: null });
+    hooks?.onReplaced?.({ hash, mined: null, nonce: replacement.transaction.nonce });
     // Without the hash: the one that was mined succeeded, but it isn't this step.
     throw new SendCallsError(`Transaction ${hash} was cancelled in the wallet`);
   }
   const mined = receipt.transactionHash ?? hash;
-  if (mined !== hash) hooks?.onReplaced?.({ hash, mined });
+  if (mined !== hash) hooks?.onReplaced?.({ hash, mined, nonce: replacement?.transaction.nonce });
   if (receipt.status !== "success") hooks?.onReverted?.({ hash: mined });
+  else {
+    const { blockNumber, blockHash } = receipt;
+    noteBlock(mined, receipt);
+    hooks?.onConfirmed?.({ hash: mined, blockNumber, blockHash });
+  }
   return { receipt, hash: mined };
+}
+
+/** As {@link waitForSent}, and then looks whether the wallet used the nonce it was asked for. */
+export async function waitAndCheck(...[hash, wait, hooks]: Parameters<typeof waitForSent>) {
+  try {
+    const waited = await waitForSent(hash, wait, hooks);
+    await hooks?.checkNonce?.({ hash: waited.hash, isStuck: false });
+    return waited;
+  } catch (error) {
+    if (!(error instanceof SendUncertainError)) await hooks?.checkNonce?.({ hash, isStuck: true });
+    throw error;
+  }
 }
 
 /** Errors that already say what happened, so they are passed on as they are. */
 const isOwnError = (error: unknown): boolean =>
-  error instanceof SendCallsError || error instanceof SendUncertainError || error instanceof RunNotSavedError;
+  [SendCallsError, SendUncertainError, RunNotSavedError, NotAllowedError, NotFinalError].some(
+    (own) => error instanceof own,
+  );
 
 /** Window over which the mempool watchdog gives up; matches MetaMask STX's cancellation window. */
 const MEMPOOL_WATCHDOG_TIMEOUT_MS = 60_000;
@@ -196,6 +243,7 @@ const waitForReceiptWithMempoolCheck = (
   chainId: number,
   context: SendContext = {},
   onReplaced?: (replacement: ReplacementReturnType) => void,
+  onSeen?: (nonce: number) => void,
 ) => {
   return new Promise<Awaited<ReturnType<typeof waitForTransactionReceipt>>>((resolve, reject) => {
     let stopped = false;
@@ -215,7 +263,11 @@ const waitForReceiptWithMempoolCheck = (
         while (Date.now() < deadline && !stopped) {
           try {
             const tx = await pub.getTransaction({ hash });
-            if (tx) return; // visible — defer to the receipt wait below
+            if (tx) {
+              // Once something else is mined at its nonce, no node shows this any more.
+              if (typeof tx.nonce === "number") onSeen?.(tx.nonce);
+              return; // visible — defer to the receipt wait below
+            }
           } catch {
             // RPC error: treat as "not seen yet" rather than false-positive.
           }
@@ -286,6 +338,20 @@ const isNonceTooLowError = (error: unknown): boolean => {
   // providers that viem hasn't wrapped into NonceTooLowError).
   const msg = (error.message ?? "").toLowerCase();
   return /nonce too low/.test(msg);
+};
+
+/**
+ * The nonce of the transaction that was refused, when the node says it: "nonce too low: next nonce 6, tx nonce 5", or
+ * "address 0x…, tx: 5 state: 6". The wallet signed that one, so it shows whether it used the nonce we asked for.
+ */
+const refusedNonce = (error: unknown): number | undefined => {
+  for (let current: unknown = error, depth = 0; current && depth < 10; depth++) {
+    const { message, details, cause } = current as { message?: string; details?: string; cause?: unknown };
+    const found = /nonce too low.*?\btx(?: nonce:?|:) ?(\d+)/is.exec(`${details}\n${message}`);
+    if (found) return Number(found[1]);
+    current = cause;
+  }
+  return undefined;
 };
 
 /**
@@ -377,25 +443,27 @@ function revertReason(reverted: ExecutionRevertedError): string {
  *
  * Manages the nonce explicitly via `eth_getTransactionCount` against the
  * wallet client's own transport (bypassing any wallet-internal nonce cache),
- * and retries once on "nonce too low" errors with a freshly-fetched nonce.
+ * and asks the gate once more on "nonce too low" errors, with a freshly-fetched nonce.
  * This defends against the race where back-to-back sends (e.g. approve +
  * bridge) reuse the same nonce because the wallet hasn't yet seen the
  * previously-included transaction.
  *
- * When `retryHints` is set, this is a retry of a prior submission that failed
- * with `TX_NOT_BROADCAST` or `TIMEOUT`. We reuse the prior nonce to replace
- * the pending tx and apply `max(hint × 2, currentFast × 2)` so the new bid
+ * The gate says whether it may go out and at which nonce, right before the
+ * wallet is asked (see send-gate.ts). With `ownHints` this is a retry of a
+ * prior submission that failed with `TX_NOT_BROADCAST` or `TIMEOUT`, and the
+ * gate can also find something else to replace. We then reuse that nonce and apply `max(hint × 2, currentFast × 2)` so the new bid
  * outbids both the original tx and the current network floor. The
  * "nonce too low" auto-refresh is also suppressed in this mode — if the
  * wallet says the nonce is consumed, the original tx mined and the caller's
  * verify-before-retry path should reconcile it on the next attempt.
  *
  * The returned context (nonce, fees) is attached to errors thrown later so
- * the caller can persist it on the failed step. `attempt` hears about every
- * request to the wallet, before and right after it.
+ * the caller can persist it on the failed step. `callsAfter` is what the step
+ * still sends after this one.
  */
 export const estimateAndSendTransaction = async (
   client: WalletClient<HttpTransport, Chain, Account>,
+  gate: SendGate,
   params: {
     account: Address;
     to?: Address;
@@ -403,9 +471,14 @@ export const estimateAndSendTransaction = async (
     value?: bigint;
     chain: Chain;
   },
-  retryHints?: RetryHints,
-  attempt?: { isFinalCall: boolean; hooks?: AttemptHooks },
-): Promise<{ hash: Hex; nonce?: number; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint }> => {
+  { ownHints, isFinalCall, callsAfter }: { ownHints?: RetryHints; isFinalCall: boolean; callsAfter?: SentCall[] },
+): Promise<{
+  hash: Hex;
+  nonce?: number;
+  maxFeePerGas?: bigint;
+  maxPriorityFeePerGas?: bigint;
+  isReplacement: boolean;
+}> => {
   let gas: bigint | undefined;
   let maxFeePerGas: bigint | undefined;
   let maxPriorityFeePerGas: bigint | undefined;
@@ -463,120 +536,147 @@ export const estimateAndSendTransaction = async (
     }`,
   );
 
-  // Replacement bid: take the larger of last-attempt × 2 and current-fast × 2
-  // so we both outbid our pending tx (mempool replacement rule) and stay above
-  // the current network floor.
-  if (retryHints) {
-    const hintedMax = retryHints.maxFeePerGas * 2n;
-    const currentMax = maxFeePerGas !== undefined ? maxFeePerGas * 2n : 0n;
-    // biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.max throws on bigints
-    const bid = hintedMax > currentMax ? hintedMax : currentMax;
-    // No hash was saved, so no fee either, and the current one is unknown: the wallet decides.
-    maxFeePerGas = bid > 0n ? bid : undefined;
-    if (retryHints.maxPriorityFeePerGas !== undefined || maxPriorityFeePerGas !== undefined) {
-      const hintedPri = (retryHints.maxPriorityFeePerGas ?? 0n) * 2n;
-      const currentPri = (maxPriorityFeePerGas ?? 0n) * 2n;
+  const fast = { maxFeePerGas, maxPriorityFeePerGas };
+  const price = async (retryHints: RetryHints | undefined): Promise<void> => {
+    ({ maxFeePerGas, maxPriorityFeePerGas } = fast);
+    // Replacement bid: take the larger of last-attempt × 2 and current-fast × 2
+    // so we both outbid our pending tx (mempool replacement rule) and stay above
+    // the current network floor.
+    if (retryHints) {
+      const hintedMax = retryHints.maxFeePerGas * 2n;
+      const currentMax = fast.maxFeePerGas !== undefined ? fast.maxFeePerGas * 2n : 0n;
       // biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.max throws on bigints
-      maxPriorityFeePerGas = hintedPri > currentPri ? hintedPri : currentPri;
+      const bid = hintedMax > currentMax ? hintedMax : currentMax;
+      // No hash was saved, so no fee either, and the current one is unknown: the wallet decides.
+      maxFeePerGas = bid > 0n ? bid : undefined;
+      if (retryHints.maxPriorityFeePerGas !== undefined || fast.maxPriorityFeePerGas !== undefined) {
+        const hintedPri = (retryHints.maxPriorityFeePerGas ?? 0n) * 2n;
+        const currentPri = (fast.maxPriorityFeePerGas ?? 0n) * 2n;
+        // biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.max throws on bigints
+        maxPriorityFeePerGas = hintedPri > currentPri ? hintedPri : currentPri;
+      }
     }
-  }
 
-  // Affordability clamp for value-carrying sends. The node rejects a tx unless
-  // balance ≥ value + gasLimit × maxFeePerGas — the WORST-CASE bid, not the
-  // expected cost. Max-native amounts were carved out of the balance against
-  // an earlier fee snapshot (planning or step start), so by the time the tx is
-  // signed — after quote refreshes and the wallet-confirmation wait — the fast
-  // bid can overshoot what the balance still affords, and Infura rejects with
-  // "insufficient funds for gas * price + value". The fee's 2× base buffer is
-  // discretionary headroom: spend it down to `minViableFeePerGas` (unbuffered
-  // next-block base + priority) before giving up. Runs AFTER the replacement
-  // doubling above so retries never sign an unaffordable bid either.
-  const sentValue = params.value ?? 0n;
-  if (sentValue > 0n && gas !== undefined && maxFeePerGas !== undefined) {
-    let balance: bigint | undefined;
-    try {
-      balance = await retryOnRateLimit(() => getPublicClient(params.chain.id).getBalance({ address: params.account }));
-    } catch (err) {
-      // Balance read failed: proceed unclamped — the node's own check is the
-      // backstop, exactly as before this clamp existed.
-      console.warn(`🔍 [GAS] chain=${params.chain.id} balance read for affordability clamp failed — skipping`, err);
-    }
-    if (balance !== undefined && balance - sentValue < gas * maxFeePerGas) {
-      const affordableFeeWei = balance > sentValue ? balance - sentValue : 0n;
-      const cappedFee = affordableFeeWei / gas;
-      if (minViableFeePerGas === undefined || cappedFee < minViableFeePerGas) {
-        throw new SendCallsError(
-          `Insufficient funds for gas: sending ${sentValue} wei leaves ${affordableFeeWei} wei for fees, ` +
-            `but the transaction needs ${gas} gas at ≥${minViableFeePerGas ?? maxFeePerGas} wei/gas to be included.`,
+    // Affordability clamp for value-carrying sends. The node rejects a tx unless
+    // balance ≥ value + gasLimit × maxFeePerGas — the WORST-CASE bid, not the
+    // expected cost. Max-native amounts were carved out of the balance against
+    // an earlier fee snapshot (planning or step start), so by the time the tx is
+    // signed — after quote refreshes and the wallet-confirmation wait — the fast
+    // bid can overshoot what the balance still affords, and Infura rejects with
+    // "insufficient funds for gas * price + value". The fee's 2× base buffer is
+    // discretionary headroom: spend it down to `minViableFeePerGas` (unbuffered
+    // next-block base + priority) before giving up. Runs AFTER the replacement
+    // doubling above so retries never sign an unaffordable bid either.
+    const sentValue = params.value ?? 0n;
+    if (sentValue > 0n && gas !== undefined && maxFeePerGas !== undefined) {
+      let balance: bigint | undefined;
+      try {
+        balance = await retryOnRateLimit(() =>
+          getPublicClient(params.chain.id).getBalance({ address: params.account }),
         );
+      } catch (err) {
+        // Balance read failed: proceed unclamped — the node's own check is the
+        // backstop, exactly as before this clamp existed.
+        console.warn(`🔍 [GAS] chain=${params.chain.id} balance read for affordability clamp failed — skipping`, err);
       }
-      console.log(
-        `🔍 [GAS] chain=${params.chain.id} clamping maxFeePerGas ${maxFeePerGas} → ${cappedFee} wei so value+fees fit the balance`,
-      );
-      maxFeePerGas = cappedFee;
-      if (maxPriorityFeePerGas !== undefined && maxPriorityFeePerGas > cappedFee) {
-        maxPriorityFeePerGas = cappedFee;
+      if (balance !== undefined && balance - sentValue < gas * maxFeePerGas) {
+        const affordableFeeWei = balance > sentValue ? balance - sentValue : 0n;
+        const cappedFee = affordableFeeWei / gas;
+        if (minViableFeePerGas === undefined || cappedFee < minViableFeePerGas) {
+          throw new SendCallsError(
+            `Insufficient funds for gas: sending ${sentValue} wei leaves ${affordableFeeWei} wei for fees, ` +
+              `but the transaction needs ${gas} gas at ≥${minViableFeePerGas ?? maxFeePerGas} wei/gas to be included.`,
+          );
+        }
+        console.log(
+          `🔍 [GAS] chain=${params.chain.id} clamping maxFeePerGas ${maxFeePerGas} → ${cappedFee} wei so value+fees fit the balance`,
+        );
+        maxFeePerGas = cappedFee;
+        if (maxPriorityFeePerGas !== undefined && maxPriorityFeePerGas > cappedFee) {
+          maxPriorityFeePerGas = cappedFee;
+        }
       }
     }
-  }
+  };
 
-  const send = async (nonce: number | undefined): Promise<Hex> => {
-    attempt?.hooks?.onBeforeSend?.({ nonce });
+  const { to, value, data, chain } = params;
+  const call: SentCall = { to, value, data };
+  const send = async (nextNonce: () => Promise<number | undefined>) => {
+    const { permission, nonce, isReplacement } = await gate.ask(
+      { chainId: chain.id, from: params.account, call, callsAfter, hints: ownHints, nextNonce },
+      price,
+    );
     let hash: Hex;
     try {
+      spendPermission(permission, {
+        kind: "transaction",
+        chainId: chain.id,
+        wallet: params.account,
+        nonce,
+        calls: [call],
+      });
       hash = await client.sendTransaction({
         account: params.account,
-        to: params.to,
-        data: params.data,
-        value: params.value,
+        to,
+        data,
+        value,
         gas,
         maxFeePerGas,
         maxPriorityFeePerGas,
         nonce,
-        chain: params.chain,
+        chain,
       });
     } catch (error) {
-      if (isUserRejection(error)) attempt?.hooks?.onNotSent?.();
+      if (isSurelyNotSent(error)) gate.onNotSent?.();
+      else if (isNonceTooLowError(error)) {
+        gate.onRefused?.({ refused: refusedNonce(error) });
+        // One that replaces something isn't sent again at another nonce by itself: what it replaces may have been
+        // mined. The executor looks that up on the next try.
+        if (!isReplacement) throw new NonceRefused(nonce, error);
+      }
       throw error;
     }
-    attempt?.hooks?.onSent?.({ hash, isFinalCall: attempt.isFinalCall, maxFeePerGas, maxPriorityFeePerGas });
-    return hash;
+    gate.onSent?.({ hash, isFinalCall, maxFeePerGas, maxPriorityFeePerGas });
+    return { hash, nonce, maxFeePerGas, maxPriorityFeePerGas, isReplacement };
   };
 
-  let nonce: number | undefined = retryHints?.nonce ?? (await getNextNonce(client, params.account));
-
+  const nextNonce = () => getNextNonce(client, params.account);
   try {
-    const hash = await send(nonce);
-    return { hash, nonce, maxFeePerGas, maxPriorityFeePerGas };
-  } catch (error) {
-    if (!isNonceTooLowError(error)) throw error;
-    // With explicit retry hints, do not auto-refresh: the whole point of
-    // reusing this nonce is to replace the pending tx; "nonce too low" means
-    // the original already mined, and the verify-before-retry path will
-    // reconcile on-chain.
-    if (retryHints) throw error;
-    // Refresh nonce and retry once. The wallet's view (or our RPC's mempool
-    // view) may have been a fraction of a second behind a just-included tx.
-    const refreshed = await getNextNonce(client, params.account);
-    // Only retry if we actually got a strictly newer nonce; otherwise rethrow
-    // to avoid an infinite "nonce too low" loop against a stuck RPC.
-    if (refreshed === undefined || (nonce !== undefined && refreshed <= nonce)) {
-      throw error;
+    return await send(nextNonce);
+  } catch (refusal) {
+    if (!(refusal instanceof NonceRefused)) throw refusal;
+    const { nonce, cause } = refusal;
+    // Once more. The wallet's view (or our RPC's mempool view) may have been a fraction of a second behind a just-included
+    // tx. The gate first looks whether that was this very one.
+    try {
+      return await send(async () => {
+        const refreshed = await nextNonce();
+        // Only a strictly newer nonce, to avoid an infinite "nonce too low" loop against a stuck RPC.
+        if (refreshed === undefined || (nonce !== undefined && refreshed <= nonce)) throw cause;
+        return refreshed;
+      });
+    } catch (error) {
+      throw error instanceof NonceRefused ? error.cause : error;
     }
-    nonce = refreshed;
-    const hash = await send(nonce);
-    return { hash, nonce, maxFeePerGas, maxPriorityFeePerGas };
   }
 };
+
+/** The network refused a transaction because its nonce was used. */
+class NonceRefused extends Error {
+  constructor(
+    readonly nonce: number | undefined,
+    override readonly cause: unknown,
+  ) {
+    super("nonce refused");
+  }
+}
 
 /** Wallet-popup + bundler-inclusion budget before pausing recoverable. */
 const BUNDLE_STATUS_TIMEOUT_MS = 10 * 60_000;
 const BUNDLE_POLL_INTERVAL_MS = 4_000;
 
 export interface BundleHooks {
-  /** Right before the wallet is asked for the bundle. */
-  onBeforeSend?: () => void;
-  /** The user rejected the bundle. */
+  /** The user rejected the bundle, or the wallet can't send one. */
   onNotSent?: () => void;
   /** Fires with the id IMMEDIATELY after wallet_sendCalls returns — persist before any waiting. */
   onBundleSent?: (id: string) => void;
@@ -593,7 +693,7 @@ export interface BundleHooks {
  * anchor instead.
  *
  * `existingBundleId` skips the send entirely and re-enters the status wait —
- * the resume path after a timeout or tab close.
+ * the resume path after a timeout or tab close. Everything else needs the gate.
  */
 export const sendCallsBundle = async (
   client: WalletClient<HttpTransport, Chain, Account>,
@@ -601,32 +701,36 @@ export const sendCallsBundle = async (
     txId: string;
     chainId: number;
     from: Address;
-    calls: Call[];
     forceAtomic: boolean;
     hooks?: BundleHooks;
-    existingBundleId?: string;
-  },
+  } & (
+    | { existingBundleId: string; gate: Pick<SendGate, "onConfirmed"> }
+    | { gate: SendGate; calls: Call[]; callsAfter?: Call[] }
+  ),
 ): Promise<[Hex, { address: Address; data: Hex; topics: Hex[] }[][]]> => {
   const chain = chains[params.chainId as keyof typeof chains] as Chain;
 
-  let bundleId = params.existingBundleId;
-  if (bundleId === undefined) {
+  let bundleId: string;
+  if ("existingBundleId" in params) bundleId = params.existingBundleId;
+  else {
+    const { chainId, from, calls, callsAfter } = params;
     // Errors here carry no bundleId/hash — nothing was accepted, so the
     // caller's USER_REJECTED / revert classification works through `cause`.
-    params.hooks?.onBeforeSend?.();
+    const permission = await params.gate.askCalls({ chainId, from, calls, callsAfter });
     try {
+      spendPermission(permission, { kind: "calls", chainId, wallet: from, calls });
       const sent = await client.sendCalls({
-        account: params.from,
+        account: from,
         chain,
         forceAtomic: params.forceAtomic,
         // For non-atomic submissions, let viem degrade to sequential
         // eth_sendTransaction for wallets without wallet_sendCalls at all.
         experimental_fallback: !params.forceAtomic,
-        calls: params.calls,
+        calls,
       });
       bundleId = sent.id;
     } catch (error) {
-      if (isUserRejection(error)) params.hooks?.onNotSent?.();
+      if (isSurelyNotSent(error)) params.hooks?.onNotSent?.();
       throw error;
     }
     params.hooks?.onBundleSent?.(bundleId);
@@ -668,6 +772,9 @@ export const sendCallsBundle = async (
   }
 
   params.hooks?.onBundleSettled?.(bundleId, "confirmed", transactionHash);
+  const { blockNumber, blockHash } = receipts.at(-1) ?? {};
+  noteBlock(transactionHash, { blockNumber, blockHash });
+  params.gate.onConfirmed?.({ hash: transactionHash, blockNumber, blockHash, bundleId });
   const logs = receipts.map(
     (receipt) => (receipt.logs ?? []) as unknown as { address: Address; data: Hex; topics: Hex[] }[],
   );
@@ -686,7 +793,6 @@ export type SendCallsFn = (
   calls: Call[],
   mode?: SendCallsMode,
   retryHints?: RetryHints,
-  attemptHooks?: AttemptHooks,
 ) => Promise<[string, { address: Address; data: Hex; topics: Hex[] }[][]]>;
 
 /**
@@ -694,6 +800,7 @@ export type SendCallsFn = (
  * Switches the wallet to the requested chain if needed.
  *
  * @param client - Wallet client used to send and wait for calls.
+ * @param gate - Decides for every request whether it may go out (see send-gate.ts).
  * @param waitForReceipt - Optional function to wait for transaction receipt (for testing)
  * @param switchChainFn - Optional function to switch chains (for testing)
  * @returns A function:
@@ -707,10 +814,11 @@ export type SendCallsFn = (
  */
 export const prepareSendCalls = (
   client: WalletClient<HttpTransport, Chain, Account>,
+  gate: SendGate,
   waitForReceipt: typeof waitForTransactionReceipt = waitForTransactionReceipt,
   switchChainFn: typeof switchChain = switchChain,
 ): SendCallsFn => {
-  return async (txId, chainId, from, calls, mode = "atomic-steps", retryHints, attemptHooks) => {
+  return async (txId, chainId, from, calls, mode = "atomic-steps", retryHints) => {
     if (!calls?.length) {
       return ["", []];
     }
@@ -748,6 +856,7 @@ export const prepareSendCalls = (
           // it on the next attempt.
           const sendResult = await estimateAndSendTransaction(
             client,
+            gate,
             {
               account: from,
               to: calls[i].to,
@@ -755,8 +864,11 @@ export const prepareSendCalls = (
               value: calls[i].value,
               chain,
             },
-            i === 0 ? retryHints : undefined,
-            { isFinalCall: i === calls.length - 1, hooks: attemptHooks },
+            {
+              ownHints: i === 0 ? retryHints : undefined,
+              isFinalCall: i === calls.length - 1,
+              callsAfter: calls.slice(i + 1),
+            },
           );
 
           currentTx = sendResult.hash;
@@ -768,7 +880,7 @@ export const prepareSendCalls = (
 
           // Wait for transaction receipt with mempool watchdog (catches MetaMask
           // Smart Transactions silent cancellations — see TransactionNotBroadcastError).
-          const { receipt, hash: minedHash } = await waitForSent(
+          const { receipt, hash: minedHash } = await waitAndCheck(
             sendResult.hash,
             (onReplaced) =>
               waitForReceiptWithMempoolCheck(
@@ -778,8 +890,9 @@ export const prepareSendCalls = (
                 chainId,
                 currentContext,
                 onReplaced,
+                (nonce) => gate.onSeen?.({ hash: sendResult.hash, nonce }),
               ),
-            attemptHooks,
+            gate,
           );
 
           // Record the actually-mined hash so explorer links resolve and the
@@ -822,14 +935,14 @@ export const prepareSendCalls = (
       try {
         const sendResult = await estimateAndSendTransaction(
           client,
+          gate,
           {
             account: from,
             to: multicall.to as Address,
             data: multicall.data,
             chain,
           },
-          retryHints,
-          { isFinalCall: true, hooks: attemptHooks },
+          { ownHints: retryHints, isFinalCall: true },
         );
         const sentHash = sendResult.hash;
         multicallHash = sentHash;
@@ -841,11 +954,19 @@ export const prepareSendCalls = (
 
         // Wait for transaction receipt with mempool watchdog (catches MetaMask
         // Smart Transactions silent cancellations — see TransactionNotBroadcastError).
-        const { receipt, hash: minedHash } = await waitForSent(
+        const { receipt, hash: minedHash } = await waitAndCheck(
           sentHash,
           (onReplaced) =>
-            waitForReceiptWithMempoolCheck(client, waitForReceipt, sentHash, chainId, multicallContext, onReplaced),
-          attemptHooks,
+            waitForReceiptWithMempoolCheck(
+              client,
+              waitForReceipt,
+              sentHash,
+              chainId,
+              multicallContext,
+              onReplaced,
+              (nonce) => gate.onSeen?.({ hash: sentHash, nonce }),
+            ),
+          gate,
         );
 
         // Record the actually-mined hash so explorer links and reconcile probes resolve.
@@ -879,7 +1000,11 @@ export const prepareSendCalls = (
       from,
       calls,
       forceAtomic: true,
-      hooks: { onBeforeSend: () => attemptHooks?.onBeforeSend?.({}), onNotSent: attemptHooks?.onNotSent },
+      gate,
+      hooks: {
+        onNotSent: gate.onNotSent,
+        onBundleSent: (id) => gate.onBundleSent?.({ id }),
+      },
     });
   };
 };

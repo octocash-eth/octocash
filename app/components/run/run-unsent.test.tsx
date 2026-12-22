@@ -4,7 +4,8 @@ import { parse, stringify } from "superjson";
 import { makeToken, WALLET } from "test/test-helpers";
 import { type Account, type Address, type Chain, type Hex, type WalletClient, zeroAddress } from "viem";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { withRetry, withSkip } from "~/hooks/use-consolidation-execution";
+import { answerOf, withRetry, withSkip } from "~/hooks/use-consolidation-execution";
+import { forgetUnsavedSends, type GoOnAnyway } from "~/lib/open-sends";
 import { runOutcome } from "~/lib/run-outcome";
 import { runTotals } from "~/lib/run-totals";
 import type { ConsolidationState, TokenAmount, TransactionStep } from "~/lib/types";
@@ -153,12 +154,18 @@ const safeRun = (threshold: number) => {
 };
 
 const copy = (state: ConsolidationState): ConsolidationState => parse(stringify(state));
-async function execute(state: ConsolidationState | null, save: () => boolean = () => true) {
+async function execute(
+  state: ConsolidationState | null,
+  save: () => boolean = () => true,
+  goOnAnyway: GoOnAnyway | undefined = undefined,
+) {
   let last = state as ConsolidationState;
-  for await (const next of executeConsolidationPlan(copy(last), wallet as never, { onInterimState: save }))
+  for await (const next of executeConsolidationPlan(copy(last), wallet as never, { onInterimState: save, goOnAnyway }))
     last = copy(next);
   return last;
 }
+/** The button Send again anyway. */
+const sendAgain = (state: ConsolidationState) => execute(withRetry(state), undefined, answerOf(state));
 /** The run as it is stored when the tab closes while the wallet is asked. */
 async function closeWhileAsking(state: ConsolidationState | null, requests: number) {
   let last = state as ConsolidationState;
@@ -254,6 +261,8 @@ async function expectCantTell(paused: ConsolidationState) {
 }
 
 beforeEach(() => {
+  localStorage.clear();
+  forgetUnsavedSends();
   vi.clearAllMocks();
   for (const mock of [sendTransaction, sendCalls, waitForCallsStatus, getCallsStatus]) mock.mockReset();
   chain.receipts.clear();
@@ -358,6 +367,7 @@ describe("B: the swap reverted on chain", () => {
   test("a failed save of the revert changes nothing", async () => {
     // Asking and the hash are saved; from the revert on, storage is full or throws.
     for (const fail of [() => false, () => expect.unreachable("storage")]) {
+      localStorage.clear();
       chain.receipts.clear();
       chain.nonce = 5;
       let saves = 0;
@@ -479,17 +489,48 @@ describe("still can't tell", () => {
     chain.nonce = 6; // something used its nonce, and it may have been that request
     swapWith(APPROVE, SWAP);
     sendTransaction.mockReset().mockResolvedValueOnce(h(1)).mockRejectedValueOnce(rejection());
-    const rejected = await execute(withRetry(paused));
+    const rejected = await sendAgain(paused);
     expect(asked().map(({ nonce }) => nonce)).toEqual([6, 7]);
     await expectCantTell(rejected);
+  });
+
+  test("an approval at the nonce of a payment that never got an answer", async () => {
+    sendTransaction.mockReturnValueOnce(new Promise(() => {}));
+    const paused = await execute(await closeWhileAsking(run(), 1));
+    expect(paused.plan[0].error?.code).toBe("SEND_UNCERTAIN");
+    swapWith(APPROVE, SWAP); // the allowance is gone, so the next try starts with an approval
+    sendTransaction.mockReset().mockResolvedValueOnce(h(1));
+    vi.mocked(waitForTransactionReceipt).mockImplementationOnce(timeout);
+    const timedOut = await sendAgain(paused);
+    expect(asked()).toEqual([{ to: USDT, nonce: 5 }]);
+    await expectCantTell(timedOut);
+  });
+
+  test("that payment took the nonce after all, and the next try only got as far as an approval", async () => {
+    sendTransaction.mockReturnValueOnce(new Promise(() => {}));
+    const paused = await execute(await closeWhileAsking(run(), 1));
+    swapWith(APPROVE, SWAP);
+    sendTransaction.mockReset().mockResolvedValueOnce(h(1));
+    vi.mocked(waitForTransactionReceipt).mockImplementationOnce(timeout);
+    const timedOut = await sendAgain(paused);
+    chain.nonce = 6; // by the payment, not by the approval
+    const unsure = await execute(withRetry(timedOut));
+    expect(unsure.plan[0].error?.code).toBe("SEND_UNCERTAIN");
+    sendTransaction.mockReset().mockResolvedValueOnce(h(2));
+    vi.mocked(waitForTransactionReceipt).mockImplementationOnce(timeout);
+    const last = await sendAgain(unsure);
+    expect(asked()).toEqual([{ to: USDT, nonce: 6 }]);
+    await expectCantTell(last);
   });
 
   test("a hash from before that the rejected request would have replaced", async () => {
     sendTransaction.mockResolvedValueOnce(h(1));
     vi.mocked(waitForTransactionReceipt).mockImplementationOnce(timeout);
     const paused = await execute(run());
+    const unsure = await execute(withRetry(paused)); // Check again
+    expect(unsure.plan[0].error?.code).toBe("SEND_UNCERTAIN");
     sendTransaction.mockReset().mockRejectedValueOnce(rejection());
-    const rejected = await execute(withRetry(paused));
+    const rejected = await sendAgain(unsure);
     expect(asked()).toEqual([{ to: ROUTER, nonce: 5 }]);
     expect(rejected.plan[0].error?.code).toBe("USER_REJECTED");
     await expectCantTell(rejected);
@@ -554,7 +595,7 @@ describe("still can't tell", () => {
 });
 
 // These also pass on the version before we could say where the money is.
-describe("what Retry and a resume send hasn't changed", () => {
+describe("what Retry and a resume send", () => {
   const sent = async (state: ConsolidationState | null) => {
     sendTransaction.mockReset();
     for (const n of [11, 12, 13]) sendTransaction.mockResolvedValueOnce(h(n));
@@ -591,8 +632,12 @@ describe("what Retry and a resume send hasn't changed", () => {
     const closed = await closeWhileAsking(run(), 1);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(closed.plan[0]).toMatchObject({ status: "executing", attempt: { sent: [{ hash: h(1) }] } });
-    expect(await sent(closed)).toEqual(["completed", "swap 5"]);
+    const memory = { ...localStorage };
+    expect(await sent(closed)).toEqual(["paused"]);
 
+    // Once more from where the tab closed, so also with the memory from then.
+    localStorage.clear();
+    for (const [key, value] of Object.entries(memory)) localStorage.setItem(key, value);
     chain.nonce = 5;
     await mined("reverted")(null, { hash: h(1) });
     expect(await sent(closed)).toEqual(["completed", "swap 6"]);

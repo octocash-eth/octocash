@@ -140,6 +140,9 @@ export interface TransactionStep {
   // Set before a step with several payments is first tried: its wallet requests are saved, so
   // no attempt means nothing was sent. Missing when an earlier version tried it.
   tracked?: boolean;
+  // Set before a step that spends something is first tried: all it asks for is in open-sends.ts. Missing when an earlier
+  // version tried it.
+  isListed?: true;
 
   // Only on a deposit into the Omnibridge: what the receiver held of the delivered token right before it was asked for
   // or sent, in units. The wait for its delivery counts from there, also when somebody else executes it.
@@ -164,6 +167,25 @@ export interface TransactionStep {
   // Saved before the wallet is asked to send, so a resumed run can tell whether
   // this step may already have gone out. Absent on steps that send nothing.
   attempt?: SendAttempt;
+
+  // The person chose to send it again, knowing that these can go through as well (open-sends.ts). Only for the execution
+  // which that started: after another stop it counts for nothing.
+  sendAgain?: string[];
+  sendAgainAt?: number;
+  // What was sent before such an answer, when nobody could tell what became of it. It can still go through, whatever
+  // becomes of the step. A payment keeps these on the run's `payment`.
+  earlierTries?: EarlierTry[];
+}
+
+/** What a step sent before the person chose to send it again. */
+export interface EarlierTry {
+  at: number;
+  hashes: Hex[];
+  sameNonce: boolean; // the next one went out at the same nonce
+  nonce?: number;
+  item?: number; // which deposit or claim of the step it was
+  isListed?: true; // it is in open-sends.ts. Absent on tries of earlier versions.
+  sends?: string[]; // under these ids
 }
 
 /** One try at sending a step's transactions: the nonce chosen up front and each hash the wallet returned. */
@@ -177,7 +199,7 @@ export interface SendAttempt {
     maxFeePerGas?: bigint;
     maxPriorityFeePerGas?: bigint;
     item?: number; // which gas deposit it was, for a top-up (see depositOrder)
-    nonce?: number; // in `earlier`; in `sent` it is the attempt's own
+    nonce?: number; // in `earlier`; in `sent` only when the wallet used another one than the attempt's
     cancelled?: boolean; // the user cancelled it in the wallet, so it can't be mined anymore
   }[];
   // Every call of the step as it was built for this attempt (see paid-calls.ts).
@@ -186,16 +208,25 @@ export interface SendAttempt {
   item?: number;
   // The wallet was asked again at this nonce and hasn't answered, so `sent` may miss a hash.
   open?: boolean;
+  // An earlier request at this nonce never got an answer. Only one of them can land, and it may be the one that `sent` misses.
+  mayMiss?: true;
   // What was sent for this step before this call, when that can have moved money too (e.g. the first of two gas deposits).
   earlier?: SendAttempt["sent"];
-  // The run paused because this attempt's outcome is unknown: a Retry is the user's answer and may send.
-  // Also set when the next request couldn't be saved, since then nothing about this attempt is left to ask.
+  // The run paused because this attempt's outcome is unknown, or the next request couldn't be saved. Going on only looks:
+  // what may send is the person's answer (`sendAgain`).
   reported?: boolean;
+  // The next request couldn't be saved, so the wallet wasn't asked: going on needs no answer. The gate still asks about
+  // what was sent before that.
+  isUnasked?: true;
+  // Only made to keep `reported`, for a smart wallet's bundle: the wallet wasn't asked anything more.
+  isNote?: true;
   // Only for what the page says; a resume always asks the chain.
   // Hashes of this step whose receipt says that they failed, also from earlier tries.
   reverted?: Hex[];
   // The user chose to go past an earlier request that never gave a hash. It may have gone out too.
   unanswered?: boolean;
+  // Every request of this step that moves money is in open-sends.ts. Absent on attempts of earlier versions.
+  isListed?: true;
 }
 
 export type StepExecution = SafeStepExecution | SmartStepExecution;
@@ -261,6 +292,10 @@ export interface SendCallsBundleRecord {
   callCount?: number;
   /** Contract and function of each of those sub-calls (see paid-calls.ts), to find the place in a list built again. */
   callKeys?: string[];
+  /** It only approves, so it can't have paid. */
+  isApproval?: true;
+  /** What it pays is in open-sends.ts. */
+  isListed?: true;
   atomic: boolean;
   sentAt: number;
   status: "sent" | "confirmed" | "failed";
@@ -343,6 +378,16 @@ export type ConsolidationStatus =
 /**
  * Result of a single step execution
  */
+/** `hash`: what finished a part of the step. Without it, `hashes` or `bundleId` can still go through. */
+export interface AlsoSent {
+  hash?: Hex;
+  hashes?: Hex[];
+  nonce?: number;
+  bundleId?: string;
+  wallet: Address;
+  safe?: { address: Address; number: number; safeTxHash: Hex; isAnyNumber: boolean };
+}
+
 export interface StepResult {
   stepId: string;
   status: "success" | "failed" | "skipped";
@@ -351,6 +396,11 @@ export interface StepResult {
   // Success data
   actualOutput?: TokenAmount; // Actual token amount received
   transactionHash?: string;
+  // What else our wallet sent for it: its other payments, and what can still go through beside them. Absent when that
+  // is nothing. The list in open-sends.ts has it too, and this is for when that gets lost.
+  alsoSent?: AlsoSent[];
+  // The blocks of what finished it. In another one it was undone meanwhile, and then it is open again.
+  minedIn?: { hash: Hex; block?: number; blockHash: Hex }[];
 
   // Failure data
   error?: TransactionError;
@@ -359,6 +409,29 @@ export interface StepResult {
   // Patch the caller merges into ConsolidationState.metadata. Lets executeStep
   // describe state changes instead of mutating its parameter.
   metadataPatch?: Partial<NonNullable<ConsolidationState["metadata"]>>;
+}
+
+/** An equal payment that had arrived when this one was about to go out, as the person was shown it. */
+export interface PaidBefore {
+  /** In the list of sends (open-sends.ts). */
+  id: string;
+  hash: Hex;
+  chainId: number;
+  /** The account that paid. */
+  from: Address;
+  /** The time of its block, when that could be read. */
+  at?: number;
+  blockHash?: Hex;
+  isLanded: boolean;
+}
+
+/** Something in the list of sends that went through. `isLanded`: its block is final. `paid`: it was the same payment. */
+export interface FoundSend {
+  id: string;
+  hash: Hex;
+  blockHash?: Hex;
+  isLanded: boolean;
+  paid?: PaidBefore;
 }
 
 /** A payment of an exact amount to someone. Absent on consolidations and on records saved before payments. */
@@ -374,8 +447,10 @@ export interface PaymentRecord {
   // The money was kept after another transaction replaced the request in the Safe, and less was left there than was
   // gathered, or that couldn't be read: the owners may have spent it, so nothing says where it is.
   placeUnknown?: true;
-  // Each time the person chose "Send again": what the try before had sent, and whether it went out at that nonce.
-  earlierTries?: { at: number; hashes: Hex[]; sameNonce: boolean }[];
+  // The person ended the run because the same payment had arrived already: these.
+  paidBefore?: PaidBefore[];
+  // Each time the person chose "Send again".
+  earlierTries?: EarlierTry[];
 }
 
 /**
@@ -444,6 +519,15 @@ export interface TransactionError {
   message: string; // User-friendly message
   details?: unknown; // Technical details for debugging
   missing?: bigint; // PAYMENT_SHORTFALL: how much the payment lacks, in its token's units (kept when saved, unlike `details`)
+  sends?: string[]; // which earlier sends the question is about (open-sends.ts)
+  sendAgain?: string[]; // a question that came after the person chose to send the step again beside these
+  landed?: FoundSend[]; // EARLIER_SEND_LANDED: what went through, unless it was the same payment
+  paidBefore?: PaidBefore[]; // EARLIER_SEND_LANDED: those that paid the same, so going on pays a second time
+  isWaiting?: true; // SEND_UNCERTAIN, PAYMENT_UNCERTAIN: a node showed it waiting to be mined
+  isRepeated?: true; // SEND_UNCERTAIN: the person chose to send it again, and that couldn't be done either
+  isPartUnknown?: true; // SEND_UNCERTAIN: part of it went through, and nobody can tell which, so it can't be sent again
+  areUntraceable?: true; // none of those ever got a hash or an id
+  inSafe?: { chainId: number; address: Address }; // where one of those waits for signatures
   recoverable: boolean; // Can user retry?
   timestamp: number;
 }
@@ -461,6 +545,12 @@ export const ERROR_CODES = {
   TIMEOUT: "TIMEOUT",
   TX_NOT_BROADCAST: "TX_NOT_BROADCAST",
   SEND_UNCERTAIN: "SEND_UNCERTAIN",
+  EARLIER_SEND_OPEN: "EARLIER_SEND_OPEN",
+  EARLIER_SEND_LANDED: "EARLIER_SEND_LANDED",
+  WOULD_CANCEL_EARLIER: "WOULD_CANCEL_EARLIER",
+  EARLIER_SENDS_UNREADABLE: "EARLIER_SENDS_UNREADABLE",
+  NONCE_IGNORED: "NONCE_IGNORED",
+  NOT_FINAL: "NOT_FINAL",
   RUN_NOT_SAVED: "RUN_NOT_SAVED",
   PAYMENT_SHORTFALL: "PAYMENT_SHORTFALL",
   PAYMENT_UNCERTAIN: "PAYMENT_UNCERTAIN",

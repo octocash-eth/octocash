@@ -20,6 +20,7 @@ import { Skeleton } from "~/components/ui/skeleton";
 import { SolidArrow } from "~/components/ui/solid-arrow";
 import { useFormatFiat } from "~/context/currency-provider";
 import { useActiveRun } from "~/context/run-provider";
+import type { NoRoom } from "~/lib/earlier-sends";
 import { type HistoryEntry, type HistoryStatus, STATUS_LABELS } from "~/lib/history-entry";
 import { formatExactAmount } from "~/lib/payment";
 import { currentRunLock } from "~/lib/run-lock";
@@ -27,7 +28,7 @@ import { tokenText, usdValue } from "~/lib/run-totals";
 import { isOver } from "~/lib/safe-wait";
 import { getChainName, getTokenIconUrl, getTokenId } from "~/lib/tokens";
 import type { TokenAmount } from "~/lib/types";
-import { cn } from "~/lib/utils";
+import { cn, dateText } from "~/lib/utils";
 import { EntryBoundary } from "./entry-boundary";
 
 // The amounts and steps need more code than the list, so it loads when a card opens.
@@ -75,19 +76,6 @@ const STATUS_ICONS: Partial<Record<HistoryStatus, typeof Clock>> = {
 
 const count = (amount: number, one: string) => `${amount} ${one}${amount === 1 ? "" : "s"}`;
 
-/** "Dec 17, 10:42 AM", with the year when it isn't this one. */
-function dateText(time: number): string {
-  const date = new Date(time);
-  const isThisYear = date.getFullYear() === new Date().getFullYear();
-  return date.toLocaleString("en-US", {
-    month: "short",
-    day: "numeric",
-    ...(isThisYear ? {} : { year: "numeric" }),
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
-
 /** What arrived or will, in the words of the run page. Of a payment that wasn't sent: what they would have got. */
 function resultText({ status, state, result, resultIsActual }: HistoryEntry): string {
   if (status === "not-sent" && state.payment) {
@@ -121,7 +109,8 @@ interface HistoryCardProps {
   entry: HistoryEntry;
   isOpen: boolean;
   onToggle: () => void;
-  onDelete: () => void;
+  /** Null when it is gone. */
+  onDelete: () => NoRoom | null;
   /** After the question closed and gave up the focus, which then has to go somewhere else. */
   onDeleted: () => void;
 }
@@ -405,7 +394,10 @@ function DeleteRun({ entry, onDelete, onDeleted }: Pick<HistoryCardProps, "entry
       return;
     }
     isDeleted.current = true;
-    onDelete();
+    const noRoom = onDelete();
+    if (!noRoom) return;
+    isDeleted.current = false;
+    setRefusal(NO_ROOM[noRoom]);
   };
 
   let action: ReactNode = (
@@ -473,6 +465,13 @@ function DeleteRun({ entry, onDelete, onDeleted }: Pick<HistoryCardProps, "entry
 const IN_PROGRESS = "A run in progress can't be deleted.";
 /** Another tab runs something, but couldn't save what: it may be any of them. */
 export const UNKNOWN_RUN = "A run is in progress. Try again when it's done.";
+/** What a run sent is kept when it is deleted, and that needs a little room. */
+const NOT_DELETED = "This run wasn't deleted. Your browser's storage is full, so we can't remember what it sent";
+const NO_ROOM: Record<NoRoom, string> = {
+  "delete-finished": `${NOT_DELETED}. Delete a finished run first, then try again.`,
+  "delete-other": `${NOT_DELETED}. Delete another run first, then try again.`,
+  "nothing-to-delete": `${NOT_DELETED}, and that may still go through.`,
+};
 
 function DetailsFailed({ children }: { children: ReactNode }) {
   return (

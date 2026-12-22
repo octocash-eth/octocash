@@ -78,10 +78,17 @@ function NoHistory() {
   );
 }
 
+/** What they sent is kept when they are deleted, and there was no room for that. */
+function stayedText(removed: number, left: number): string {
+  const [stayed, it] = left === 1 ? ["1 run", "it"] : [`${left} runs`, "they"];
+  const what = removed > 0 ? `${stayed} stayed, and the others are deleted.` : "Nothing was deleted.";
+  return `${what} Your browser's storage is full, so we can't remember what ${it} sent, and that may still go through.`;
+}
+
 interface HistoryMenuProps {
   entries: HistoryEntry[];
   activeId: string | undefined;
-  clearAll: (keepIds: string[]) => void;
+  clearAll: (keepIds: string[]) => { removed: number; left: number };
   /** Gets the focus when the menu is gone. */
   title: RefObject<HTMLHeadingElement | null>;
 }
@@ -89,7 +96,7 @@ interface HistoryMenuProps {
 function HistoryMenu({ entries, activeId, clearAll, title }: HistoryMenuProps) {
   const menuButton = useRef<HTMLButtonElement>(null);
   const [isAsking, setIsAsking] = useState(false);
-  const [isRefused, setIsRefused] = useState(false);
+  const [refusal, setRefusal] = useState<string | null>(null);
   const unfinished = entries.filter(({ id, needsAttention }) => needsAttention && id !== activeId).length;
   const isRunning = entries.some(({ id }) => id === activeId);
 
@@ -97,12 +104,13 @@ function HistoryMenu({ entries, activeId, clearAll, title }: HistoryMenuProps) {
     // Another tab may have started a run, and this one only hears of it after a while.
     const lock = await currentRunLock();
     if (lock.held && lock.id === null && activeId === undefined) {
-      setIsRefused(true);
+      setRefusal(UNKNOWN_RUN);
       return;
     }
     const runIds = [activeId, lock.held ? lock.id : undefined];
-    clearAll(runIds.filter((id) => typeof id === "string"));
-    setIsAsking(false);
+    const { removed, left } = clearAll(runIds.filter((id) => typeof id === "string"));
+    if (left === 0) setIsAsking(false);
+    else setRefusal(stayedText(removed, left));
   };
 
   return (
@@ -125,7 +133,7 @@ function HistoryMenu({ entries, activeId, clearAll, title }: HistoryMenuProps) {
             // There is nothing to clear but the run in progress, which stays.
             disabled={isRunning && entries.length === 1}
             onSelect={() => {
-              setIsRefused(false);
+              setRefusal(null);
               setIsAsking(true);
             }}
             className="max-md:min-h-10"
@@ -150,7 +158,7 @@ function HistoryMenu({ entries, activeId, clearAll, title }: HistoryMenuProps) {
               This will permanently delete all runs saved in this browser. This can't be undone.
             </DialogDescription>
           </DialogHeader>
-          {unfinished > 0 && (
+          {unfinished > 0 && !refusal && (
             <p className="text-sm font-medium">
               {unfinished === 1
                 ? "1 unfinished run will be lost, and you won't be able to finish it."
@@ -158,9 +166,9 @@ function HistoryMenu({ entries, activeId, clearAll, title }: HistoryMenuProps) {
             </p>
           )}
           {isRunning && <p className="text-sm">The run in progress stays.</p>}
-          {isRefused && (
+          {refusal && (
             <p role="alert" className="text-sm font-medium">
-              {UNKNOWN_RUN}
+              {refusal}
             </p>
           )}
           <DialogFooter>

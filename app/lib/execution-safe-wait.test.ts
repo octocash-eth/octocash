@@ -19,10 +19,21 @@ import {
 } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { makeToken, WALLET } from "../../test/test-helpers";
+import { forgetUnsavedSends } from "./open-sends";
 import type { ConsolidationState, TransactionStep } from "./types";
 
 // A Safe with several owners, through the real executor: asking, pausing, and continuing days later. Only the chain, the
 // wallet and the outside services are replaced, by one small world whose balances really change.
+vi.mock("./finality", async (importOriginal) => {
+  const { getPublicClient } = await import("./public-client");
+  return {
+    ...(await importOriginal<typeof import("./finality")>()),
+    // Here every block counts for good. finality.test.ts and the random test look at the ones that don't.
+    finalBlock: vi.fn(async (chainId: number) => getPublicClient(chainId).getBlockNumber?.() ?? 0n),
+    assertBlockFinal: vi.fn(),
+    assertNonceFinal: vi.fn(),
+  };
+});
 vi.mock("./delora", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./delora")>()),
   executeDeloraSwap: vi.fn(),
@@ -64,12 +75,13 @@ vi.mock("./public-client", () => ({
 vi.mock("./gas", () => ({ getNativeBalance: vi.fn(async () => 2n ** 128n) }));
 
 import { estimateGas, getTransactionCount, waitForTransactionReceipt } from "viem/actions";
-import { withRetry } from "~/hooks/use-consolidation-execution";
+import { answerOf, withRetry } from "~/hooks/use-consolidation-execution";
 import { getPendingSafeTxs, getSafeTx, proposeSafeTx, type SafeServiceTx } from "./api/safe-transaction-service";
 import { abortableSleep } from "./cctp";
 import { buildDeloraCalls, executeDeloraSwap, getSwapQuote, simulateSwapDelivery } from "./delora";
 import { executeConsolidationPlan, provenUnpaid } from "./execution";
-import { firstTryHints, withKeptMoney, withSendAgain } from "./payment-topup";
+import { type GoOnAnyway, openSends, updateSends } from "./open-sends";
+import { withKeptMoney, withSendAgain } from "./payment-topup";
 import { getPublicClient } from "./public-client";
 import { buildRouteCalls, getOwnQuote } from "./routing";
 import { getLiveSettler } from "./routing/settler-guard";
@@ -111,6 +123,8 @@ let world: {
   walletNonce: number;
   /** What the wallet sent besides what the app asked, by block: from then on its nonce is one higher. */
   walletTxs: { block: number; nonce: number; tx: object }[];
+  /** Nonces of our own transactions, as far as the node shows them. */
+  shown: Map<Hex, number>;
 };
 const nonce = () => world.nonces.at(-1) as number;
 
@@ -216,20 +230,36 @@ const makeRun = (...plan: TransactionStep[]): ConsolidationState => ({
 });
 
 const stored = (state: ConsolidationState): ConsolidationState => parse(stringify(state));
-async function run(state: ConsolidationState, askAgain?: Hex): Promise<ConsolidationState> {
+async function run(state: ConsolidationState, askAgain?: Hex, goOnAnyway?: GoOnAnyway): Promise<ConsolidationState> {
   let final = state;
-  const options = { onInterimState: () => true, askAgain };
+  const options = { onInterimState: () => true, askAgain, goOnAnyway };
   for await (const s of executeConsolidationPlan(stored(state), wallet, options)) final = s;
   return stored(final);
 }
 /** Continue, three days later: every quote is old by then. */
-const continueRun = (state: ConsolidationState, askAgain?: Hex) => {
+const continueRun = (state: ConsolidationState, askAgain?: Hex, goOnAnyway?: GoOnAnyway) => {
   const next = withRetry(state);
   if (!next) throw new Error("nothing to continue");
   return run(
     { ...next, plan: next.plan.map((step) => ({ ...step, quotedAt: Date.now() - 3 * 86_400_000 })) },
     askAgain,
+    goOnAnyway,
   );
+};
+/** "Send again anyway" or "Continue anyway". */
+const goOn = (state: ConsolidationState) => continueRun(state, undefined, answerOf(state));
+/** Check again, which only looks, and then Send again anyway. */
+const lookAndGoOn = async (state: ConsolidationState) => {
+  const requests = sendTransaction.mock.calls.length;
+  const unsure = await continueRun(state);
+  expect([codeOf(unsure), sendTransaction.mock.calls.length]).toEqual(["SEND_UNCERTAIN", requests]);
+  return goOn(unsure);
+};
+/** The same on the page of a payment. */
+const sendPaymentAgain = (state: ConsolidationState) => {
+  const again = withSendAgain(state);
+  if (!again) throw new Error("can't send again");
+  return run(again, undefined, answerOf(state));
 };
 /** "Ask again", for the request that the run stopped at. */
 const askAgain = (state: ConsolidationState, batch = "b1") => continueRun(state, savedIn(state, batch)?.safeTxHash);
@@ -241,6 +271,8 @@ const expectNoQuotes = () => {
 };
 
 beforeEach(() => {
+  localStorage.clear();
+  forgetUnsavedSends();
   vi.clearAllMocks();
   world = {
     owners: [WALLET, CO_SIGNER, THIRD],
@@ -252,6 +284,7 @@ beforeEach(() => {
     logs: [],
     walletNonce: 5,
     walletTxs: [],
+    shown: new Map(),
   };
   vi.mocked(getPublicClient).mockReturnValue({
     readContract: async ({ functionName, address, blockNumber }: Record<string, string>) =>
@@ -268,7 +301,7 @@ beforeEach(() => {
         .filter(({ block }) => block === Number(blockNumber))
         .map(({ nonce, tx }) => ({ from: WALLET, nonce, ...tx })),
     }),
-    getTransaction: async () => ({}),
+    getTransaction: async ({ hash }: { hash: Hex }) => ({ nonce: world.shown.get(hash) }),
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
       const receipt = world.receipts.get(hash);
       if (receipt) return receipt;
@@ -1095,6 +1128,7 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
 
   /** Our send gets no receipt and stays pending at wallet nonce 5. */
   async function pending(id: Id, over = {}) {
+    world.shown.set(h(40), 5);
     world.threshold = 1;
     world.balances[USDC] = 900n;
     sendTransaction.mockResolvedValueOnce(h(40));
@@ -1133,22 +1167,20 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
     const sent = await pending("pay");
     replace();
     const unsure = await continueRun(sent);
-    const hints = await firstTryHints(unsure);
-    expect(hints).toMatchObject({ nonce: 5 });
-    const again = withSendAgain(unsure, hints);
-    if (!again) throw new Error("can't send again");
-    expect((await run(again)).status).toBe("completed");
+    expect((await sendPaymentAgain(unsure)).status).toBe("completed");
     expect(sentNonces()).toEqual([5, 5]);
   });
 
   test("a swap: what is sent again has the same wallet nonce", async () => {
     let state = await pending("swap-1");
     replace();
-    for (let i = 0; i < 3 && state.status !== "completed"; i++) {
+    for (let i = 0; i < 3; i++) {
       expect(moneyPlace(state)).toBeNull();
       state = await continueRun(state);
+      expect(codeOf(state)).toBe("SEND_UNCERTAIN");
       expect(savedIn(state)?.outcome).toBeUndefined();
     }
+    state = await goOn(state);
     expect(state.status).toBe("completed");
     expect(sentNonces()).toEqual([5, 5]);
   });
@@ -1163,6 +1195,18 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
     if (id === "pay") expect(await provenUnpaid(sent)).not.toBeNull();
     expect((await continueRun(replaced)).status).toBe("completed");
     expect(sentNonces()).toEqual([5, 6]);
+  });
+
+  test.each<Id>(["pay", "swap-1"])("%s: but not when no node showed ours: it can have another nonce", async (id) => {
+    const sent = await pending(id);
+    world.shown.clear();
+    updateSends([openSends()[0].id], ({ isNonceSeen: _, ...send }) => send);
+    replace();
+    useWalletNonce({ hash: h(60), to: RECEIVER, input: "0x" });
+    const unsure = await continueRun(sent);
+    expect(codeOf(unsure, id)).toBe(id === "pay" ? "PAYMENT_UNCERTAIN" : "SEND_UNCERTAIN");
+    expect(savedIn(unsure)?.outcome).toBeUndefined();
+    expect(sentNonces()).toEqual([5]);
   });
 
   test.each<Id>(["pay", "swap-1"])("%s: ours was mined and did nothing, so it may go on", async (id) => {
@@ -1248,12 +1292,9 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
     replace();
     world.walletNonce = 6; // and the node has no transaction for it
     const unsure = await continueRun(sent);
-    expect(await firstTryHints(unsure)).toBeUndefined();
-    const again = withSendAgain(unsure, undefined);
-    if (!again) throw new Error("can't send again");
     sendTransaction.mockResolvedValueOnce(h(41));
     vi.mocked(waitForTransactionReceipt).mockRejectedValueOnce(new Error("Timed out while waiting"));
-    const second = await run(again);
+    const second = await sendPaymentAgain(unsure);
     expect(sentNonces()).toEqual([5, 6]);
     expect(savedIn(second)?.outcome).toBeUndefined();
     expect(await provenUnpaid(second)).toBeNull();
@@ -1262,26 +1303,30 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
     expect(sentNonces()).toEqual([5, 6]);
   });
 
-  test("sent again by choice, and that one is proven over: the next Retry goes on", async () => {
+  test("sent again by choice, and that one is proven over: the next one asks about the first again", async () => {
     const sent = await pending("pay");
     replace();
     world.walletNonce = 6; // and the node has no transaction for it
-    const again = withSendAgain(await continueRun(sent), undefined);
-    if (!again) throw new Error("can't send again");
+    const unsure = await continueRun(sent);
     sendTransaction.mockResolvedValueOnce(h(41));
     vi.mocked(waitForTransactionReceipt).mockRejectedValueOnce(new Error("Timed out while waiting"));
-    const second = await run(again);
+    const second = await sendPaymentAgain(unsure);
     useNonce(h(97), h(51), false);
     world.walletNonce = 7;
     world.receipts.set(h(41), { status: "reverted", to: SAFE, transactionHash: h(41), logs: [] });
     const replaced = await continueRun(second);
     expect(codeOf(replaced, "pay")).toBe("SAFE_TX_SUPERSEDED");
-    expect((await continueRun(replaced)).status).toBe("completed");
+    // Nobody can tell yet what became of the first one, so it asks about that once more.
+    const asked = await continueRun(replaced);
+    expect([codeOf(asked, "pay"), sentNonces()]).toEqual(["PAYMENT_UNCERTAIN", [5, 6]]);
+    expect((await sendPaymentAgain(asked)).status).toBe("completed");
     expect(sentNonces()).toEqual([5, 6, 7]);
   });
 
-  test("its number isn't used yet: sent again at the same wallet nonce, as before", async () => {
-    expect((await continueRun(await pending("pay"))).status).toBe("completed");
+  test("its number isn't used yet: once the person chose that, it goes out at the same wallet nonce", async () => {
+    const unsure = await continueRun(await pending("pay"));
+    expect([codeOf(unsure, "pay"), sentNonces()]).toEqual(["PAYMENT_UNCERTAIN", [5]]);
+    expect((await sendPaymentAgain(unsure)).status).toBe("completed");
     expect(sentNonces()).toEqual([5, 5]);
   });
 
@@ -1353,6 +1398,7 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
         useWalletNonce({ hash: h(61), to: SAFE, input: dataOf(index) });
       }
       const timeOut = (hash: Hex) => {
+        world.shown.set(hash, 5);
         sendTransaction.mockResolvedValueOnce(hash);
         vi.mocked(waitForTransactionReceipt).mockRejectedValueOnce(new Error("Timed out while waiting"));
       };
@@ -1371,7 +1417,7 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
       async function both() {
         const sent = await first();
         timeOut(h(41));
-        const second = await continueRun(sent);
+        const second = await lookAndGoOn(sent);
         expect(codeOf(second)).toBe("TIMEOUT");
         expect(sentNonces()).toEqual([5, 5]);
         expect(dataOf(1)).not.toBe(dataOf(0));
@@ -1401,7 +1447,7 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
           land(0, 870n);
           throw new Error("nonce too low: next nonce 6, tx nonce 5");
         });
-        const state = await continueRun(sent);
+        const state = await lookAndGoOn(sent);
         expect(codeOf(state)).toBe("SEND_UNCERTAIN");
         expectSettled(await continueRun(state), 870n);
       });
@@ -1409,7 +1455,7 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
       test("the second one is refused in the wallet, and then the first one wins", async () => {
         const sent = await first();
         sendTransaction.mockRejectedValueOnce(rejection());
-        const state = await continueRun(sent);
+        const state = await lookAndGoOn(sent);
         expect(codeOf(state)).toBe("USER_REJECTED");
         land(0, 870n);
         expectSettled(await continueRun(state), 870n);
@@ -1420,7 +1466,7 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
         useNonce(h(97), h(51), false);
         buildWith({ to: ROUTER, data: "0x0badf00d" });
         timeOut(h(42));
-        const third = await continueRun(state);
+        const third = await lookAndGoOn(state);
         expect(sentNonces()).toEqual([5, 5, 5]);
         land(0, 870n);
         const done = await continueRun(third);
@@ -1473,7 +1519,7 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
         useNonce(h(97), h(51), false);
         buildWith({ to: ROUTER, data: "0x0badf00d" });
         timeOut(h(42));
-        const third = await continueRun(state);
+        const third = await lookAndGoOn(state);
         land(0, 870n);
         expect(codeOf(await continueRun(third))).toBe("SEND_UNCERTAIN");
         expect(sentNonces()).toEqual([5, 5, 5]);
@@ -1487,7 +1533,7 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
     world.reverts = "GS013"; // the first one's calls would fail now
     sendTransaction.mockResolvedValueOnce(h(41));
     vi.mocked(waitForTransactionReceipt).mockRejectedValueOnce(new Error("Timed out while waiting"));
-    const second = await continueRun(sent);
+    const second = await lookAndGoOn(sent);
     expect(sentNonces()).toEqual([5, 5]);
     expect(savedIn(second)).toMatchObject({ safeNonce: 7, replacedTxHashes: [savedIn(sent)?.safeTxHash] });
     useNonce(savedIn(sent)?.safeTxHash as Hex, h(61), true, 870n);
@@ -1507,8 +1553,9 @@ describe("one signature is enough, and the owner sends: a pending send outlives 
     world.reverts = "GS013";
     sendTransaction.mockResolvedValueOnce(h(41));
     vi.mocked(waitForTransactionReceipt).mockRejectedValueOnce(new Error("Timed out while waiting"));
-    const second = await continueRun(sent);
-    expect(signSafeTx).toHaveBeenCalledTimes(1);
+    const second = await lookAndGoOn(sent);
+    // Once for the posted request, which may not go out with the sentinel any more, and once for its replacement.
+    expect(signSafeTx).toHaveBeenCalledTimes(2);
     expect(sentNonces()).toEqual([5, 5]);
     world.reverts = undefined;
     replace();

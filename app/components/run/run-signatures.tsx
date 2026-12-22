@@ -14,7 +14,7 @@ import { runScope } from "~/lib/run-scope";
 import { readSafeInfo } from "~/lib/safe";
 import { roundsLeft, type SignatureNeed } from "~/lib/safe-rounds";
 import { isOver, type SafeRequest, type SafeWait, waitLabel, waitTitle } from "~/lib/safe-wait";
-import { mayOutliveNumber } from "~/lib/send-attempt";
+import { mayOutliveNumber } from "~/lib/settle-proposal";
 import { getChainName } from "~/lib/tokens";
 import { type ConsolidationState, ERROR_CODES, type TransactionStep } from "~/lib/types";
 import { cn, formatAddress } from "~/lib/utils";
@@ -217,7 +217,7 @@ function noteOf(state: ConsolidationState, { step, execution, record }: SafeRequ
     case "replaced":
       return `Another transaction used its number, so this one can't be executed any more. ${step.exactAmount === undefined ? "" : `${CHECK_PAID_ELSEWHERE} `}Ask again makes a new request, which the owners have to sign.`;
     case "unsure":
-      if (mayOutliveNumber(step, record)) {
+      if (mayOutliveNumber(step, record, state)) {
         return "The Safe used its number, but what your wallet sent for it may still go through. Check the history of this Safe first. Continue looks again.";
       }
       return "The Safe used its number, but we can't read for what. Check the history of this Safe first. Continue looks again.";
@@ -423,7 +423,7 @@ export function RunSignatures({
           <p>
             Skip and continue leaves this step out, and every step that needs it.
             {wait.kind === "unsure" &&
-              mayOutliveNumber(request.step, request.record) &&
+              mayOutliveNumber(request.step, request.record, state) &&
               " What your wallet sent may still go through, also after you skip this step."}
           </p>
         )}

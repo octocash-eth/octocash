@@ -6,6 +6,16 @@ import type { ConsolidationState, StepResult, TokenAmount, TransactionStep } fro
 // Mock dependencies BEFORE imports
 // Keep `deriveSwapOutputAmount` real so the verify-before-retry reconcile path
 // computes the actual fallback amount instead of an auto-mock undefined.
+vi.mock("./finality", async (importOriginal) => {
+  const { getPublicClient } = await import("./public-client");
+  return {
+    ...(await importOriginal<typeof import("./finality")>()),
+    // Here every block counts for good. finality.test.ts and the random test look at the ones that don't.
+    finalBlock: vi.fn(async (chainId: number) => getPublicClient(chainId).getBlockNumber?.() ?? 0n),
+    assertBlockFinal: vi.fn(),
+    assertNonceFinal: vi.fn(),
+  };
+});
 vi.mock("./delora", async () => {
   const actual = await vi.importActual<typeof import("./delora")>("./delora");
   return {
@@ -73,6 +83,9 @@ import {
 } from "./omnibridge";
 import { getPublicClient } from "./public-client";
 import { prepareSendCalls } from "./send-calls";
+
+// What a run sent is remembered after it is done, and another test uses the same tokens.
+beforeEach(() => localStorage.clear());
 
 describe("executeConsolidationPlan", () => {
   const USDC_ADDRESS = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;

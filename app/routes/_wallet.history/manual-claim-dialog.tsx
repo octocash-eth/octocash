@@ -15,6 +15,9 @@ import { Input } from "~/components/ui/input";
 import { blockExplorers, supportedChains } from "~/data/supported-chains";
 import { useCCTPClaim } from "~/hooks/use-cctp-claim";
 import { useOmnibridgeClaim } from "~/hooks/use-omnibridge-claim";
+import { answerTo, createTransactionError, isQuestion } from "~/lib/errors";
+import type { GoOnAnyway } from "~/lib/open-sends";
+import type { TransactionError } from "~/lib/types";
 
 // This maps the explorer URL (both Etherscan and Blockscout) to the chain ID.
 const explorerUrls: Array<[string, number]> = [
@@ -49,6 +52,8 @@ export function ManualClaimDialog({
   };
   const [txUrl, setTxUrl] = useState("");
   const [submitError, setSubmitError] = useState<string | null>(null);
+  /** Something sent before stands in the way, and only the person can say whether the claim may go on. */
+  const [question, setQuestion] = useState<TransactionError | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const { claim } = useCCTPClaim();
   const { claim: claimOmnibridge } = useOmnibridgeClaim();
@@ -78,9 +83,9 @@ export function ManualClaimDialog({
     }
   }
 
-  async function handleManualClaimSubmit(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
+  async function submitClaim(answer?: GoOnAnyway) {
     setSubmitError(null);
+    setQuestion(null);
     if (!isLikelyTxUrl(txUrl)) {
       setSubmitError("Please provide a valid Etherscan or Blockscout transaction URL.");
       return;
@@ -102,8 +107,8 @@ export function ManualClaimDialog({
       // else is a CCTP burn claimed via Circle attestations.
       const claimTx =
         chainId === gnosis.id
-          ? (await claimOmnibridge(tx, controller.signal)).claimTx
-          : (await claim(tx, chainId, controller.signal)).mintTx;
+          ? (await claimOmnibridge(tx, controller.signal, answer)).claimTx
+          : (await claim(tx, chainId, controller.signal, answer)).mintTx;
 
       if (!claimTx) {
         setSubmitError("USDC was already claimed.");
@@ -115,7 +120,9 @@ export function ManualClaimDialog({
       // User cancellations come back as AbortError / DOMException("AbortError").
       // Stay silent — the dialog is already closing and the cancel was intentional.
       if (controller.signal.aborted || isAbortError(err)) return;
-      setSubmitError((err as Error)?.message || "Failed to submit manual claim.");
+      const error = createTransactionError(err);
+      if (isQuestion(error)) setQuestion(error);
+      else setSubmitError((err as Error)?.message || "Failed to submit manual claim.");
     } finally {
       if (abortControllerRef.current === controller) abortControllerRef.current = null;
       setIsSubmitting(false);
@@ -125,7 +132,10 @@ export function ManualClaimDialog({
   function handleOpenChange(next: boolean) {
     // Any close path (Cancel, X button, Escape, click-outside) must stop the
     // in-flight poll. Open transitions don't need to touch the controller.
-    if (!next) abortInFlightClaim();
+    if (!next) {
+      abortInFlightClaim();
+      setQuestion(null);
+    }
     setOpen(next);
   }
 
@@ -133,7 +143,13 @@ export function ManualClaimDialog({
     <Dialog open={isOpen} onOpenChange={handleOpenChange}>
       {children ? <DialogTrigger asChild>{children}</DialogTrigger> : null}
       <DialogContent className="sm:max-w-[480px]">
-        <form onSubmit={handleManualClaimSubmit} className="grid gap-4">
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submitClaim();
+          }}
+          className="grid gap-4"
+        >
           <DialogHeader>
             <DialogTitle>Manual Claim</DialogTitle>
             <DialogDescription>
@@ -148,12 +164,36 @@ export function ManualClaimDialog({
               id={txUrlId}
               placeholder="https://etherscan.io/tx/0x…"
               value={txUrl}
-              onChange={(e) => setTxUrl(e.target.value)}
+              onChange={(e) => {
+                setTxUrl(e.target.value);
+                setQuestion(null);
+              }}
               required
               autoFocus
             />
             {submitError ? <p className="text-xs text-red-600">{submitError}</p> : null}
           </div>
+          {question && (
+            <div role="alert" className="grid gap-2 text-sm">
+              <p className="font-semibold">{question.title}</p>
+              <p>{question.message.replaceAll("this run", "this claim")}</p>
+              <div className="flex flex-wrap gap-3 max-sm:flex-col">
+                <Button type="button" variant="outline" onClick={() => void submitClaim(answerTo(question))}>
+                  Continue anyway
+                </Button>
+                {question.areUntraceable && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => void submitClaim(answerTo(question, true))}
+                    className="max-sm:h-auto max-sm:whitespace-normal"
+                  >
+                    It isn't in my wallet, don't ask again
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
           <DialogFooter>
             <DialogClose asChild>
               <Button type="button" variant="outline" onClick={abortInFlightClaim}>
@@ -161,7 +201,7 @@ export function ManualClaimDialog({
               </Button>
             </DialogClose>
             <Button type="submit" disabled={isSubmitting}>
-              {isSubmitting ? "Claiming…" : "Claim"}
+              {isSubmitting ? "Claiming…" : question ? "Check again" : "Claim"}
             </Button>
           </DialogFooter>
         </form>

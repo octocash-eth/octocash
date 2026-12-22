@@ -89,6 +89,7 @@ function makeSearchable(entry: HistoryEntry): Searchable {
     hashes.push(
       ...(step.attempt?.sent ?? []).map(({ hash }) => hash),
       ...(step.attempt?.earlier ?? []).map(({ hash }) => hash),
+      ...(step.earlierTries ?? []).flatMap((one) => one.hashes),
     );
   }
   for (const attempt of state.payment?.earlierTries ?? []) hashes.push(...attempt.hashes);

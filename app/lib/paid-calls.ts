@@ -27,7 +27,7 @@ export function callKeys(calls: Call[], inputs: TokenAmount[] = []): string[] {
 }
 
 /** Anything but an approval. Approving twice is harmless, so approvals are never skipped. */
-const pays = (key: string): boolean => key.split(":")[1] !== APPROVE_SELECTOR;
+export const pays = (key: string): boolean => key.split(":")[1] !== APPROVE_SELECTOR;
 
 /**
  * Index of the first call to send after the calls in `sent` went through, or

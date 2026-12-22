@@ -292,13 +292,15 @@ describe("what a word can mean", () => {
               sent: [{ hash: "0xsentone", isFinalCall: true }],
               earlier: [{ hash: "0xearlierone", isFinalCall: false }],
             },
+            earlierTries: [{ at: 1, hashes: ["0xasideone"], sameNonce: false }],
           },
           second,
         ],
         payment: { recipient: EXTERNAL, amount: 1n, earlierTries: [{ at: 1, hashes: ["0xtryone"], sameNonce: true }] },
       },
     };
-    for (const hash of ["0xsentone", "0xearlierone", "0xtryone"]) expect(found([e], hash)).toEqual(["tries"]);
+    for (const hash of ["0xsentone", "0xearlierone", "0xasideone", "0xtryone"])
+      expect(found([e], hash)).toEqual(["tries"]);
   });
 });
 

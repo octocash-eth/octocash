@@ -3,7 +3,7 @@ import { getErrorMessage } from "./errors";
 import { checkedRecord, warnLeftOut } from "./history-record";
 import { gatheredAmount, paymentNeed, paymentStep } from "./payment";
 import { missingText, paymentMayBeOut } from "./payment-topup";
-import { type Received, type RunOutcome, runOutcome } from "./run-outcome";
+import { type Received, type RunOutcome, runOutcome, type StepOutcome, undoneOf } from "./run-outcome";
 import { holderWord } from "./run-scope";
 import { currentPhase, type RunTotals, runTotals, tokenText } from "./run-totals";
 import { type SafeWait, safeRequestOf, waitTitle } from "./safe-wait";
@@ -126,11 +126,17 @@ function stepName(step: TransactionStep): string {
   }
 }
 
-function statusOf(state: ConsolidationState, isRunning: boolean, fate: string | undefined): HistoryStatus {
+function statusOf(
+  state: ConsolidationState,
+  isRunning: boolean,
+  fate: string | undefined,
+  undone: StepOutcome["undone"],
+): HistoryStatus {
   if (state.status === "executing" && isRunning) return "running";
   // Whatever was skipped on the way: they got the exact amount, and nobody may pay it again.
   if (fate === "done") return "completed";
   if (state.status !== "completed" && state.status !== "partial") return "paused";
+  if (fate === undefined && undone) return undone === "open" ? "unsure" : "partial";
   // A payment that ended says what became of it.
   if (fate === undefined) return state.status;
   return fate === "unsure" ? "unsure" : "not-sent";
@@ -205,7 +211,7 @@ function notMovedLine(
 function statusLineOf(
   state: ConsolidationState,
   status: HistoryStatus,
-  leftovers: RunOutcome["leftovers"],
+  outcome: RunOutcome,
   pay: TransactionStep | undefined,
   wait: SafeWait | null,
 ): string | null {
@@ -214,6 +220,12 @@ function statusLineOf(
     const title = waitTitle(wait);
     return `${stepName(request.step)}: ${title[0].toLowerCase()}${title.slice(1)}.`;
   }
+  const undone = undoneOf(outcome);
+  if (undone && status !== "running") {
+    const end = undone.undone === "open" ? "It may still go through" : "Another transaction took its place";
+    return `${stepName(undone.step)}: the network undid it. ${end}.`;
+  }
+  const { leftovers } = outcome;
   const stopped = state.plan.find((step) => step.status === "failed");
   switch (status) {
     case "completed":
@@ -223,6 +235,7 @@ function statusLineOf(
     case "running":
       return `${currentPhase(state)}.`;
     case "not-sent": {
+      if (state.payment?.paidBefore) return "This run didn't pay them: the same payment had already arrived.";
       if (state.payment?.placeUnknown) return "This request sent nothing.";
       const error = pay && errorOf(state, pay);
       if (!error) return "The payment wasn't sent.";
@@ -262,6 +275,7 @@ function hasTried(state: ConsolidationState): boolean {
       (step) =>
         step.status !== "pending" ||
         step.attempt !== undefined ||
+        step.earlierTries !== undefined ||
         step.transactionHash !== undefined ||
         step.retryHints !== undefined,
     )
@@ -314,7 +328,8 @@ export function toHistoryEntry(
 
     const fate = outcome.payment?.fate;
     const isOver = state.status === "completed" || state.status === "partial" || fate === "done";
-    const savedStatus = statusOf(state, isRunning, fate);
+    const undone = undoneOf(outcome);
+    const savedStatus = statusOf(state, isRunning, fate, undone?.undone);
     const request = savedStatus === "paused" ? safeRequestOf(state) : null;
     const wait = !request ? null : ctx.waits ? (ctx.waits.get(state.id) ?? null) : ({ kind: "checking" } as const);
     const status = wait ? waitStatus(wait) : savedStatus;
@@ -345,7 +360,7 @@ export function toHistoryEntry(
       status,
       needsAttention: savedStatus === "paused",
       wait,
-      statusLine: statusLineOf(state, status, outcome.leftovers, pay, wait),
+      statusLine: statusLineOf(state, status, outcome, pay, wait),
       sources,
       result,
       resultIsActual: isOver,

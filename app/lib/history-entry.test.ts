@@ -146,6 +146,16 @@ describe("status", () => {
     expect(entry.statusLine).toBe("We can't tell if this payment was sent.");
   });
 
+  test("a payment that had arrived already: this run didn't pay them, whatever else it sent", () => {
+    const hash = `0x${"ab".repeat(32)}` as const;
+    const paidBefore = [{ id: "a", hash, chainId: 1, from: EXTERNAL, isLanded: true }];
+    const ended = { recipient: EXTERNAL, amount: 500_000_000n, outcome: "not-sent" as const, paidBefore };
+    const entry = entryOf(
+      payment([paySwap({ status: "success" }), pay({ status: "skipped" })], { status: "partial", payment: ended }),
+    );
+    expect(entry.statusLine).toBe("This run didn't pay them: the same payment had already arrived.");
+  });
+
   test("a finished payment that paid is completed", () => {
     const entry = entryOf(
       payment([paySwap({ status: "success" }), pay({ status: "success" })], {
@@ -425,6 +435,7 @@ describe("statusLine", () => {
     expect(ready({ status: "skipped" })).toBe(said);
     expect(ready({ attempt: { startedAt: 1, sent: [] } })).toBe(said);
     expect(ready({ transactionHash: "0xabc" })).toBe(said);
+    expect(ready({ earlierTries: [{ at: 1, hashes: [], sameNonce: false }] })).toBe(said);
     expect(ready({ retryHints: { nonce: 1, maxFeePerGas: 1n } })).toBe(said);
     expect(ready({}, { results: { swap: { stepId: "swap", status: "failed", chainId: BASE } } })).toBe(said);
     const tried = payment([paySwap({ status: "success" }), pay()], {
@@ -702,6 +713,7 @@ describe("damaged fields", () => {
     ["a result without its amount", savedRun(), (r) => delete Object.values<Loose>(r.results)[0].actualOutput.amount],
     ["updatedAt is NaN", savedRun(), (r) => (r.updatedAt = Number.NaN)],
     ["updatedAt isn't a date", savedRun(), (r) => (r.updatedAt = 1e20)],
+    ["a step's earlier tries without hashes", savedRun(), (r) => (burn(r).earlierTries = [{ at: 1 }])],
     ["earlier tries without hashes", paymentRecord(), (r) => (r.payment.earlierTries = [{ at: 1 }])],
     ["a done payment without its amount", paymentRecord(), (r) => delete r.payment.amount],
     ["an unsent payment without its amount", paymentRecord("not-sent"), (r) => delete r.payment.amount],
@@ -718,7 +730,14 @@ describe("damaged fields", () => {
     [
       "a step's hash, error and attempt",
       savedRun(),
-      (r) => Object.assign(burn(r), { transactionHash: null, error: null, attempt: null, retryHints: null }),
+      (r) =>
+        Object.assign(burn(r), {
+          transactionHash: null,
+          error: null,
+          attempt: null,
+          retryHints: null,
+          earlierTries: null,
+        }),
     ],
     [
       "a token's name and provenance",

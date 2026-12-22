@@ -126,22 +126,24 @@ function signatureMark(state: ConsolidationState, index: number): string | null 
 }
 
 function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrapsLink }: StepRowProps) {
-  const { step, mayBeSent, hash } = outcome;
+  const { step, mayBeSent, hash, undone } = outcome;
   const isInterrupted = isStopped && step.status === "executing";
   const isBusy = step.status === "executing" && !isStopped;
-  const isDone = step.status === "success";
+  const isDone = step.status === "success" && !undone;
   const tense: StepTense = isDone ? "did" : isBusy ? "doing" : "will";
   const { what, where } = stepWords(outcome, tense);
   const held = wait && (step.status === "failed" || isInterrupted) ? heldStatus(wait) : null;
   const status = held
     ? held
-    : mayBeSent
-      ? UNSURE
-      : isInterrupted
-        ? INTERRUPTED
-        : step.status === "pending"
-          ? undefined
-          : STATUS[step.status];
+    : undone
+      ? { ...UNSURE, label: "Undone by the network" }
+      : mayBeSent
+        ? UNSURE
+        : isInterrupted
+          ? INTERRUPTED
+          : step.status === "pending"
+            ? undefined
+            : STATUS[step.status];
   const explorer = supportedChains.find(({ id }) => id === step.chainId)?.explorerUrl;
   const txUrl = hash && explorer ? `${explorer}/tx/${hash}` : undefined;
   const isLinkBelow = wrapsLink && txUrl !== undefined;
@@ -187,13 +189,19 @@ function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrap
         {mayBeSent && step.status === "skipped" && (
           <p className="text-[13px] text-muted-foreground">Skipped. We can't tell if this was sent.</p>
         )}
+        {undone && (
+          <p className="text-[13px] text-muted-foreground">
+            The network undid this.{" "}
+            {undone === "open" ? "It may still go through." : "Another transaction took its place."}
+          </p>
+        )}
         {mark && step.status === "pending" && (
           <p className="flex items-center gap-1 text-xs leading-[18px] text-muted-foreground">
             <PencilLine aria-hidden className="size-3 shrink-0" />
             {mark}
           </p>
         )}
-        {isBusy && progress && <StageLine progress={progress} />}
+        {!isStopped && progress && <StageLine progress={progress} />}
         {!held && (isBusy || isInterrupted || step.status === "failed") && <SafeQueueLink step={step} />}
       </div>
 
