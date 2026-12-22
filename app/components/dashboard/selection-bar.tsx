@@ -12,8 +12,8 @@ interface BottomBarProps {
 }
 
 /**
- * A bar at the bottom of the screen on mobile. The support button finds it by its `data-slot` and stays above it, so
- * its height must not change: 125 px.
+ * A bar at the bottom of the screen on mobile. The support button finds it by its `data-slot` and sits in it, to the right
+ * of the action. The run bar stays above it, so its height must not change: 125 px.
  */
 export function BottomBar({ label, children, action }: BottomBarProps) {
   return (
@@ -23,7 +23,8 @@ export function BottomBar({ label, children, action }: BottomBarProps) {
       className="fixed inset-x-0 bottom-0 z-40 border-t border-border bg-card px-4 pt-2.5 pb-[18px] shadow-[0_-6px_16px_rgba(40,4,61,0.06)]"
     >
       <div className="mb-1 flex h-11 items-center gap-2.5">{children}</div>
-      {action}
+      {/* 48 px for the support button and 12 px between them. */}
+      <div className="pr-[60px]">{action}</div>
     </section>
   );
 }

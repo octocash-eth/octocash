@@ -62,13 +62,14 @@ export function BreakdownPie({ by, slices }: BreakdownPieProps) {
           const start = end;
           end += slice.share;
           return canHighlight ? (
-            // The stroke in the card's color leaves a gap of 2 px between two slices.
+            // The stroke in the card's color leaves a gap of 2 px between two slices, at any size of the ring.
             <path
               key={slice.key}
               data-slot="pie-slice"
               d={arcPath(start, end)}
               fill={slice.color}
               strokeWidth={2}
+              vectorEffect="non-scaling-stroke"
               strokeLinejoin="round"
               className="stroke-card"
               {...hoverProps(slice.key)}
@@ -114,9 +115,11 @@ export function BreakdownPie({ by, slices }: BreakdownPieProps) {
 /** One pie's place in the breakdown; `children` are the ring and its list, or their placeholders. */
 export function PieSection({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="min-w-0 flex-[1_1_290px] border-t border-border/60 py-3.5">
+    <section className="min-w-0 border-t border-border/60 py-3.5">
       <h3 className="mb-2 text-sm font-semibold">{title}</h3>
-      <div className="flex items-center gap-3">{children}</div>
+      <div data-slot="pie" className="flex items-center gap-3">
+        {children}
+      </div>
     </section>
   );
 }

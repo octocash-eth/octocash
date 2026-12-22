@@ -1,20 +1,23 @@
 import * as React from "react";
+import { useMovingRows } from "~/hooks/use-moving-rows";
 import type { TokenAmount } from "~/lib/types";
 import type { UsdOf } from "./columns";
-import type { WalletTable } from "./features";
+import type { WalletRow } from "./features";
 import { TokenRowCard, TokenRowCardSkeleton } from "./token-row-card";
 
 const INITIAL_VISIBLE = 10;
 const VISIBLE_INCREMENT = 10;
-const SKELETON_KEYS = ["a", "b", "c", "d", "e"];
 
 interface TokenListProps {
-  table: WalletTable;
+  /** The selected tokens. They are together, a little apart from the others. */
+  ticked: readonly WalletRow[];
+  /** All the others. More of them appear while scrolling. */
+  others: readonly WalletRow[];
+  /** Changes when the user changes what is listed or its order. */
+  listKey: string;
   usdOf: UsdOf;
   isPricePending: (token: TokenAmount) => boolean;
   canSelectMore: boolean;
-  /** Reveals more cards while scrolling instead of showing the table's current page. */
-  endless: boolean;
   isSafe: boolean;
   /** Extra content of a card, such as the amount field of a selected token. */
   renderField?: (token: TokenAmount) => React.ReactNode;
@@ -22,13 +25,14 @@ interface TokenListProps {
   isInvalid?: (token: TokenAmount) => boolean;
 }
 
-/** The cards of the table's current page, or of an endless list on mobile. */
+/** The cards of the ticked tokens, and below them an endless list of the others. */
 export function TokenList({
-  table,
+  ticked,
+  others,
+  listKey,
   usdOf,
   isPricePending,
   canSelectMore,
-  endless,
   isSafe,
   renderField,
   isInvalid,
@@ -36,17 +40,21 @@ export function TokenList({
   const [visibleCount, setVisibleCount] = React.useState(INITIAL_VISIBLE);
   const sentinelRef = React.useRef<HTMLDivElement | null>(null);
 
-  // Start at the top again when the user changes what is listed or its order. New prices and refreshed balances
-  // also change the rows, but must not collapse the list.
-  const { columnFilters, sorting } = table.state;
-  const listKey = JSON.stringify([columnFilters, sorting]);
+  // Start at the top again with another `listKey`. New prices and refreshed balances also change the rows, but must not
+  // collapse the list.
   React.useEffect(() => {
     setVisibleCount(INITIAL_VISIBLE);
   }, [listKey]);
 
-  const allRows = table.getSortedRowModel().rows;
-  const rows = endless ? allRows.slice(0, visibleCount) : table.getRowModel().rows;
-  const hasMore = endless && visibleCount < allRows.length;
+  const rows = [...ticked, ...others.slice(0, visibleCount)];
+  const listRef = useMovingRows<HTMLDivElement>(
+    rows.map((row) => row.id),
+    ticked
+      .map((row) => row.id)
+      .sort()
+      .join(),
+  );
+  const hasMore = visibleCount < others.length;
 
   // `visibleCount` re-observes after each step, so a sentinel that is still in view reveals the next cards too.
   React.useEffect(() => {
@@ -66,7 +74,11 @@ export function TokenList({
   }, [hasMore, visibleCount]);
 
   return (
-    <div className="flex flex-col gap-2.5 md:gap-2">
+    // The browser would otherwise scroll along with the cards that make room for a ticked one.
+    <div
+      ref={listRef}
+      className="isolate flex flex-col gap-2.5 [overflow-anchor:none] md:gap-2 [&>[data-state=selected]+[data-slot=token-card]:not([data-state=selected])]:mt-3"
+    >
       {rows.map((row) => (
         <TokenRowCard
           key={row.id}
@@ -88,8 +100,8 @@ export function TokenList({
 export function TokenListSkeleton() {
   return (
     <div role="status" aria-label="Loading tokens" className="flex flex-col gap-2.5 md:gap-2">
-      {SKELETON_KEYS.map((key) => (
-        <TokenRowCardSkeleton key={key} />
+      {Array.from({ length: INITIAL_VISIBLE }, (_, index) => (
+        <TokenRowCardSkeleton key={index} index={index} />
       ))}
     </div>
   );

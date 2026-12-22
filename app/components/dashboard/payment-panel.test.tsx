@@ -263,8 +263,13 @@ const recipient = () => screen.getByRole("textbox", { name: "Recipient address" 
 const amount = () => screen.getByRole<HTMLInputElement>("textbox", { name: "Amount they receive" });
 
 /** Recipient and amount, then out of the field, as a person would. */
+/** Pays USDC on Base. */
 async function pay(user: ReturnType<typeof userEvent.setup>, to: string, value: string) {
   await user.click(mode("Send exact amount"));
+  // With the keyboard: jsdom lacks what the menu needs to open with a pointer.
+  act(() => screen.getByRole("combobox", { name: "Chain" }).focus());
+  await user.keyboard("{Enter}");
+  await user.click(await screen.findByRole("option", { name: /Base$/ }));
   await user.type(recipient(), to);
   await user.tab();
   await user.type(amount(), value);
@@ -362,6 +367,27 @@ test("Adjust shows a slider per token; ticking a card adds it", async () => {
   expect(select("USDC")).toBeChecked();
 });
 
+test("the cards that a payment uses are in the order in which they were added", async () => {
+  hold("USDC", { amount: 1000, chainId: POLYGON, address: USDC[POLYGON] });
+  hold("USDT", { amount: 1000, chainId: 10 });
+  hold("DAI", { amount: 1000, chainId: POLYGON });
+  const { user } = await renderLoaded();
+  await pay(user, R, "1500");
+  await screen.findByText("Picked for you");
+  const used = () =>
+    Array.from(
+      document.querySelectorAll("[data-slot=token-card][data-state=selected] [data-slot=token-symbol]"),
+      (symbol) => symbol.textContent,
+    );
+  const [first, second] = used();
+  expect(used()).toHaveLength(2);
+  // The pick itself starts with the amounts that the person set.
+  await user.click(button("Adjust"));
+  act(() => screen.getByRole("slider", { name: new RegExp(`^Amount of ${second} on`) }).focus());
+  await user.keyboard("{ArrowLeft}");
+  expect(used().slice(0, 2)).toEqual([first, second]);
+});
+
 test("Review reads the fees again before it builds the request", async () => {
   hold("ETH", { amount: 0.5, chainId: ARBITRUM, address: zeroAddress, price: 2000 });
   hold("USDC", { amount: 5000, chainId: ETHEREUM, address: USDC[ETHEREUM] });
@@ -429,12 +455,4 @@ test("a recipient error is said once, at the field", async () => {
   await pay(user, zeroAddress, "100");
   expect(screen.getAllByText("This is the zero address. Anything sent there is lost.")).toHaveLength(1);
   expect(button("Review")).toBeDisabled();
-});
-
-test("Select page is only there to consolidate", async () => {
-  hold("USDC", { amount: 1000, chainId: POLYGON, address: USDC[POLYGON] });
-  const { user } = await renderLoaded();
-  expect(screen.getByRole("checkbox", { name: "Select page" })).toBeInTheDocument();
-  await user.click(mode("Send exact amount"));
-  expect(screen.queryByRole("checkbox", { name: "Select page" })).not.toBeInTheDocument();
 });

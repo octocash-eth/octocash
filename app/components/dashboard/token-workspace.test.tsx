@@ -448,7 +448,9 @@ describe("when Delora fails", () => {
     for (let i = 0; i < 60; i++) hold(`T${i}`);
     priceAnswer = (pairs) => (pairs.length < 50 ? "hangs" : "ok");
     renderTable();
-    await act(() => vi.advanceTimersByTimeAsync(14_000));
+    // React renders at the end of `act`, and only then are the prices asked for.
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    await act(() => vi.advanceTimersByTimeAsync(13_900));
     expect(priceRequests.map((pairs) => pairs.length)).toEqual([50, 10]);
     expect(total()).toBe("Loading total balance");
 
@@ -544,13 +546,27 @@ describe("filters, focus and announcements", () => {
     expect(screen.getByText("No tokens selected")).toBe(region);
   });
 
+  test.each(["desktop", "mobile"] as const)(
+    "on %s, the mode switch is one element for both modes",
+    async (viewport) => {
+      setViewport(viewport);
+      hold("DAI");
+      const { user } = await renderLoaded();
+      const payment = button("Send exact amount");
+
+      await user.click(payment);
+      expect(screen.getByRole("textbox", { name: "Amount they receive" })).toBeInTheDocument();
+      // Or it couldn't move from one side to the other, and the focus would be lost.
+      expect(button("Send exact amount")).toBe(payment);
+      expect(payment).toHaveFocus();
+    },
+  );
+
   test("announces that the limit of 50 is reached", async () => {
     for (let i = 0; i < 51; i++) hold(`T${i}`);
-    const { user } = await renderLoaded();
-    for (let page = 1; page <= 5; page++) {
-      await user.click(screen.getByRole("checkbox", { name: "Select page" }));
-      if (page < 5) await user.click(button("Go to next page"));
-    }
+    await renderLoaded();
+    // Ticked cards go above the page, and the page fills up again.
+    for (let i = 0; i < 50; i++) fireEvent.click(screen.getAllByRole("checkbox", { name: /^Select / })[i]);
     expect(announced()).toEqual(["50 tokens selected (maximum)"]);
   }, 20_000);
 });

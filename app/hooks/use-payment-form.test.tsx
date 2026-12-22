@@ -146,11 +146,14 @@ function renderForm(
     accounts,
     safeChecks,
     scope = ACCOUNTS,
+    chainId = BASE,
   }: {
     connected?: Address[];
     accounts?: AccountsMap;
     safeChecks?: ReadonlyMap<string, SafeCheck>;
     scope?: RunScope;
+    /** The chain that is chosen; null leaves the form as it starts. */
+    chainId?: number | null;
   } = {},
 ) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -162,6 +165,7 @@ function renderForm(
     </QueryClientProvider>
   );
   const view = render(ui(tokens));
+  if (chainId !== null) set({ chainId });
   return { rerender: (list: TokenAmount[] = tokens) => view.rerender(ui(list)) };
 }
 const set = (patch: Partial<PaymentFields>) => act(() => form.set(patch));
@@ -195,6 +199,11 @@ afterEach(() => {
 });
 
 describe("the fields", () => {
+  test("it starts with USDC on Ethereum", () => {
+    renderForm([usdc(BASE, "1000")], { chainId: null });
+    expect(form.fields).toMatchObject({ chainId: MAINNET, token: { address: USDC[MAINNET], symbol: "USDC" } });
+  });
+
   test.each<[string, Partial<PaymentFields>, (f: PaymentForm) => string | null | undefined, string]>([
     [
       "zero address",
@@ -544,9 +553,10 @@ describe("from a Safe", () => {
 
   test("it starts on a network of the Safe, and can't send on another one", () => {
     const held = usdc(POLYGON, "2000", SAFE);
-    renderForm([held], { scope: IN_SAFE, accounts: mapOf(safeOn(SAFE, [MAINNET, POLYGON], 2, [BASE])) });
+    const accounts = mapOf(safeOn(SAFE, [POLYGON, ARBITRUM], 2, [BASE]));
+    renderForm([held], { scope: IN_SAFE, accounts, chainId: null });
     expect(form.fields.chainId).toBe(POLYGON);
-    expect([...form.chainIds].sort((a, b) => a - b)).toEqual([MAINNET, POLYGON]);
+    expect([...form.chainIds].sort((a, b) => a - b)).toEqual([POLYGON, ARBITRUM]);
     set({ recipient: R, chainId: BASE });
     set({ amount: "100" });
     expect(form.request).toBeNull();

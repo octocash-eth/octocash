@@ -216,7 +216,7 @@ function SafeRow({ row, isTicked, onChange, isLookalike, balance, removing }: Sa
         htmlFor={id}
         className={cn(
           "flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors",
-          isTicked ? "border-primary bg-primary/8" : "border-border bg-card hover:border-ring",
+          isTicked ? "border-primary bg-card-selected" : "border-border bg-card hover:border-ring",
         )}
       >
         <Checkbox

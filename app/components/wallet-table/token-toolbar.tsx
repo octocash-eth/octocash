@@ -1,5 +1,13 @@
-import { ArrowUpDown, ChevronDown } from "lucide-react";
-import { Button } from "../ui/button";
+import {
+  ArrowDownWideNarrow,
+  ArrowUpDown,
+  ArrowUpNarrowWide,
+  Coins,
+  Link,
+  type LucideIcon,
+  Wallet,
+} from "lucide-react";
+import { cn } from "~/lib/utils";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -11,6 +19,7 @@ import { ORDER_LABELS, type TokenOrder } from "./columns";
 import type { WalletTable } from "./features";
 import { Chip, ChipGroup, FiltersPanel } from "./filters-panel";
 import { SearchField } from "./search-field";
+import { Toolbar, ToolbarButton } from "./toolbar";
 import {
   clearFilters,
   selectedValues,
@@ -20,7 +29,26 @@ import {
   WalletTableFilters,
 } from "./wallet-table-filters";
 
-const ORDERS = Object.entries(ORDER_LABELS) as [TokenOrder, string][];
+const ORDERS = Object.keys(ORDER_LABELS) as TokenOrder[];
+
+/** Tokens, chains and wallets have the icons of their filters. */
+const ORDER_ICONS: Record<TokenOrder, { Icon: LucideIcon; className: string }> = {
+  "value-desc": { Icon: ArrowDownWideNarrow, className: "text-green-700 dark:text-green-400" },
+  "value-asc": { Icon: ArrowUpNarrowWide, className: "text-orange-700 dark:text-orange-400" },
+  symbol: { Icon: Coins, className: "text-amber-500 dark:text-amber-300" },
+  chain: { Icon: Link, className: "text-blue-700 dark:text-blue-400" },
+  wallet: { Icon: Wallet, className: "text-purple-500 dark:text-purple-300" },
+};
+
+function OrderLabel({ order }: { order: TokenOrder }) {
+  const { Icon, className } = ORDER_ICONS[order];
+  return (
+    <span className="flex items-center gap-2">
+      <Icon aria-hidden className={cn("size-4 shrink-0", className)} />
+      {ORDER_LABELS[order]}
+    </span>
+  );
+}
 
 interface TokenToolbarProps {
   table: WalletTable;
@@ -36,7 +64,7 @@ interface TokenToolbarProps {
 export function TokenToolbar({ isMobile, ...props }: TokenToolbarProps) {
   const query = String(props.table.state.columnFilters.find((filter) => filter.id === "search")?.value ?? "");
   return (
-    <div className="flex items-center gap-2 md:flex-wrap">
+    <Toolbar>
       <SearchField
         label="Search tokens"
         placeholder={isMobile ? "Search tokens" : "Search token, chain or address"}
@@ -51,11 +79,11 @@ export function TokenToolbar({ isMobile, ...props }: TokenToolbarProps) {
           <OrderDropdown order={props.order} onOrderChange={props.onOrderChange} isSafe={props.isSafe} />
         </>
       )}
-    </div>
+    </Toolbar>
   );
 }
 
-const ordersFor = (isSafe: boolean) => ORDERS.filter(([order]) => !isSafe || order !== "wallet");
+const ordersFor = (isSafe: boolean) => ORDERS.filter((order) => !isSafe || order !== "wallet");
 
 function OrderDropdown({
   order,
@@ -65,17 +93,13 @@ function OrderDropdown({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="lg" aria-label={`Order by: ${ORDER_LABELS[order]}`}>
-          <ArrowUpDown />
-          Order by
-          <ChevronDown />
-        </Button>
+        <ToolbarButton icon={ArrowUpDown} label="Order by" aria-label={`Order by: ${ORDER_LABELS[order]}`} />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-48">
+      <DropdownMenuContent align="end" updatePositionStrategy="always" className="w-48">
         <DropdownMenuRadioGroup value={order} onValueChange={(value) => onOrderChange(value as TokenOrder)}>
-          {ordersFor(isSafe).map(([value, label]) => (
+          {ordersFor(isSafe).map((value) => (
             <DropdownMenuRadioItem key={value} value={value}>
-              {label}
+              <OrderLabel order={value} />
             </DropdownMenuRadioItem>
           ))}
         </DropdownMenuRadioGroup>
@@ -116,9 +140,9 @@ function TokenFiltersPanel({
         </ChipGroup>
       ))}
       <ChipGroup label="Order by">
-        {ordersFor(isSafe).map(([value, label]) => (
+        {ordersFor(isSafe).map((value) => (
           <Chip key={value} pressed={value === order} onClick={() => onOrderChange(value)}>
-            {label}
+            <OrderLabel order={value} />
           </Chip>
         ))}
       </ChipGroup>

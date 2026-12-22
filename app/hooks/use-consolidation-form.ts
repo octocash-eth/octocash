@@ -20,13 +20,11 @@ import type { RunScope } from "~/lib/run-scope";
 import { capToBalance, getTokenId } from "~/lib/tokens";
 import type { DestinationToken, SourceToken, TokenAmount } from "~/lib/types";
 
-const BASE = 8453;
-const MAINNET = 1;
+export const MAINNET = 1;
 
-/** Base, or else another of these chains: mainnet, where fees are highest, only when there is no other. */
+/** Ethereum, or else the first of these chains. */
 export function defaultChain(chainIds: readonly number[]): number | undefined {
-  if (chainIds.includes(BASE)) return BASE;
-  return chainIds.find((chainId) => chainId !== MAINNET) ?? chainIds[0];
+  return chainIds.includes(MAINNET) ? MAINNET : chainIds[0];
 }
 
 export interface ConsolidationForm {

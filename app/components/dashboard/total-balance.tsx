@@ -2,6 +2,7 @@ import { RefreshCw } from "lucide-react";
 import { Button } from "~/components/ui/button";
 import { Skeleton } from "~/components/ui/skeleton";
 import { useFormatFiat } from "~/context/currency-provider";
+import { cn } from "~/lib/utils";
 import type { TokenSum } from "./token-sum";
 
 interface TotalBalanceProps {
@@ -16,14 +17,15 @@ interface TotalBalanceProps {
 export function TotalBalance({ total, isLoading, isRefreshing, onRefresh, isSafe = false }: TotalBalanceProps) {
   const formatFiat = useFormatFiat();
   const label = isSafe ? "Balance in this Safe" : "Total balance";
-  const { pricedCount, unpricedCount } = total;
+  const { pricedCount, unpricedCount, pendingCount } = total;
+  const count = pricedCount + unpricedCount + pendingCount;
 
   return (
     <div>
       <div
         data-slot="total-header"
-        // The same in dark mode, with violet text. It covers the width of the card, or of the page on mobile.
-        className="relative -mx-4 min-h-[124px] overflow-hidden bg-linear-to-b from-[#ffeef0] via-[#ffd0cf] via-42% to-[#dcb2ee] px-4 pt-4 pb-[18px] text-violet-500 md:-mx-5 md:-mt-[18px] md:rounded-t-[13px] md:px-5 md:pt-[18px]"
+        // It covers the width of the card, or of the page on mobile.
+        className="relative -mx-4 min-h-[124px] overflow-hidden bg-linear-to-b from-[#ffeef0] via-[#ffd0cf] via-42% to-[#dcb2ee] px-4 pt-4 pb-[18px] text-violet-500 dark:from-[#33104f] dark:via-[#6d2a70] dark:to-[#4a3a96] dark:text-white md:-mx-5 md:-mt-[18px] md:rounded-t-[13px] md:px-5 md:pt-[18px]"
       >
         <img
           src="/decorations/octo-header.webp"
@@ -37,26 +39,33 @@ export function TotalBalance({ total, isLoading, isRefreshing, onRefresh, isSafe
           <Button
             variant="outline"
             size="icon"
-            className="relative bg-white after:absolute after:-inset-1 dark:border-violet-500"
+            // Small, but as easy to hit as a large one.
+            className="relative size-7 bg-white after:absolute after:-inset-2 dark:bg-background"
             aria-label="Refresh balances"
             onClick={onRefresh}
             disabled={isRefreshing}
           >
-            <RefreshCw className={isRefreshing ? "animate-spin" : undefined} />
+            <RefreshCw className={cn("size-3.5", isRefreshing && "animate-spin")} />
           </Button>
         </div>
         {isLoading ? (
           <>
-            <Skeleton className="relative mt-2.5 h-8 w-36 bg-white/70" />
+            <Skeleton className="relative mt-2.5 mb-1 h-8 w-36 bg-white/70 dark:bg-white/20" />
+            <div className="relative flex h-5 items-center">
+              <Skeleton className="h-3 w-16 bg-white/70 dark:bg-white/20" />
+            </div>
             <span className="sr-only">Loading {isSafe ? "the balance" : "total balance"}</span>
           </>
         ) : (
-          <p
-            data-slot="total"
-            className="relative mt-1.5 font-grotesque text-4xl leading-10 font-semibold break-words tabular-nums"
-          >
-            {pricedCount === 0 && unpricedCount > 0 ? "No price" : formatFiat(total.usd)}
-          </p>
+          <>
+            <p
+              data-slot="total"
+              className="relative mt-1.5 font-grotesque text-4xl leading-10 font-semibold break-words tabular-nums"
+            >
+              {pricedCount === 0 && unpricedCount > 0 ? "No price" : formatFiat(total.usd)}
+            </p>
+            <p className="relative text-sm leading-5 opacity-80">{count === 1 ? "1 token" : `${count} tokens`}</p>
+          </>
         )}
       </div>
       {!isLoading && unpricedCount > 0 && (

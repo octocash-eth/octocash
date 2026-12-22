@@ -8,18 +8,16 @@ import { useIsMobile } from "~/hooks/use-is-mobile";
 import { MAX_SOURCE_TOKENS } from "~/lib/planning";
 import { getChainName, getTokenId } from "~/lib/tokens";
 import type { TokenAmount } from "~/lib/types";
+import { cn } from "~/lib/utils";
 import { ChainIcon } from "../chain/chain-icon";
 import { Button } from "../ui/button";
-import { Checkbox } from "../ui/checkbox";
 import { buildColumns, sortingFor, type TokenOrder, type UsdOf } from "./columns";
-import { DataGrid } from "./data-grid";
-import { DataGridPaginationNav, DataGridPaginationSize } from "./data-grid-pagination";
 import { walletTableFeatures } from "./features";
 import { TokenList, TokenListSkeleton } from "./token-list";
 import { TokenToolbar } from "./token-toolbar";
 import { clearFilters, type WalletTableFilterConfig } from "./wallet-table-filters";
 
-/** How the line above the list describes the order. */
+/** How the order is announced to screen readers. */
 const ORDER_PHRASES: Record<TokenOrder, string> = {
   "value-desc": "highest value first",
   "value-asc": "lowest value first",
@@ -34,6 +32,7 @@ interface DataTableProps {
   data: TokenAmount[];
   usdOf: UsdOf;
   isPricePending: (token: TokenAmount) => boolean;
+  /** In the order in which the tokens were selected. */
   rowSelection: RowSelectionState;
   onRowSelectionChange: OnChangeFn<RowSelectionState>;
   /** They are all in one Safe: nothing to filter or order by wallet, and the cards don't name it. */
@@ -42,8 +41,6 @@ interface DataTableProps {
   renderField?: (token: TokenAmount) => React.ReactNode;
   /** Whether that content needs fixing. */
   isInvalid?: (token: TokenAmount) => boolean;
-  /** Offers "Select page"; true when not given. */
-  canSelectPage?: boolean;
 }
 
 function RenderedAddressCell({ address }: { address: string }) {
@@ -83,7 +80,6 @@ export function DataTable({
   isSafe = false,
   renderField,
   isInvalid,
-  canSelectPage = true,
 }: DataTableProps) {
   const isMobile = useIsMobile();
   const [order, setOrder] = React.useState<TokenOrder>("value-desc");
@@ -133,22 +129,29 @@ export function DataTable({
     return isSafe ? configs.filter(({ columnId }) => columnId !== "walletAddress") : configs;
   }, [data, isSafe]);
 
+  // A card that is unticked can go to a place that is not shown yet. Focus that was in it stays with the list.
+  const hadFocus = React.useRef(false);
+  const changeSelection: OnChangeFn<RowSelectionState> = (updater) => {
+    hadFocus.current = ref.current?.contains(document.activeElement) ?? false;
+    onRowSelectionChange(updater);
+  };
+  React.useEffect(() => {
+    if (hadFocus.current && document.activeElement === document.body) ref.current?.focus({ preventScroll: true });
+    hadFocus.current = false;
+  }, [rowSelection, ref]);
+
   const table = useTable({
     features: walletTableFeatures,
     data,
     columns,
-    onRowSelectionChange,
+    onRowSelectionChange: changeSelection,
     enableRowSelection: true,
-    // Keep the user on the current page. The `tokens` pipeline re-derives a
-    // fresh `data` array on every render (it flows through `useQueries`
-    // results), so the default `autoResetPageIndex` would snap back to page 1
-    // on any selection change or streamed price update.
-    // That fresh array is also what re-sorts the list on new prices: `priceFor`,
-    // and so `usdOf` and `columns`, keep their identity, and the table caches
-    // each row's value until `data` changes. If `data` ever becomes stable,
-    // prices must change it. Guarded by "a price update keeps the user on page 2"
-    // in token-list.test.tsx.
-    autoResetPageIndex: false,
+    // The `tokens` pipeline re-derives a fresh `data` array on every render (it
+    // flows through `useQueries` results). That is also what re-sorts the list on
+    // new prices: `priceFor`, and so `usdOf` and `columns`, keep their identity,
+    // and the table caches each row's value until `data` changes. If `data` ever
+    // becomes stable, prices must change it. Guarded by "a price update doesn't
+    // collapse the list" in token-list.test.tsx.
     getRowId: (row) => getTokenId(row),
     state: {
       sorting,
@@ -156,28 +159,15 @@ export function DataTable({
     },
   });
 
-  // Search, filter and order changes send the user back to page 1 themselves.
-  // This is the backstop for everything else (a refresh returning fewer
-  // tokens, a page size change): with `autoResetPageIndex` off the user could
-  // be stranded on a now-empty page past the end, so fall back to page 1 there
-  // too.
-  const pageIndex = table.state.pagination.pageIndex;
-  const pageCount = table.getPageCount();
-  React.useEffect(() => {
-    if (pageIndex > 0 && pageIndex > pageCount - 1) {
-      table.setPageIndex(0);
-    }
-  }, [pageIndex, pageCount, table]);
+  // The ticked tokens are above the others in the order in which they were ticked, whatever is searched for.
+  const { rowsById } = table.getCoreRowModel();
+  const ticked = Object.keys(rowSelection).flatMap((id) => rowsById[id] ?? []);
+  const others = table.getSortedRowModel().rows.filter((row) => !row.getIsSelected());
 
   const clearFiltersAndFocus = () => {
     clearFilters(table);
     // The button disappears with the filters.
     ref.current?.focus({ preventScroll: true });
-  };
-
-  const changeOrder = (next: TokenOrder) => {
-    setOrder(next);
-    table.setPageIndex(0);
   };
 
   const hasActiveFilter = table.state.columnFilters.length > 0;
@@ -186,25 +176,7 @@ export function DataTable({
   const shownCount = table.getFilteredRowModel().rows.length;
   const tokensText = data.length === 1 ? "token" : "tokens";
 
-  const pageRows = table.getRowModel().rows;
-  const selectedOnPage = pageRows.filter((row) => row.getIsSelected()).length;
-  const isPageSelected = pageRows.length > 0 && selectedOnPage === pageRows.length;
-
-  // Selects as much of the page as the limit allows, or deselects it when nothing more can be added. Tokens on other
-  // pages keep their state.
-  const togglePage = () =>
-    onRowSelectionChange((current) => {
-      const next = { ...current };
-      const room = MAX_SOURCE_TOKENS - Object.keys(next).length;
-      const toAdd = pageRows.filter((row) => !next[row.id]).slice(0, room);
-      if (toAdd.length > 0) {
-        for (const row of toAdd) next[row.id] = true;
-      } else {
-        for (const row of pageRows) delete next[row.id];
-      }
-      return next;
-    });
-
+  const canClear = hasActiveFilter && shownCount > 0;
   return (
     <div className="space-y-3">
       {/* On mobile, keep the toolbar pinned below the sticky site header. */}
@@ -213,7 +185,7 @@ export function DataTable({
           table={table}
           filterConfigs={filterConfigs}
           order={order}
-          onOrderChange={changeOrder}
+          onOrderChange={setOrder}
           isMobile={isMobile}
           isSafe={isSafe}
         />
@@ -223,62 +195,44 @@ export function DataTable({
       {data.length === 0 ? (
         <TokenListSkeleton />
       ) : (
-        <DataGrid table={table}>
-          <section ref={ref} aria-label="Tokens" tabIndex={-1} className="space-y-3 outline-none">
-            <div className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
-              <p aria-live="polite">
-                {hasActiveFilter
-                  ? `${shownCount} of ${data.length} ${tokensText}`
-                  : `${data.length} ${tokensText}, ${ORDER_PHRASES[order]}`}
-              </p>
-              {hasActiveFilter && shownCount > 0 && <ClearFiltersLink onClick={clearFiltersAndFocus} />}
-              {!isMobile && canSelectPage && shownCount > 0 && (
-                // biome-ignore lint/a11y/noLabelWithoutControl: the Radix checkbox renders a labelable <button>
-                <label className="ml-auto flex items-center gap-2">
-                  <Checkbox
-                    checked={isPageSelected || (selectedOnPage > 0 && "indeterminate")}
-                    disabled={!canSelectMore && selectedOnPage === 0}
-                    onCheckedChange={togglePage}
-                    className="border-neutral-400 dark:border-input"
-                  />
-                  Select page
-                </label>
-              )}
+        <section ref={ref} aria-label="Tokens" tabIndex={-1} className="outline-none">
+          {/* Without a filter there is nothing to see here: the number of tokens is below the total. */}
+          <div
+            className={cn(
+              "text-sm text-muted-foreground",
+              hasActiveFilter ? "mb-3 flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1" : "sr-only",
+            )}
+          >
+            <p aria-live="polite">
+              {hasActiveFilter
+                ? `${shownCount} of ${data.length} ${tokensText}`
+                : `${data.length} ${tokensText}, ${ORDER_PHRASES[order]}`}
+            </p>
+            {canClear && <ClearFiltersLink onClick={clearFiltersAndFocus} />}
+          </div>
+
+          {(shownCount > 0 || ticked.length > 0) && (
+            <TokenList
+              ticked={ticked}
+              others={others}
+              listKey={JSON.stringify([table.state.columnFilters, order])}
+              usdOf={usdOf}
+              isPricePending={isPricePending}
+              canSelectMore={canSelectMore}
+              isSafe={isSafe}
+              renderField={renderField}
+              isInvalid={isInvalid}
+            />
+          )}
+          {shownCount === 0 && (
+            <div className="flex flex-col items-center gap-4 px-5 py-14 text-center">
+              <p className="text-lg font-semibold">No tokens match</p>
+              <Button size="lg" onClick={clearFiltersAndFocus}>
+                Clear filters
+              </Button>
             </div>
-
-            {shownCount > 0 ? (
-              <TokenList
-                table={table}
-                usdOf={usdOf}
-                isPricePending={isPricePending}
-                canSelectMore={canSelectMore}
-                endless={isMobile}
-                isSafe={isSafe}
-                renderField={renderField}
-                isInvalid={isInvalid}
-              />
-            ) : (
-              <div className="flex flex-col items-center gap-4 px-5 py-14 text-center">
-                <p className="text-lg font-semibold">No tokens match</p>
-                <Button size="lg" onClick={clearFiltersAndFocus}>
-                  Clear filters
-                </Button>
-              </div>
-            )}
-
-            {/* Mobile has an endless list instead of pages. */}
-            {!isMobile && shownCount > 0 && (
-              <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-4 py-1 lg:max-xl:flex lg:max-xl:justify-between">
-                <DataGridPaginationNav className="col-start-2" />
-                <DataGridPaginationSize
-                  label="Tokens per page"
-                  sizes={[10, 25, 50, 100]}
-                  className="justify-self-end"
-                />
-              </div>
-            )}
-          </section>
-        </DataGrid>
+          )}
+        </section>
       )}
     </div>
   );

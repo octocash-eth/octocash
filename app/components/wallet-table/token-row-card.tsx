@@ -1,3 +1,4 @@
+import { MoreHorizontal } from "lucide-react";
 import type { ReactNode } from "react";
 import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
 import { TokenDisplayAmount, TokenDisplayIcon, TokenDisplayRoot, TokenDisplaySymbol } from "~/components/token";
@@ -66,7 +67,7 @@ export function TokenRowCard({
       }}
       className={cn(
         "w-full cursor-pointer rounded-lg border border-border bg-card p-3 text-left text-card-foreground transition-colors hover:border-ring md:py-2.5",
-        "data-[state=selected]:border-primary data-[state=selected]:bg-primary/8",
+        "data-[state=selected]:border-primary data-[state=selected]:bg-card-selected",
         "data-[invalid]:border-destructive! data-[invalid]:hover:border-destructive!",
         // From md on, the content under the main line moves into it: the wrappers step aside and the card lines up
         // checkbox, icon, name, content, value and menu.
@@ -151,21 +152,49 @@ export function TokenRowCard({
   );
 }
 
-/** Stands in for a `TokenRowCard` while balances load. */
-export function TokenRowCardSkeleton() {
+/** Widths of the bars for the symbol, chain, wallet, value and amount, so that the cards don't look all the same. */
+const SKELETON_WIDTHS = [
+  ["w-10", "w-14", "w-20", "w-20", "w-10"],
+  ["w-12", "w-12", "w-24", "w-16", "w-14"],
+  ["w-14", "w-16", "w-20", "w-16", "w-12"],
+];
+
+/** Stands in for a `TokenRowCard` while balances load: every part is where it will be, in lines of the same height. */
+export function TokenRowCardSkeleton({ index }: { index: number }) {
+  const [symbol, chain, wallet, value, amount] = SKELETON_WIDTHS[index % SKELETON_WIDTHS.length];
   return (
-    <div className="flex items-center gap-3 rounded-lg border border-border bg-card p-3 md:py-2.5">
-      <Skeleton className="size-4 rounded-[4px]" />
-      <Skeleton className="size-11 rounded-full" />
-      <div className="flex-1 space-y-2">
-        <Skeleton className="h-4 w-24" />
-        <Skeleton className="h-3 w-28" />
+    <div
+      data-slot="token-card-skeleton"
+      className="flex items-center gap-3 rounded-lg border border-border bg-card p-3 md:py-2.5"
+    >
+      <div className="size-4 shrink-0 rounded-[4px] border border-neutral-400 opacity-50 dark:border-input dark:bg-input/30" />
+      <div className="relative shrink-0">
+        <Skeleton className="size-11 rounded-full" />
+        <div className="absolute -right-0.5 -bottom-0.5 rounded-full bg-card ring-2 ring-card">
+          <Skeleton className="size-4 rounded-full" />
+        </div>
       </div>
-      <div className="space-y-2">
-        <Skeleton className="ml-auto h-4 w-20" />
-        <Skeleton className="ml-auto h-3 w-14" />
+      <div className="min-w-0 flex-1">
+        <div className="flex h-6 items-center gap-1.5">
+          <Skeleton className={cn("h-3.5", symbol)} />
+          <Skeleton className={cn("h-2.5", chain)} />
+        </div>
+        <div className="flex h-5 items-center gap-1.5">
+          <Skeleton className="size-3.5 rounded-full" />
+          <Skeleton className={cn("h-2.5", wallet)} />
+        </div>
       </div>
-      <div className="w-7" />
+      <div className="shrink-0">
+        <div className="flex h-6 items-center justify-end">
+          <Skeleton className={cn("h-3.5", value)} />
+        </div>
+        <div className="flex h-5 items-center justify-end">
+          <Skeleton className={cn("h-2.5", amount)} />
+        </div>
+      </div>
+      <div className="flex w-7 shrink-0 justify-center text-muted-foreground/50">
+        <MoreHorizontal aria-hidden className="size-4" />
+      </div>
     </div>
   );
 }

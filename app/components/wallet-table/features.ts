@@ -2,11 +2,9 @@ import {
   columnFilteringFeature,
   constructFilterFn,
   createFilteredRowModel,
-  createPaginatedRowModel,
   createSortedRowModel,
   type ReactTable,
   type Row,
-  rowPaginationFeature,
   rowSelectionFeature,
   rowSortingFeature,
   sortFn_basic,
@@ -39,12 +37,10 @@ const filterFn_matchesQuery = constructFilterFn({
  */
 export const walletTableFeatures = tableFeatures({
   columnFilteringFeature,
-  rowPaginationFeature,
   rowSelectionFeature,
   rowSortingFeature,
   filteredRowModel: createFilteredRowModel(),
   sortedRowModel: createSortedRowModel(),
-  paginatedRowModel: createPaginatedRowModel(),
   filterFns: { isAnyOf: filterFn_isAnyOf, matchesQuery: filterFn_matchesQuery },
   sortFns: { basic: sortFn_basic, text: sortFn_text },
 });

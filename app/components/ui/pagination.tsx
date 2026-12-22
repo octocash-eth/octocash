@@ -31,7 +31,7 @@ function PaginationSize({
     <div data-slot="pagination-size" className={cn("flex items-center gap-2", className)}>
       <p className="text-sm font-medium">{label}</p>
       <Select value={`${pageSize}`} onValueChange={(value) => onPageSizeChange(Number(value))}>
-        <SelectTrigger className="w-fit" size="sm">
+        <SelectTrigger className="w-fit" size="sm" aria-label={label} title={label}>
           <SelectValue placeholder={`${pageSize}`} />
         </SelectTrigger>
         <SelectContent side="top" className="min-w-[50px]">

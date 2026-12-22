@@ -13,6 +13,7 @@ import { sumTokens } from "~/components/dashboard/token-sum";
 import { Button } from "~/components/ui/button";
 import { DataTable } from "~/components/wallet-table/data-table";
 import { useDashboardForm, useOnRunEnd } from "~/context/run-provider";
+import { useCalmTokens } from "~/hooks/use-calm-tokens";
 import { useConsolidationForm, withSelection } from "~/hooks/use-consolidation-form";
 import type { SafeCheck } from "~/hooks/use-enabled-safe-accounts";
 import { useIsMobile } from "~/hooks/use-is-mobile";
@@ -63,14 +64,10 @@ function toRowSelection(ids: readonly string[]): RowSelectionState {
   return Object.fromEntries(ids.map((id) => [id, true as const]));
 }
 
-/** The part of `selection` that belongs to `tokens`. */
+/** The part of `selection` that belongs to `tokens`, in the order in which they were selected. */
 function selectionWithin(tokens: readonly TokenAmount[], selection: RowSelectionState): RowSelectionState {
-  return Object.fromEntries(
-    tokens
-      .map(getTokenId)
-      .filter((id) => selection[id])
-      .map((id) => [id, true]),
-  );
+  const ids = new Set(tokens.map(getTokenId));
+  return toRowSelection(Object.keys(selection).filter((id) => selection[id] && ids.has(id)));
 }
 
 /**
@@ -112,9 +109,17 @@ export function TokenWorkspace({
   const nextReasonId = React.useId();
   const listRef = React.useRef<HTMLElement>(null);
 
-  const { tokens, usdOf, isPricePending, isLoading, isTotalReady, isRefreshing, error, refresh } = useWalletTokens({
-    addresses,
-    accounts: shownAccounts,
+  const { tokens, usdOf, isPricePending, isLoading, isTotalReady, isStillReading, isRefreshing, error, refresh } =
+    useWalletTokens({
+      addresses,
+      accounts: shownAccounts,
+    });
+
+  const listedTokens = useCalmTokens({
+    tokens,
+    usdOf,
+    isReading: !isTotalReady || isStillReading,
+    owner: addresses.join(),
   });
 
   // A rescan can remove a selected token. Its key then no longer counts, and the next change drops it, so it can't
@@ -135,10 +140,13 @@ export function TokenWorkspace({
   });
   // In a payment, the ticked cards are the tokens it uses. Ticking one adds it in place of the most expensive one the
   // app picked; unticking takes it out.
-  const paymentSelection = React.useMemo(
-    () => toRowSelection([...payment.pick.amounts.entries()].filter(([, amount]) => amount > 0n).map(([id]) => id)),
-    [payment.pick],
-  );
+  // Its order is that in which they came, while the pick has its own, which changes with the amounts.
+  const paymentIds = React.useRef<readonly string[]>([]);
+  const paymentSelection = React.useMemo(() => {
+    const picked = new Set([...payment.pick.amounts].filter(([, amount]) => amount > 0n).map(([id]) => id));
+    paymentIds.current = [...new Set([...paymentIds.current.filter((id) => picked.has(id)), ...picked])];
+    return toRowSelection(paymentIds.current);
+  }, [payment.pick]);
   const changePaymentSelection: OnChangeFn<RowSelectionState> = (updater) => {
     const next = functionalUpdate(updater, paymentSelection);
     for (const token of tokens) {
@@ -244,31 +252,24 @@ export function TokenWorkspace({
       {tokens.length > 0 || isLoading ? (
         // Below the sidebar, room for the support button.
         <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-6 max-md:gap-2 md:pb-14 lg:grid-cols-[minmax(0,1fr)_368px]">
-          {isMobile && isPayment && (
-            <div className="min-w-0 space-y-4">
+          {isMobile && (
+            // The same in both modes, so that the switch can move from one to the other.
+            <div hidden={showsDestination} className="min-w-0 space-y-2 pb-2">
               <MobileTotal {...balanceProps} />
               {modeSwitch}
-              {paymentPanel}
             </div>
           )}
+          {isMobile && isPayment && <div className="min-w-0">{paymentPanel}</div>}
           {/* Hidden, not gone, during the destination step: search, filters and the list are as they were. */}
-          <div hidden={isListHidden} className="min-w-0 space-y-2">
-            {isMobile && !isPayment && (
-              <>
-                <MobileTotal {...balanceProps} />
-                <div className="pb-2">{modeSwitch}</div>
-              </>
-            )}
+          <div hidden={isListHidden} className="min-w-0">
             <DataTable
               ref={listRef}
-              data={tokens}
+              data={listedTokens}
               usdOf={usdOf}
               isPricePending={isPricePending}
               rowSelection={isPayment ? paymentSelection : rowSelection}
               onRowSelectionChange={isPayment ? changePaymentSelection : changeSelection}
               isSafe={safe !== undefined}
-              // In a payment, a card is ticked to replace one token: a whole page at once makes no sense.
-              canSelectPage={!isPayment}
               renderField={renderField}
               isInvalid={isInvalid}
             />

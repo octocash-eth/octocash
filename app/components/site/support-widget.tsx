@@ -312,9 +312,8 @@ export function SupportWidget() {
     <div
       ref={wrapperRef}
       data-support-widget
-      // On mobile, the dashboard's selection bar (125 px) pushes the button up so that it covers none of its controls.
-      // Not while a dialog covers the bar: the button would be on top of the dialog's own controls.
-      className="[--support-bottom:1rem] max-md:[body:has([data-slot=selection-bar]):not(:has([data-slot=dialog-content]))_&]:[--support-bottom:126px]"
+      // On mobile, in line with the button in the dashboard's selection bar, which leaves room for it.
+      className="[--support-bottom:1rem] max-md:[body:has([data-slot=selection-bar])_&]:[--support-bottom:18px]"
     >
       <Button
         type="button"
@@ -322,6 +321,7 @@ export function SupportWidget() {
         data-support-trigger
         className={cn(
           "pointer-events-auto fixed bottom-(--support-bottom) right-4 z-[100] shadow-lg max-md:size-12 max-md:rounded-full max-md:p-0",
+          "max-md:[body:has([data-slot=selection-bar])_&]:shadow-none",
           // Hide the floating trigger while the manual-claim modal is open so
           // it doesn't sit on top of the dialog's dimmed overlay.
           manualClaimOpen && "hidden",

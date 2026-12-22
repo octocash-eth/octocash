@@ -21,6 +21,7 @@ import { Button } from "~/components/ui/button";
 import { FilterDropdown, type FilterOption } from "~/components/wallet-table/filter-dropdown";
 import { Chip, ChipGroup, FiltersPanel } from "~/components/wallet-table/filters-panel";
 import { SearchField } from "~/components/wallet-table/search-field";
+import { Toolbar } from "~/components/wallet-table/toolbar";
 import { useIsMobile } from "~/hooks/use-is-mobile";
 import { type HistoryEntry, type HistoryStatus, STATUS_LABELS } from "~/lib/history-entry";
 import { type HistoryFilters, NO_FILTERS, walletOptions } from "~/lib/history-filter";
@@ -226,7 +227,7 @@ export function HistoryToolbar({ entries, filters, onChange, shownCount, isSafe 
   };
 
   return (
-    <div className="flex items-center gap-2 md:flex-wrap">
+    <Toolbar>
       <SearchField
         label="Search history"
         placeholder={isMobile ? "Search history" : "Search token, chain, address or transaction"}
@@ -274,7 +275,7 @@ export function HistoryToolbar({ entries, filters, onChange, shownCount, isSafe 
           )}
         </>
       )}
-    </div>
+    </Toolbar>
   );
 }
 

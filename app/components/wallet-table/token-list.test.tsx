@@ -1,9 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { resetDashboardForm } from "test/dashboard-form-mock";
 import { type Address, zeroAddress } from "viem";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { TokenWorkspace } from "~/components/dashboard/token-workspace";
 import { type DeloraCatalog, discoverZerionTokens, fetchDeloraTokensForChain, fetchTokenBalances } from "~/lib/api";
 import { ACCOUNTS } from "~/lib/run-scope";
@@ -102,7 +102,6 @@ async function renderTable(addresses: Address[] = [W1]) {
   return { user: userEvent.setup({ pointerEventsCheck: 0 }), update: () => act(async () => view.rerender(ui())) };
 }
 
-/** Each card's own checkbox; "Select page" is named by its label instead. */
 const checkboxes = () => Array.from(document.querySelectorAll<HTMLElement>('[role="checkbox"][aria-label^="Select "]'));
 const cards = () => checkboxes().map((c) => c.closest("[data-slot='token-card']") as HTMLElement);
 const symbols = () => cards().map((c) => c.querySelector("[data-slot='token-symbol']")?.textContent);
@@ -114,7 +113,6 @@ const card = (text: string) => {
 const checked = () => checkboxes().map((c) => c.getAttribute("aria-checked") === "true");
 const isSelected = (text: string) => checked()[cards().indexOf(card(text))];
 const search = () => screen.getByRole("textbox", { name: "Search tokens" });
-const selectPage = () => screen.getByRole("checkbox", { name: "Select page" });
 /** As the selection is announced. */
 const selectedCount = () => {
   const announced = Array.from(document.querySelectorAll("[aria-live='polite']"), (region) => region.textContent ?? "");
@@ -128,7 +126,21 @@ async function orderBy(user: ReturnType<typeof userEvent.setup>, label: string) 
 }
 
 describe("token list", () => {
+  let reveal: () => void;
+
+  afterEach(() => vi.unstubAllGlobals());
+
   beforeEach(() => {
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+          reveal = () => act(() => callback([{ isIntersecting: true }]));
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
     resetDashboardForm();
     held = [];
     nextToken = 1;
@@ -192,7 +204,7 @@ describe("token list", () => {
       const { user } = await renderTable();
       const checkbox = screen.getByRole("checkbox", { name: "Select USDC on Ethereum, 0x1111..1111" });
 
-      act(() => selectPage().focus());
+      act(() => screen.getByRole("button", { name: /^Order by/ }).focus());
       await user.tab();
       expect(checkbox).toHaveFocus();
       await user.keyboard(" ");
@@ -298,6 +310,20 @@ describe("token list", () => {
       expect(screen.getByText("1 of 3 tokens")).toBeInTheDocument();
     });
 
+    test("the number of tokens is below the total, and above the list only while something is filtered", async () => {
+      holdThree();
+      const { user } = await renderTable();
+      expect(screen.getByText("3 tokens")).toBeVisible();
+      const summary = screen.getByText("3 tokens, highest value first"); // only announced
+      expect(summary.parentElement).toHaveClass("sr-only");
+      expect(summary.compareDocumentPosition(cards()[0])).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+
+      await user.type(search(), "doge");
+      expect(summary).toHaveTextContent("0 of 3 tokens");
+      expect(summary.parentElement).not.toHaveClass("sr-only");
+      expect(screen.getByText("3 tokens")).toBeVisible();
+    });
+
     test("no match shows 'No tokens match' and Clear filters brings all back", async () => {
       holdThree();
       const { user } = await renderTable();
@@ -385,117 +411,115 @@ describe("token list", () => {
   });
 
   describe("pages", () => {
-    test("a price update keeps the user on page 2", async () => {
-      const tokens = holdMany(25);
-      const { user, update } = await renderTable();
-      await user.click(screen.getByRole("button", { name: "Go to next page" }));
-      expect(symbols()[0]).toBe("T10");
+    test.each(["desktop", "mobile"] as const)(
+      "%s: shows 10 cards, then 10 more, and a price update doesn't collapse the list",
+      async (viewport) => {
+        setViewport(viewport);
+        const tokens = holdMany(25);
+        const { update } = await renderTable();
+        expect(cards()).toHaveLength(10);
 
-      prices.set(tokens[24], 5000); // the cheapest token becomes the most valuable
-      await update();
-      expect(screen.getByText("Page 2 of 3")).toBeInTheDocument();
-      expect(screen.getByText("Tokens per page")).toBeInTheDocument();
-      expect(symbols()[0]).toBe("T09");
-    });
+        reveal();
+        expect(cards()).toHaveLength(20);
 
-    test("a search on page 2 starts at page 1", async () => {
+        prices.set(tokens[24], 5000);
+        await update();
+        expect(cards()).toHaveLength(20);
+        expect(symbols()[0]).toBe("T24");
+      },
+    );
+
+    test("a search or another order starts at the top again", async () => {
       holdMany(25);
       const { user } = await renderTable();
-      await user.click(screen.getByRole("button", { name: "Go to next page" }));
+      reveal();
       await user.type(search(), "t");
-      expect(screen.getByText("Page 1 of 3")).toBeInTheDocument();
+      expect(cards()).toHaveLength(10);
+      reveal();
+      await orderBy(user, "Lowest value");
+      expect(cards()).toHaveLength(10);
     });
 
-    test("Select page selects the 10 visible cards and stops at 50 in total", async () => {
+    test("ticked cards are above the others, in the order in which they were ticked, and back in place when unticked", async () => {
+      holdMany(25);
+      const { user } = await renderTable();
+      await user.click(checkboxes()[4]);
+      expect(symbols().slice(0, 6)).toEqual(["T04", "T00", "T01", "T02", "T03", "T05"]);
+      expect(cards()).toHaveLength(11);
+
+      reveal();
+      await user.click(checkboxes()[12]);
+      await user.click(checkboxes()[2]);
+      expect(symbols().slice(0, 4)).toEqual(["T04", "T12", "T00", "T01"]);
+      expect(cards()).toHaveLength(23);
+      await orderBy(user, "Lowest value");
+      expect(symbols().slice(0, 4)).toEqual(["T04", "T12", "T00", "T24"]);
+
+      // One that is ticked again comes last.
+      await user.click(checkboxes()[0]);
+      await user.click(card("T00").querySelector("[role=checkbox]") as HTMLElement);
+      expect(symbols().slice(0, 2)).toEqual(["T12", "T24"]);
+      await user.click(checkboxes()[0]);
+      await orderBy(user, "Highest value");
+      expect(symbols().slice(0, 6)).toEqual(["T00", "T01", "T02", "T03", "T04", "T05"]);
+    });
+
+    test("ticked cards stay when they don't match the search, also when nothing matches", async () => {
+      holdMany(15);
+      const { user } = await renderTable();
+      await user.click(checkboxes()[2]);
+      await user.click(checkboxes()[3]);
+      await user.type(search(), "T01");
+      expect(symbols()).toEqual(["T02", "T03", "T01"]);
+      expect(screen.getByText("1 of 15 tokens")).toBeInTheDocument();
+
+      await user.type(search(), "x");
+      expect(symbols()).toEqual(["T02", "T03"]);
+      expect(screen.getByText("No tokens match")).toBeInTheDocument();
+      // And they can still be unticked.
+      await user.click(checkboxes()[0]);
+      expect(symbols()).toEqual(["T03"]);
+      expect(selectedCount()).toBe(1);
+    });
+
+    test("focus stays with the list when the unticked card goes to a place that isn't shown yet", async () => {
+      holdMany(25);
+      const { user } = await renderTable();
+      reveal();
+      act(() => checkboxes()[15].focus());
+      await user.keyboard(" ");
+      expect(checkboxes()[0]).toHaveFocus();
+      expect(symbols()[0]).toBe("T15");
+      await orderBy(user, "Token, A to Z"); // shows 10 again
+      act(() => checkboxes()[0].focus());
+      await user.keyboard(" ");
+      expect(symbols()).not.toContain("T15");
+      expect(screen.getByRole("region", { name: "Tokens" })).toHaveFocus();
+    });
+
+    test("a selection stops at 50 in total", async () => {
       holdMany(70);
       const { user } = await renderTable();
-      const next = () => user.click(screen.getByRole("button", { name: "Go to next page" }));
-
-      await user.click(selectPage());
-      expect(selectedCount()).toBe(10);
-      expect(checked().every(Boolean)).toBe(true);
-
-      // Keep 3 on page 1, so page 6 has room for only 7.
-      await user.click(selectPage());
-      expect(selectedCount()).toBe(0);
-      for (const symbol of ["T00", "T01", "T02"]) await user.click(screen.getByText(symbol));
-      for (let page = 2; page <= 5; page++) {
-        await next();
-        await user.click(selectPage());
+      for (let count = 1; count <= 50; count++) {
+        fireEvent.click(checkboxes()[count - 1]);
       }
-      expect(selectedCount()).toBe(43);
-
-      await next();
-      await user.click(selectPage());
       expect(selectedCount()).toBe(50);
-      expect(checked()).toEqual([...Array(7).fill(true), ...Array(3).fill(false)]);
       expect(
         within(screen.getByRole("complementary", { name: "Summary" })).getByText("50 tokens selected (maximum)"),
       ).toBeInTheDocument();
 
-      // Nothing more fits: neither a whole page nor a single card.
-      await next();
-      expect(selectPage()).toBeDisabled();
-      await user.click(screen.getByText("T60"));
+      // Nothing more fits.
+      await user.click(screen.getByText("T50"));
       expect(selectedCount()).toBe(50);
 
-      // Clearing page 6 leaves the other pages alone.
-      await user.click(screen.getByRole("button", { name: "Go to previous page" }));
-      await user.click(selectPage());
-      expect(selectedCount()).toBe(43);
-      await user.click(screen.getByRole("button", { name: "Go to first page" }));
-      expect(isSelected("T02")).toBe(true);
-    });
-
-    test("4 of 10 selected: Select page is mixed and shows a dash, all selected shows a check", async () => {
-      holdMany(10);
-      const { user } = await renderTable();
-      for (const symbol of ["T00", "T01", "T02", "T03"]) await user.click(screen.getByText(symbol));
-
-      expect(selectPage()).toHaveAttribute("aria-checked", "mixed");
-      expect(selectPage().querySelector(".lucide-minus")).not.toBeNull();
-      expect(selectPage().querySelector(".lucide-check")).toBeNull();
-      expect(checkboxes()[0].querySelector(".lucide-check")).not.toBeNull();
-
-      await user.click(selectPage());
-      expect(selectPage()).toHaveAttribute("aria-checked", "true");
-      expect(selectPage().querySelector(".lucide-check")).not.toBeNull();
-      expect(selectPage().querySelector(".lucide-minus")).toBeNull();
+      expect(checked().filter(Boolean)).toHaveLength(50);
+      await user.click(checkboxes()[2]);
+      expect(selectedCount()).toBe(49);
     });
   });
 
   describe("mobile", () => {
-    let reveal: () => void;
-
-    beforeEach(() => {
-      setViewport("mobile");
-      vi.stubGlobal(
-        "IntersectionObserver",
-        class {
-          constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
-            reveal = () => act(() => callback([{ isIntersecting: true }]));
-          }
-          observe() {}
-          disconnect() {}
-        },
-      );
-      return () => vi.unstubAllGlobals();
-    });
-
-    test("shows 10 cards, then 10 more, and a price update doesn't collapse the list", async () => {
-      const tokens = holdMany(25);
-      const { update } = await renderTable();
-      expect(cards()).toHaveLength(10);
-      expect(screen.queryByText(/^Page 1/)).not.toBeInTheDocument();
-
-      reveal();
-      expect(cards()).toHaveLength(20);
-
-      prices.set(tokens[24], 5000);
-      await update();
-      expect(cards()).toHaveLength(20);
-      expect(symbols()[0]).toBe("T24");
-    });
+    beforeEach(() => setViewport("mobile"));
 
     test("the Filters panel has every filter and Order by, and says how many tokens are left", async () => {
       hold("USDC", { chainId: ARBITRUM, price: 5 });

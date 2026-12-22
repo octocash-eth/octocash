@@ -6,7 +6,7 @@ import { useDashboardForm } from "~/context/run-provider";
 import { usePriceMap, useRegisterPrices } from "~/context/token-price-provider";
 import { chains, supportedChains } from "~/data/supported-chains";
 import { USDC } from "~/data/token-contracts";
-import { defaultChain } from "~/hooks/use-consolidation-form";
+import { defaultChain, MAINNET } from "~/hooks/use-consolidation-form";
 import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
 import type { SafeCheck } from "~/hooks/use-enabled-safe-accounts";
 import { type AccountsMap, accountFor, controlledChainIds, controlledOn, type SafeAccount } from "~/lib/accounts";
@@ -33,7 +33,6 @@ import type { ConsolidationState, SourceToken, TokenAmount } from "~/lib/types";
 export { formatExactAmount, formatPaymentAmount } from "~/lib/payment";
 export type { TokenOption } from "~/lib/run-record";
 
-const BASE = 8453;
 /** How often the fee reserve is read while the form is on screen. */
 export const FEE_REFRESH_MS = 60_000;
 /** A slider within 1.5% of an end snaps to it. */
@@ -124,7 +123,7 @@ interface Options {
   isActive?: boolean;
 }
 
-export function defaultPayment(chainId = BASE): PaymentFormState {
+export function defaultPayment(chainId = MAINNET): PaymentFormState {
   return { recipient: "", amount: "", chainId, token: defaultToken(chainId), locks: {}, ticked: {} };
 }
 
@@ -338,7 +337,7 @@ export function usePaymentForm({
   const [form, updateForm] = useDashboardForm(scope);
   const safe = scope.kind === "safe" ? getAddress(scope.safe) : null;
   const safeAccount = safe ? safeOf(accounts, safe) : undefined;
-  // Of a Safe that isn't read yet nothing is known, so Base has to do.
+  // Of a Safe that isn't read yet nothing is known, so Ethereum has to do.
   const firstChain = safeAccount ? defaultChain(controlledChainIds(safeAccount)) : undefined;
   const initial = React.useMemo(() => defaultPayment(firstChain), [firstChain]);
   const state = form.payment ?? initial;

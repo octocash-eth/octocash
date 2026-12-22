@@ -163,6 +163,8 @@ body {
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
+  /* A card that is ticked. Opaque, because the sea is behind it. */
+  --color-card-selected: color-mix(in srgb, var(--primary) 8%, var(--card));
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
   --color-primary: var(--primary);

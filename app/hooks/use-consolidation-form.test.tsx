@@ -240,14 +240,14 @@ test("too high, zero, text and too many decimals give an error and no request", 
   expect(amounts()).toEqual(["dddd 100000000", "cccc 20000000"]);
 });
 
-test("defaults: first connected wallet, Base, USDC", () => {
+test("defaults: first connected wallet, Ethereum, USDC", () => {
   renderForm([DAI]);
   expect(form.destination).toEqual({
     walletAddress: W1,
-    chainId: BASE,
-    tokenInfo: { address: USDC[BASE], decimals: 6, symbol: "USDC" },
+    chainId: 1,
+    tokenInfo: { address: USDC[1], decimals: 6, symbol: "USDC" },
   });
-  expect(form.request?.destinationToken).toMatchObject({ token: USDC[BASE], chainId: BASE, walletAddress: W1 });
+  expect(form.request?.destinationToken).toMatchObject({ token: USDC[1], chainId: 1, walletAddress: W1 });
   expect(form.request?.scope).toEqual({ kind: "accounts" });
 });
 
@@ -293,19 +293,19 @@ describe("in a Safe", () => {
     scope: IN_SAFE,
   });
 
-  test("the default destination is this Safe, with USDC on Base", () => {
+  test("the default destination is this Safe, with USDC on Ethereum", () => {
     const { accounts, scope } = inSafe({ 1: true, [ARBITRUM]: true, [BASE]: true });
     renderForm([held], { accounts, scope });
-    expect(form.destination).toMatchObject({ walletAddress: SAFE, chainId: BASE, tokenInfo: { symbol: "USDC" } });
+    expect(form.destination).toMatchObject({ walletAddress: SAFE, chainId: 1, tokenInfo: { symbol: "USDC" } });
     expect(form.request?.scope).toEqual(IN_SAFE);
-    expect(form.request?.destinationToken).toMatchObject({ walletAddress: SAFE, chainId: BASE });
+    expect(form.request?.destinationToken).toMatchObject({ walletAddress: SAFE, chainId: 1 });
     // The request keeps every account, also those that can't hold this money.
     expect(form.request?.accounts).toBe(accounts);
   });
 
   test.each<[string, Record<number, boolean>, number]>([
-    ["another network when it isn't on Base", { 1: true, [GNOSIS]: true, [BASE]: false }, GNOSIS],
-    ["mainnet when it is nowhere else", { 1: true }, 1],
+    ["another network when it isn't on Ethereum", { 1: false, [GNOSIS]: true, [BASE]: true }, GNOSIS],
+    ["Ethereum when it is nowhere else", { 1: true }, 1],
   ])("the default chain is %s", (_, chains, chainId) => {
     renderForm([held], inSafe(chains));
     expect(form.destination.chainId).toBe(chainId);
@@ -362,7 +362,7 @@ test("changing wallets clears amounts, destination and the Railgun beta box, but
   expect(form.betaAccepted).toBe(false);
   act(() => form.select([getTokenId(DAI)]));
   expect(form.amounts[getTokenId(DAI)]).toBe("100");
-  expect(form.destination).toMatchObject({ walletAddress: W2, chainId: BASE });
+  expect(form.destination).toMatchObject({ walletAddress: W2, chainId: 1 });
 });
 
 test("coming back from review keeps everything", () => {

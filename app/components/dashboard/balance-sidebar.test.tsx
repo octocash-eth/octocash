@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { resetDashboardForm } from "test/dashboard-form-mock";
 import type { Address } from "viem";
@@ -306,14 +306,14 @@ describe("on the dashboard", () => {
     expect(consolidate()).toBeDisabled();
   });
 
-  test("a filtered-out selected token still counts", async () => {
+  test("a selected token that the filters leave out stays, and counts", async () => {
     hold("WETH", 100);
     hold("USDC", 300);
     const { user } = await renderDashboard();
 
     await user.click(select("WETH"));
     await user.type(screen.getByRole("textbox", { name: "Search tokens" }), "usdc");
-    expect(screen.queryByRole("checkbox", { name: /^Select WETH/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /^Select WETH/ })).toBeChecked();
     expect(summary().getByText("1 token selected")).toBeInTheDocument();
     expect(selectedValue()).toBe("$100.00");
   });
@@ -339,10 +339,8 @@ describe("on the dashboard", () => {
     const gone = hold("GONE", 1000);
     for (let i = 0; i < 50; i++) hold(`T${String(i).padStart(2, "0")}`, 500 - i);
     const { user, client } = await renderDashboard();
-    for (let page = 1; page <= 5; page++) {
-      await user.click(screen.getByRole("checkbox", { name: "Select page" }));
-      if (page < 5) await user.click(screen.getByRole("button", { name: "Go to next page" }));
-    }
+    // Ticked cards go above the page, and the page fills up again.
+    for (let i = 0; i < 50; i++) fireEvent.click(screen.getAllByRole("checkbox", { name: /^Select / })[i]);
     expect(summary().getByText("50 tokens selected (maximum)")).toBeInTheDocument();
 
     held = held.filter((t) => t !== gone);
@@ -354,7 +352,7 @@ describe("on the dashboard", () => {
     // It comes back unselected.
     held.push(gone);
     await act(() => client.invalidateQueries({ queryKey: ["catalog-balances"] }));
-    await waitFor(() => expect(screen.getByText(/^51 tokens/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("51 tokens")).toBeInTheDocument());
     expect(summary().getByText("50 tokens selected (maximum)")).toBeInTheDocument();
   }, 20_000);
 

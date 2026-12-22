@@ -3,7 +3,7 @@ import * as React from "react";
 import type { Address } from "viem";
 import { erc20Abi, getAddress, isAddress, isAddressEqual, zeroAddress } from "viem";
 import { usePublicClient } from "wagmi";
-import { ETH, POL, USDC, WBTC, XDAI } from "~/data/token-contracts";
+import { DAI, ETH, POL, USDC, USDS, USDT, WBTC, XDAI } from "~/data/token-contracts";
 import { Combobox, type ComboboxOption } from "../combobox";
 import { TokenLabel } from "./token-label";
 
@@ -152,6 +152,24 @@ export function getDefaultTokenOptions(chainId: number): ComboboxOption[] {
       name: isGnosis ? "Bridged USDC" : "USD Coin",
       decimals: 6,
     });
+  }
+
+  if (USDT[chainId]) {
+    const isUsdt0 = [130, 137, 42161].includes(chainId);
+    tokens.push({
+      address: USDT[chainId],
+      symbol: isUsdt0 ? "USDT0" : "USDT",
+      name: isUsdt0 ? "USDT0" : "Tether USD",
+      decimals: 6,
+    });
+  }
+
+  if (DAI[chainId]) {
+    tokens.push({ address: DAI[chainId], symbol: "DAI", name: "Dai Stablecoin", decimals: 18 });
+  }
+
+  if (USDS[chainId]) {
+    tokens.push({ address: USDS[chainId], symbol: "USDS", name: "USDS Stablecoin", decimals: 18 });
   }
 
   // Add WBTC if available for this chain

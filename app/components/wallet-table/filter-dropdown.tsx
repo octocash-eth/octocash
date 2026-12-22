@@ -1,7 +1,6 @@
 import type { LucideIcon } from "lucide-react";
-import { ChevronDown } from "lucide-react";
 import { Fragment, type ReactNode } from "react";
-
+import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import {
   DropdownMenu,
@@ -12,6 +11,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
+import { ToolbarButton } from "./toolbar";
 
 export interface FilterOption {
   /** Filter value written to the column filter when this option is checked. */
@@ -34,12 +34,14 @@ interface FilterDropdownProps {
 }
 
 /** How many filter values are active; nothing when there are none. */
-export function FilterCount({ count }: { count: number }) {
+export function FilterCount({ count, className }: { count: number; className?: string }) {
   if (count === 0) return null;
   return (
     <>
       {" "}
-      <span className="rounded-full bg-primary px-2 py-0.5 text-xs text-primary-foreground">{count}</span>
+      <span className={cn("rounded-full bg-primary px-2 py-0.5 text-xs text-primary-foreground", className)}>
+        {count}
+      </span>
     </>
   );
 }
@@ -54,7 +56,6 @@ export function FilterDropdown({
   emptyMessage,
   isSingle = false,
 }: FilterDropdownProps) {
-  const Icon = icon;
   const selectedCount = selectedValues.length;
   const items = options.map(({ value, label, heading }) => (
     <Fragment key={value}>
@@ -78,14 +79,10 @@ export function FilterDropdown({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="lg">
-          <Icon />
-          {label}
-          <FilterCount count={selectedCount} />
-          {selectedCount === 0 && <ChevronDown />}
-        </Button>
+        <ToolbarButton icon={icon} label={label} count={selectedCount} />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-56">
+      {/* It opens while its button may still move. */}
+      <DropdownMenuContent align="start" updatePositionStrategy="always" className="w-56">
         {options.length > 0 ? (
           isSingle ? (
             <DropdownMenuRadioGroup value={selectedValues[0] ?? ""} onValueChange={onToggle}>

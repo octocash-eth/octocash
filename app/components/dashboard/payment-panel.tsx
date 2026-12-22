@@ -148,6 +148,28 @@ export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, o
 
       <div className="grid grid-cols-2 gap-2.5">
         <div className="min-w-0">
+          <label htmlFor={ids.chain} className={labelClass}>
+            Chain
+          </label>
+          <Select value={String(fields.chainId)} onValueChange={(chainId) => form.set({ chainId: Number(chainId) })}>
+            <SelectTrigger id={ids.chain} className="h-11 w-full md:h-10">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {supportedChains
+                .filter(({ id }) => form.chainIds.includes(id) || id === fields.chainId)
+                .map((chain) => (
+                  <SelectItem key={chain.id} value={String(chain.id)}>
+                    <span className="flex items-center gap-2">
+                      <ChainIcon chain={chain.name} className="size-4" />
+                      {chain.name}
+                    </span>
+                  </SelectItem>
+                ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="min-w-0">
           <label htmlFor={ids.token} className={labelClass}>
             Token
           </label>
@@ -174,28 +196,6 @@ export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, o
                   </span>
                 </SelectItem>
               ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="min-w-0">
-          <label htmlFor={ids.chain} className={labelClass}>
-            Chain
-          </label>
-          <Select value={String(fields.chainId)} onValueChange={(chainId) => form.set({ chainId: Number(chainId) })}>
-            <SelectTrigger id={ids.chain} className="h-11 w-full md:h-10">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {supportedChains
-                .filter(({ id }) => form.chainIds.includes(id) || id === fields.chainId)
-                .map((chain) => (
-                  <SelectItem key={chain.id} value={String(chain.id)}>
-                    <span className="flex items-center gap-2">
-                      <ChainIcon chain={chain.name} className="size-4" />
-                      {chain.name}
-                    </span>
-                  </SelectItem>
-                ))}
             </SelectContent>
           </Select>
         </div>
