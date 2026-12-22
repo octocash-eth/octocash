@@ -22,7 +22,7 @@
     }
   },
   "files": {
-    "includes": ["app/**/*"]
+    "includes": ["app/**/*", "!!**/.claude"]
   },
   "assist": { "actions": { "source": { "organizeImports": "on" } } }
 }
