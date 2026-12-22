@@ -80,7 +80,7 @@ const KIND_LABELS: Record<HistoryEntry["kind"], string> = { consolidation: "Cons
  * The filters, with only the types, statuses, tokens, chains and wallets that occur. A selected one stays when its last
  * entry goes, or nothing would show why the list is empty.
  */
-function filtersFor(entries: HistoryEntry[], filters: HistoryFilters): HistoryFilter[] {
+function filtersFor(entries: HistoryEntry[], filters: HistoryFilters, isSafe: boolean): HistoryFilter[] {
   const kinds = new Set<string>([...entries.map(({ kind }) => kind), ...filters.kinds]);
   const statuses = new Set([...entries.map(({ status }) => status), ...filters.statuses]);
   const tokens = new Map<string, TokenAmount | undefined>();
@@ -98,7 +98,7 @@ function filtersFor(entries: HistoryEntry[], filters: HistoryFilters): HistoryFi
   const known = new Set([...own, ...external].map((address) => address.toLowerCase()));
   const gone = filters.wallets.filter((address) => !known.has(address.toLowerCase()));
 
-  return [
+  const all: HistoryFilter[] = [
     {
       key: "kinds",
       label: "Type",
@@ -180,6 +180,8 @@ function filtersFor(entries: HistoryEntry[], filters: HistoryFilters): HistoryFi
       ],
     },
   ];
+  // The runs of a Safe all come from it.
+  return isSafe ? all.filter(({ key }) => key !== "wallets") : all;
 }
 
 const selectedIn = (filters: HistoryFilters, key: FilterKey): string[] =>
@@ -206,12 +208,14 @@ interface HistoryToolbarProps {
   onChange: (filters: HistoryFilters) => void;
   /** How many entries are left. */
   shownCount: number;
+  /** The runs of one Safe. */
+  isSafe?: boolean;
 }
 
 /** Search and filters. On mobile the filters share one panel. */
-export function HistoryToolbar({ entries, filters, onChange, shownCount }: HistoryToolbarProps) {
+export function HistoryToolbar({ entries, filters, onChange, shownCount, isSafe = false }: HistoryToolbarProps) {
   const isMobile = useIsMobile();
-  const configs = useMemo(() => filtersFor(entries, filters), [entries, filters]);
+  const configs = useMemo(() => filtersFor(entries, filters, isSafe), [entries, filters, isSafe]);
   const isActive = hasFilters(filters);
   const clear = () => onChange(NO_FILTERS);
   const toggle = ({ key, isSingle }: HistoryFilter, value: string) => {

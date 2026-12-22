@@ -15,6 +15,7 @@ interface TokenListProps {
   canSelectMore: boolean;
   /** Reveals more cards while scrolling instead of showing the table's current page. */
   endless: boolean;
+  isSafe: boolean;
   /** Extra content of a card, such as the amount field of a selected token. */
   renderField?: (token: TokenAmount) => React.ReactNode;
   /** Whether that content needs fixing. */
@@ -28,6 +29,7 @@ export function TokenList({
   isPricePending,
   canSelectMore,
   endless,
+  isSafe,
   renderField,
   isInvalid,
 }: TokenListProps) {
@@ -72,6 +74,7 @@ export function TokenList({
           usd={usdOf(row.original)}
           pricePending={isPricePending(row.original)}
           canSelectMore={canSelectMore}
+          isSafe={isSafe}
           isInvalid={isInvalid?.(row.original)}
         >
           {renderField?.(row.original)}

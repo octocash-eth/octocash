@@ -27,9 +27,9 @@ vi.mock("~/components/site", () => ({
   ),
 }));
 
-vi.mock("~/components/wallet-table", () => ({
-  WalletTable: ({ connectedAddresses }: { connectedAddresses: Address[] }) => (
-    <div data-testid="wallet-table">Wallet Table - {connectedAddresses.length} address(es)</div>
+vi.mock("~/components/dashboard/token-workspace", () => ({
+  TokenWorkspace: ({ addresses }: { addresses: Address[] }) => (
+    <div data-testid="wallet-table">Wallet Table - {addresses.length} address(es)</div>
   ),
 }));
 

@@ -22,6 +22,8 @@ interface BalanceSidebarProps extends TokenPricing {
   modeSwitch?: ReactNode;
   /** Replaces the selection and the pies: the form of the other mode. */
   panel?: ReactNode;
+  /** It is the money of one Safe. */
+  isSafe?: boolean;
 }
 
 export function BalanceSidebar({
@@ -37,13 +39,20 @@ export function BalanceSidebar({
   children,
   modeSwitch,
   panel,
+  isSafe,
 }: BalanceSidebarProps) {
   const total = sumTokens(tokens, { usdOf, isPricePending });
 
   return (
     <aside aria-label="Summary" className="flex min-w-0 flex-col gap-4">
       <div className="rounded-xl border bg-card px-5 pt-[18px] pb-[22px] text-card-foreground">
-        <TotalBalance total={total} isLoading={isLoading} isRefreshing={isRefreshing} onRefresh={onRefresh} />
+        <TotalBalance
+          total={total}
+          isLoading={isLoading}
+          isRefreshing={isRefreshing}
+          onRefresh={onRefresh}
+          isSafe={isSafe}
+        />
         {modeSwitch && <div className="mt-4">{modeSwitch}</div>}
         {panel !== undefined ? (
           <div className="mt-4">{panel}</div>
@@ -64,7 +73,7 @@ export function BalanceSidebar({
       {children === undefined && panel === undefined && (isLoading || total.usd > 0) && (
         <div className="rounded-xl border bg-card px-5 pt-3.5 pb-1.5 text-card-foreground">
           <h2 className="mb-3 font-semibold">Breakdown</h2>
-          <Breakdown tokens={tokens} usdOf={usdOf} isLoading={isLoading} />
+          <Breakdown tokens={tokens} usdOf={usdOf} isLoading={isLoading} isOneWallet={isSafe} />
         </div>
       )}
     </aside>

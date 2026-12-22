@@ -13,17 +13,22 @@ import {
   type PaymentForm,
   type TokenOption,
 } from "~/hooks/use-payment-form";
+import type { AccountsMap } from "~/lib/accounts";
 import { getTokenIconUrl } from "~/lib/tokens";
 import type { TokenAmount } from "~/lib/types";
 import { cn, formatAddress } from "~/lib/utils";
 import { Reason, ReviewButton, useReview } from "./consolidate-panel";
+import { OwnersMustSign } from "./owners-must-sign";
 import { PaymentBox } from "./payment-box";
 import { RecipientField } from "./recipient-field";
 import { BottomBar } from "./selection-bar";
 
 interface PaymentPanelProps {
   form: PaymentForm;
-  /** The person's own tokens, for the tokens offered to pay in. */
+  /** The Safe that pays; none for the connected wallets. */
+  safe?: Address;
+  accounts?: AccountsMap;
+  /** The person's own tokens, or the Safe's, for the tokens offered to pay in. */
   tokens: TokenAmount[];
   isMobile?: boolean;
   /** Mobile only: shows the token list, to tick a token in it. */
@@ -53,7 +58,7 @@ const labelClass = "mb-1.5 block text-sm font-medium";
  * "Send exact amount": recipient, amount, token and chain, what the app picks to pay it, and Review. The amount is what
  * the recipient gets; what is left over stays in the wallet that gathers the money.
  */
-export function PaymentPanel({ form, tokens, isMobile = false, onAddToken }: PaymentPanelProps) {
+export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, onAddToken }: PaymentPanelProps) {
   const formatFiat = useFormatFiat();
   // What a field or the status box already says isn't said again under Review.
   const shownElsewhere = [
@@ -62,12 +67,15 @@ export function PaymentPanel({ form, tokens, isMobile = false, onAddToken }: Pay
     form.message,
   ];
   const blockedReason = shownElsewhere.includes(form.blockedReason) ? null : form.blockedReason;
-  const review = useReview({
-    request: form.request,
-    blockedReason,
-    prepare: form.review,
-    preparingLabel: "Checking network fees…",
-  });
+  const review = useReview(
+    {
+      request: form.request,
+      blockedReason,
+      prepare: form.review,
+      preparingLabel: "Checking network fees…",
+    },
+    safe,
+  );
   const [isAdjusting, setIsAdjusting] = React.useState(false);
   const ids = { amount: React.useId(), amountError: React.useId(), token: React.useId(), chain: React.useId() };
   const { fields } = form;
@@ -178,21 +186,29 @@ export function PaymentPanel({ form, tokens, isMobile = false, onAddToken }: Pay
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {supportedChains.map((chain) => (
-                <SelectItem key={chain.id} value={String(chain.id)}>
-                  <span className="flex items-center gap-2">
-                    <ChainIcon chain={chain.name} className="size-4" />
-                    {chain.name}
-                  </span>
-                </SelectItem>
-              ))}
+              {supportedChains
+                .filter(({ id }) => form.chainIds.includes(id) || id === fields.chainId)
+                .map((chain) => (
+                  <SelectItem key={chain.id} value={String(chain.id)}>
+                    <span className="flex items-center gap-2">
+                      <ChainIcon chain={chain.name} className="size-4" />
+                      {chain.name}
+                    </span>
+                  </SelectItem>
+                ))}
             </SelectContent>
           </Select>
         </div>
       </div>
 
       {hasPick && (
-        <PaymentBox form={form} isAdjusting={isAdjusting} onAdjustingChange={setIsAdjusting} addToken={addToken} />
+        <PaymentBox
+          form={form}
+          isSafe={safe !== undefined}
+          isAdjusting={isAdjusting}
+          onAdjustingChange={setIsAdjusting}
+          addToken={addToken}
+        />
       )}
 
       {form.message && (
@@ -216,13 +232,21 @@ export function PaymentPanel({ form, tokens, isMobile = false, onAddToken }: Pay
       {form.request && form.holding && form.staysEstimate > 0n && (
         <div className="flex flex-col gap-1.5 text-sm leading-5">
           <div className="flex justify-between gap-4 font-semibold">
-            <span>Stays in {formatAddress(form.holding)}</span>
+            <span>Stays in {safe ? "this Safe" : formatAddress(form.holding)}</span>
             <span className="text-right tabular-nums">
               ~{formatPaymentAmount(form.staysEstimate, fields.token.decimals, undefined, "down")} {fields.token.symbol}
             </span>
           </div>
           <p className="text-xs leading-4 text-muted-foreground">A small margin in case prices move.</p>
         </div>
+      )}
+
+      {form.request && (
+        <OwnersMustSign
+          safe={safe}
+          accounts={accounts}
+          chainIds={[fields.chainId, ...form.rows.map(({ token }) => token.chainId)]}
+        />
       )}
 
       {isMobile ? (

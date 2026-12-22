@@ -107,6 +107,8 @@ function valueText(
 
 interface HistoryCardProps {
   entry: HistoryEntry;
+  /** The Safe of the page, which the card calls "This Safe". */
+  safe?: string;
   isOpen: boolean;
   onToggle: () => void;
   /** Null when it is gone. */
@@ -116,7 +118,7 @@ interface HistoryCardProps {
 }
 
 /** One run. Closed it says what went in and out, its value and the date; open also how. */
-export function HistoryCard({ entry, isOpen, onToggle, onDelete, onDeleted }: HistoryCardProps) {
+export function HistoryCard({ entry, safe, isOpen, onToggle, onDelete, onDeleted }: HistoryCardProps) {
   const formatFiat = useFormatFiat();
   const detailsId = useId();
   const toggleId = useId();
@@ -149,7 +151,7 @@ export function HistoryCard({ entry, isOpen, onToggle, onDelete, onDeleted }: Hi
               <Sources tokens={sources} toggleId={toggleId} />
             </p>
             <div className="flex flex-wrap items-center gap-x-1.5 text-[13px] leading-5 text-muted-foreground">
-              <SourcePlace entry={entry} />
+              <SourcePlace entry={entry} safe={safe} />
             </div>
           </div>
         </div>
@@ -167,7 +169,7 @@ export function HistoryCard({ entry, isOpen, onToggle, onDelete, onDeleted }: Hi
               <CutText toggleId={toggleId}>{output}</CutText>
             </p>
             <div className="flex flex-wrap items-center gap-x-1.5 text-[13px] leading-5 text-muted-foreground">
-              <Place chainId={result.chainId} address={recipient} />
+              <Place chainId={result.chainId} address={recipient} safe={safe} />
               {entry.owner === "external" && <Pill>External</Pill>}
             </div>
           </div>
@@ -260,9 +262,13 @@ function Sources({ tokens, toggleId }: { tokens: TokenAmount[]; toggleId: string
 }
 
 /** The chain and wallet it came from, or how many of them. */
-function SourcePlace({ entry: { chainIds, wallets } }: { entry: HistoryEntry }) {
+function SourcePlace({ entry: { chainIds, wallets }, safe }: { entry: HistoryEntry; safe?: string }) {
   if (chainIds.length === 0) return null;
-  if (chainIds.length === 1 && wallets.length === 1) return <Place chainId={chainIds[0]} address={wallets[0]} />;
+  if (chainIds.length === 1 && wallets.length === 1) {
+    return <Place chainId={chainIds[0]} address={wallets[0]} safe={safe} />;
+  }
+  // In a Safe it is always the same one.
+  if (safe) return <span>From {count(chainIds.length, "chain")}</span>;
   return (
     <span>
       From {count(chainIds.length, "chain")}, {count(wallets.length, "wallet")}
@@ -270,14 +276,19 @@ function SourcePlace({ entry: { chainIds, wallets } }: { entry: HistoryEntry }) 
   );
 }
 
-function Place({ chainId, address }: { chainId: number; address: string }) {
+function Place({ chainId, address, safe }: { chainId: number; address: string; safe?: string }) {
+  const isThisSafe = safe !== undefined && safe.toLowerCase() === address.toLowerCase();
   return (
     <>
       <span>{getChainName(chainId)}</span> <span aria-hidden>·</span>{" "}
-      <AddressDisplayRoot address={address} className="min-w-0 gap-1.5">
-        <AddressDisplayAvatar className="size-3.5" />
-        <AddressDisplayText />
-      </AddressDisplayRoot>
+      {isThisSafe ? (
+        <span>This Safe</span>
+      ) : (
+        <AddressDisplayRoot address={address} className="min-w-0 gap-1.5">
+          <AddressDisplayAvatar className="size-3.5" />
+          <AddressDisplayText />
+        </AddressDisplayRoot>
+      )}
     </>
   );
 }

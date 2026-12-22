@@ -13,14 +13,21 @@ import { USDC } from "~/data/token-contracts";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import type { SafeCheck } from "~/hooks/use-enabled-safe-accounts";
 import { useEnabledSafes } from "~/hooks/use-enabled-safes";
-import { type AccountsMap, accountFor, controlledOn, type WalletAccount } from "~/lib/accounts";
+import { type AccountsMap, accountFor, controlledChainIds, controlledOn } from "~/lib/accounts";
 import { isRailgunAddress } from "~/lib/railgun";
 import type { DashboardForm, RunRequest } from "~/lib/run-record";
-import { scopeOfSources } from "~/lib/run-scope";
+import type { RunScope } from "~/lib/run-scope";
 import { capToBalance, getTokenId } from "~/lib/tokens";
 import type { DestinationToken, SourceToken, TokenAmount } from "~/lib/types";
 
 const BASE = 8453;
+const MAINNET = 1;
+
+/** Base, or else another of these chains: mainnet, where fees are highest, only when there is no other. */
+export function defaultChain(chainIds: readonly number[]): number | undefined {
+  if (chainIds.includes(BASE)) return BASE;
+  return chainIds.find((chainId) => chainId !== MAINNET) ?? chainIds[0];
+}
 
 export interface ConsolidationForm {
   /** What the field of each selected token shows, also when nothing was entered there. */
@@ -36,7 +43,7 @@ export interface ConsolidationForm {
   destination: DestinationSelection;
   /** Also takes an update of what is shown, so that a late answer changes only its own part. */
   setDestination(destination: DestinationSelection | ((current: DestinationSelection) => DestinationSelection)): void;
-  /** With Safe tokens selected, the chains where a Safe can receive them. */
+  /** In a Safe, the chains where the person controls it: its money can't go anywhere else. */
   allowedChainIds?: number[];
   betaAccepted: boolean;
   setBetaAccepted(accepted: boolean): void;
@@ -57,7 +64,9 @@ export interface ConsolidationForm {
 }
 
 interface Options {
-  /** The tokens on the dashboard. */
+  /** Whose money it is. The default destination is in it, and each scope has its own form. */
+  scope: RunScope;
+  /** The tokens on the page, all of the scope. */
   tokens: TokenAmount[];
   /** Which of them are selected. */
   rowSelection: RowSelectionState;
@@ -108,16 +117,17 @@ function usdcOn(chainId: number | undefined, isRailgun: boolean): DestinationSel
 
 /**
  * Amounts per selected token and the destination, as the dashboard shows them, and the request that is made of exactly
- * that. Everything lives in the tab's one dashboard form, so it is still there after "Back" from the review.
+ * that. Everything lives in the form that the tab has for this scope, so it is still there after "Back" from the review.
  */
 export function useConsolidationForm({
+  scope,
   tokens,
   rowSelection,
   accounts,
   safeChecks,
   usdOf,
 }: Options): ConsolidationForm {
-  const [form, updateForm] = useDashboardForm();
+  const [form, updateForm] = useDashboardForm(scope);
   const connected = useConnectedAddresses();
 
   const selected = React.useMemo(
@@ -134,18 +144,11 @@ export function useConsolidationForm({
     [selected, amounts],
   );
 
-  // Safe mode: every selected token is in a Safe (the Addresses / Safes tabs never mix them). Planning then only
-  // accepts the source Safe in between. This still offers the chains of the destination Safe too; planning refuses one
-  // where the source Safe isn't.
-  const safeMode = selected.length > 0 && selected.every((token) => isSafe(accounts, token.walletAddress));
+  const safe = scope.kind === "safe" ? getAddress(scope.safe) : undefined;
 
   const [enabledSafes] = useEnabledSafes();
   const hasSelection = selected.length > 0;
-  // Defaults the person never changed follow the tokens: those of Safe tokens differ from those of an address's.
-  const mode = safeMode ? "safes" : "addresses";
-  const isDefaultFor = React.useRef<(f: DashboardForm) => boolean>(() => false);
-  isDefaultFor.current = (f) => !f.isDestinationChosen && hasSelection && f.destinationDefaultsFor !== mode;
-  const isShown = form.isDestinationShown === true && !isDefaultFor.current(form);
+  const isShown = form.isDestinationShown === true;
   const chosen = form.destination;
 
   // Tokens of a Safe also show where it couldn't be checked again, but nothing is planned with them there.
@@ -156,7 +159,7 @@ export function useConsolidationForm({
   );
 
   // Until the panel has shown a destination, the defaults; after that, what is stored, emptied where not allowed.
-  let walletAddress = isShown ? chosen.walletAddress : connected[0] ? getAddress(connected[0]) : undefined;
+  let walletAddress = isShown ? chosen.walletAddress : (safe ?? (connected[0] ? getAddress(connected[0]) : undefined));
   let note = isShown ? (form.destinationNote ?? null) : null;
   // A destination chosen as a Safe is never sent to as a plain address: it waits for the Safe, or empties.
   let isSafeLoading = false;
@@ -185,22 +188,14 @@ export function useConsolidationForm({
     if (isToSafe && !didFail(walletAddress) && !controlledOn(accountFor(accounts, walletAddress as Address), chainId)) {
       return false;
     }
-    return (isToSafe && didFail(walletAddress)) || (safeMode && selected.some((t) => didFail(t.walletAddress)));
+    return (isToSafe && didFail(walletAddress)) || didFail(safe);
   };
 
   const allowedChainIds = React.useMemo(() => {
-    if (!safeMode) return undefined;
-    const chainIds = new Set<number>();
-    const addControlledChains = (account: WalletAccount) => {
-      if (account.kind !== "safe") return;
-      for (const deployment of Object.values(account.deployments)) {
-        if (deployment.controlled) chainIds.add(deployment.chainId);
-      }
-    };
-    for (const token of selected) addControlledChains(accountFor(accounts, token.walletAddress));
-    if (walletAddress && isAddress(walletAddress)) addControlledChains(accountFor(accounts, getAddress(walletAddress)));
-    return [...chainIds];
-  }, [safeMode, selected, accounts, walletAddress]);
+    const account = safe && accountFor(accounts, safe);
+    if (!account) return undefined;
+    return account.kind === "safe" ? controlledChainIds(account) : [];
+  }, [safe, accounts]);
 
   const chainIds = destinationChainIds(walletAddress, accounts, allowedChainIds);
   // Not stored with the destination: it passes when the Safe is checked again.
@@ -208,7 +203,7 @@ export function useConsolidationForm({
   let chainId: number | undefined;
   let tokenInfo: DestinationSelection["tokenInfo"];
   if (!isShown) {
-    chainId = chainIds.includes(BASE) ? BASE : undefined;
+    chainId = defaultChain(chainIds);
     tokenInfo = usdcOn(chainId, isRailgunAddress(walletAddress));
   } else if (isSafeLoading || walletAddress === undefined) {
     // Nothing is known yet of where that Safe is; and without a wallet, where it was is kept.
@@ -236,11 +231,10 @@ export function useConsolidationForm({
         destination,
         isDestinationShown: true,
         destinationNote: note ?? undefined,
-        ...(isShown ? {} : { destinationDefaultsFor: mode }),
       }),
       { isAutomatic: true },
     );
-  }, [isShown, hasSelection, chosen, destination, note, form.destinationNote, updateForm, mode]);
+  }, [isShown, hasSelection, chosen, destination, note, form.destinationNote, updateForm]);
 
   const latestDestination = React.useRef(destination);
   latestDestination.current = destination;
@@ -299,11 +293,11 @@ export function useConsolidationForm({
     return {
       id: `consolidation-${Date.now()}`,
       kind: "consolidation",
-      scope: scopeOfSources(sourceTokens, accounts),
+      scope,
       sourceTokens,
       destinationToken,
       accounts,
-      form: { ...form, isFromSafes: safeMode, isToSafe: !isRailgun && isSafe(accounts, wallet) },
+      form: { ...form, isToSafe: !isRailgun && isSafe(accounts, wallet) },
     };
   }, [
     destination,
@@ -312,7 +306,7 @@ export function useConsolidationForm({
     betaAccepted,
     accounts,
     form,
-    safeMode,
+    scope,
     isSafeLoading,
     isBlocked,
     enabledSafes,
@@ -325,7 +319,7 @@ export function useConsolidationForm({
   const setDestination = React.useCallback(
     (next: DestinationSelection | ((current: DestinationSelection) => DestinationSelection)) =>
       updateForm((f) => {
-        const current = f.isDestinationShown && !isDefaultFor.current(f) ? f.destination : latestDestination.current;
+        const current = f.isDestinationShown ? f.destination : latestDestination.current;
         let chosen = typeof next === "function" ? next(current) : next;
         const isRailgun = isRailgunAddress(chosen.walletAddress);
         // A new chain gets USDC there; a 0zk address only takes the tokens Railgun shields.

@@ -17,7 +17,7 @@ export interface PickerToken {
   decimals: number;
   price: number;
   usd: number;
-  /** 0 same token and chain, 1 USDC elsewhere, 2 other USD-like, 3 other, 4 native, 5 Ethereum, 6 Gnosis. */
+  /** 0 same token and chain, 0.5 same chain when others sign for it, 1 USDC elsewhere, 2 other USD-like, 3 other, 4 native, 5 Ethereum, 6 Gnosis. */
   rank: number;
 }
 
@@ -37,9 +37,20 @@ const min = (a: bigint, b: bigint) => (a < b ? a : b);
 
 const tokenId = (t: TokenAmount) => `${t.chainId}:${t.walletAddress.toLowerCase()}:${t.token.toLowerCase()}`;
 
-function rankOf(t: TokenAmount, target: { token: Address; chainId: number }): number {
+interface Target {
+  token: Address;
+  chainId: number;
+  /**
+   * More than one owner has to sign. A swap on the payment's own network is signed together with it, while money from
+   * another network takes one more round of signatures.
+   */
+  hasCosigners?: boolean;
+}
+
+function rankOf(t: TokenAmount, target: Target): number {
   const sameToken = t.chainId === target.chainId && isAddressEqual(t.token, target.token);
   if (sameToken) return 0;
+  if (target.hasCosigners && t.chainId === target.chainId) return 0.5;
   if (t.chainId === mainnet.id && target.chainId !== mainnet.id) return 5;
   if (t.chainId === gnosis.id && target.chainId !== gnosis.id) return 6;
   const usdc = USDC[t.chainId];
@@ -52,7 +63,7 @@ function rankOf(t: TokenAmount, target: { token: Address; chainId: number }): nu
 
 export function toPickerTokens(
   tokens: TokenAmount[],
-  target: { token: Address; chainId: number },
+  target: Target,
   usdOf: (t: TokenAmount) => number | undefined,
   reserveOf: (chainId: number) => bigint | undefined,
 ): PickerToken[] {

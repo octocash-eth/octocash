@@ -4,8 +4,9 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { stringify } from "superjson";
 import { consolidation, dai, finishedRuns, paidWithSkip, payment, toBase, usdt, WALLET_A } from "test/history-records";
-import { ANA, hash, inService, onChain, safePayment, waitingRun, YOU } from "test/safe-records";
+import { ANA, hash, inService, onChain, SAFE, safePayment, waitingRun, YOU } from "test/safe-records";
 import { afterAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { RunsHistory } from "~/components/history/runs-history";
 import { getPendingSafeTxs, getSafeTx } from "~/lib/api/safe-transaction-service";
 import {
   forgetUnsavedConsolidations,
@@ -68,11 +69,12 @@ function setViewport(kind: "desktop" | "mobile") {
 }
 
 let client = new QueryClient();
+/** The main History, or the one of a Safe. */
+let view: "main" | "safe" = "main";
+const IN_SAFE = { kind: "safe", safe: SAFE } as const;
 const page = () => (
   <QueryClientProvider client={client}>
-    <MemoryRouter>
-      <History />
-    </MemoryRouter>
+    <MemoryRouter>{view === "main" ? <History /> : <RunsHistory scope={IN_SAFE} headingLevel="h2" />}</MemoryRouter>
   </QueryClientProvider>
 );
 function show(...records: ConsolidationState[]) {
@@ -94,6 +96,7 @@ async function askToClear(user: ReturnType<typeof userEvent.setup>) {
 }
 
 beforeEach(() => {
+  view = "main";
   localStorage.clear();
   client = new QueryClient();
   forgetUnsavedConsolidations();
@@ -704,6 +707,50 @@ describe("runs that wait in a Safe", () => {
     vi.mocked(readSafeInfo).mockReset().mockResolvedValue(onChain());
     vi.mocked(getPendingSafeTxs).mockReset().mockResolvedValue([]);
     vi.mocked(getSafeTx).mockReset();
+    view = "safe";
+  });
+
+  test("main History has only runs of accounts; a Safe's History only its own", async () => {
+    view = "main";
+    const { unmount } = show({ ...waitingRun(), id: "of-safe" }, consolidation({ id: "of-wallets" }));
+    expect(cards()).toHaveLength(1);
+    expect(screen.queryByText("Waiting for signatures")).not.toBeInTheDocument();
+    unmount();
+    view = "safe";
+    render(page());
+    expect(cards()).toHaveLength(1);
+    expect(screen.getAllByText("Waiting for signatures").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("This Safe").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: /Wallets/ })).not.toBeInTheDocument();
+    await act(async () => {});
+  });
+
+  test("clearing one History leaves the runs of the other, and says that a request still waits in the Safe", async () => {
+    const { user, unmount } = show({ ...waitingRun(), id: "of-safe" }, consolidation({ id: "of-wallets" }));
+    let dialog = within(await askToClear(user));
+    expect(dialog.getByText(/This will permanently delete the runs of this Safe/)).toBeInTheDocument();
+    expect(dialog.getByText(/A request (still|may still) waits? in this Safe\./)).toBeInTheDocument();
+    await act(async () => {
+      await user.click(dialog.getByRole("button", { name: "Clear all" }));
+    });
+    expect(storedIds()).toEqual(["of-wallets"]);
+    unmount();
+
+    localStorage.clear();
+    view = "main";
+    const again = show({ ...waitingRun(), id: "of-safe" }, consolidation({ id: "of-wallets" }));
+    dialog = within(await askToClear(again.user));
+    expect(dialog.getByText(/The runs of your Safes stay\./)).toBeInTheDocument();
+    await act(async () => {
+      await again.user.click(dialog.getByRole("button", { name: "Clear all" }));
+    });
+    expect(storedIds()).toEqual(["of-safe"]);
+  });
+
+  test("a Safe without runs says so", () => {
+    show(consolidation({ id: "of-wallets" }));
+    expect(screen.getByText("Nothing here yet")).toBeInTheDocument();
+    expect(screen.getByText("What you send or consolidate from this Safe will show up here.")).toBeInTheDocument();
   });
 
   test("looked up, shown under Needs attention, and found by their status", async () => {

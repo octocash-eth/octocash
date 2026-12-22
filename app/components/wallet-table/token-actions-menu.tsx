@@ -25,10 +25,11 @@ interface TokenActionsMenuProps {
   token: TokenAmount;
   /** Says which token the menu is for, such as "USDC on Base, 0x7A3f..C8E2". */
   tokenLabel: string;
+  isSafe?: boolean;
 }
 
 /** The "⋯" menu of a token card. */
-export function TokenActionsMenu({ token, tokenLabel }: TokenActionsMenuProps) {
+export function TokenActionsMenu({ token, tokenLabel, isSafe = false }: TokenActionsMenuProps) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -49,7 +50,7 @@ export function TokenActionsMenu({ token, tokenLabel }: TokenActionsMenuProps) {
         )}
         <DropdownMenuItem onSelect={() => navigator.clipboard.writeText(token.walletAddress)}>
           <Copy />
-          Copy wallet address
+          {isSafe ? "Copy Safe address" : "Copy wallet address"}
         </DropdownMenuItem>
         <DropdownMenuItem
           onSelect={() => window.open(getExplorerUrl(token.chainId, token.token, token.walletAddress), "_blank")}

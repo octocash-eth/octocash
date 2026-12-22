@@ -32,6 +32,7 @@ import { addSend, retireSends } from "~/lib/open-sends";
 import { withAlreadyPaid, withKeptMoney } from "~/lib/payment-topup";
 import type { RunRequest } from "~/lib/run-record";
 import { EMPTY_FORM, priceKey } from "~/lib/run-record";
+import type { RunScope } from "~/lib/run-scope";
 import { findSafeExecution, readSafeInfo } from "~/lib/safe";
 import {
   type ConsolidationState,
@@ -53,7 +54,7 @@ const run = vi.hoisted(() => ({
     retry: vi.fn(),
     skip: vi.fn(),
     replan: vi.fn(),
-    forgetForm: vi.fn(),
+    forgetForms: vi.fn(),
     updateForm: vi.fn(),
     addTopUp: vi.fn(),
     keepMoney: vi.fn(),
@@ -738,6 +739,19 @@ describe("paused", () => {
     expect(document.body).not.toHaveTextContent(MAY_GO_THROUGH);
   });
 
+  test("one owner and a send nobody can tell about: Skip also says that it may still go through", () => {
+    const MAY_GO_THROUGH = "What was sent may still go through, also after you skip this step.";
+    const state = waitingRun(neverPosted(), ERROR_CODES.SEND_UNCERTAIN);
+    const attempt = { nonce: 5, startedAt: 1, sent: [{ hash: `0x${"4".repeat(64)}` as const, isFinalCall: true }] };
+    const plan = state.plan.map((step) => {
+      if (step.status !== "failed" || step.execution?.via !== "safe") return step;
+      return { ...step, attempt, execution: { ...step.execution, threshold: 1 } };
+    });
+    show({ phase: "paused", state: { ...state, plan } });
+    expect(button("Skip and continue")).toBeEnabled();
+    expect(document.body).toHaveTextContent(MAY_GO_THROUGH);
+  });
+
   test("money in a bridge is on its way", () => {
     const plan = withSteps({ status: "success" }, failure(ERROR_CODES.ATTESTATION_TIMEOUT));
     show({ phase: "paused", state: makeRun({ status: "paused", currentStepIndex: 1, plan }) });
@@ -1339,7 +1353,11 @@ describe("payments", () => {
     expect(back).toHaveAttribute("href", "/dashboard");
     await userEvent.click(back);
     expect(run.actions.updateForm).toHaveBeenCalledTimes(1);
-    const raise = run.actions.updateForm.mock.calls[0][0] as (form: typeof EMPTY_FORM) => typeof EMPTY_FORM;
+    const [scope, raise] = run.actions.updateForm.mock.calls[0] as [
+      RunScope,
+      (form: typeof EMPTY_FORM) => typeof EMPTY_FORM,
+    ];
+    expect(scope).toEqual({ kind: "accounts" });
     expect(raise(EMPTY_FORM)).toMatchObject({ mode: "payment", payment: { extra: "3200000" } });
   });
 
@@ -1692,6 +1710,13 @@ describe("a run from a Safe", () => {
     vi.mocked(getSafeTx).mockResolvedValue(inService([YOU]));
     vi.mocked(getPendingSafeTxs).mockResolvedValue([]);
     vi.mocked(findSafeExecution).mockResolvedValue({ kind: "none" });
+  });
+
+  test("while it is still planned, the page is already the Safe's", () => {
+    const { state: _state, ...planning } = safeDraft(safeRun());
+    show({ ...planning, phase: "planning", planningPhase: "gas-data" });
+    expect(bar()).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "This Safe" })).toHaveAttribute("href", `/safe?address=${SAFE}`);
   });
 
   describe("review", () => {
@@ -2262,5 +2287,76 @@ describe("a run from a Safe", () => {
     await act(async () => {});
     expect(document.body.textContent).not.toMatch(/your wallet/i);
     expect(button("Keep the money instead")).toBeEnabled();
+  });
+});
+describe("review 5B: full storage in a Safe", () => {
+  beforeEach(() => {
+    wallet.connected = [YOU];
+    vi.mocked(readSafeInfo).mockResolvedValue(onChain());
+    vi.mocked(getSafeTx).mockResolvedValue(inService([YOU]));
+    vi.mocked(getPendingSafeTxs).mockResolvedValue([]);
+    vi.mocked(findSafeExecution).mockResolvedValue({ kind: "none" });
+  });
+
+  const SAFE_HISTORY = `/safe?address=${SAFE}&tab=history`;
+  const historyLinkIn = (container: HTMLElement) => within(container).getByRole("link", { name: "History" });
+
+  test("paused: the History link is the Safe's", () => {
+    show({ phase: "paused", state: waitingRun(neverPosted(), ERROR_CODES.RUN_NOT_SAVED), canSkip: true });
+    expect(screen.getByText(/Delete old runs in/)).toBeInTheDocument();
+    expect(historyLinkIn(screen.getByText(/Delete old runs in/))).toHaveAttribute("href", SAFE_HISTORY);
+  });
+
+  test("on review too", () => {
+    const state = safeRun();
+    show({
+      phase: "review",
+      state,
+      request: { ...request(state), scope: { kind: "safe", safe: SAFE }, accounts: toAccountsMap(state.accounts) },
+      startError:
+        "We couldn't save this run. Your browser's storage is full, so nothing was sent. Delete old runs in History, then try again.",
+    });
+    expect(historyLinkIn(screen.getByText(/Delete old runs in/))).toHaveAttribute("href", SAFE_HISTORY);
+  });
+});
+
+describe("the bar and links of a Safe's run", () => {
+  beforeEach(() => {
+    wallet.connected = [YOU];
+    vi.mocked(readSafeInfo).mockResolvedValue(onChain());
+    vi.mocked(getSafeTx).mockResolvedValue(inService([YOU]));
+    vi.mocked(getPendingSafeTxs).mockResolvedValue([]);
+    vi.mocked(findSafeExecution).mockResolvedValue({ kind: "none" });
+  });
+
+  test("done: View in History opens the Safe's History", () => {
+    const state = safeRun();
+    const plan = state.plan.map((step) => ({ ...step, status: "success" as const }));
+    show({ phase: "done", state: makeState({ ...state, plan, status: "completed" }) });
+    expect(screen.getByRole("link", { name: "View in History" })).toHaveAttribute(
+      "href",
+      `/safe?address=${SAFE}&tab=history`,
+    );
+  });
+
+  test("one owner that isn't a connected wallet: '1 owner signs', not 'Only you need to sign'", () => {
+    const state = safeRun({}, 1);
+    const safe = Object.values(state.accounts ?? {})[0];
+    if (safe?.kind !== "safe") throw new Error("no Safe");
+    const deployments = Object.fromEntries(
+      Object.entries(safe.deployments).map(([chainId, on]) => [chainId, { ...on, owners: [ANA] }]),
+    );
+    const accounts = { [SAFE.toLowerCase()]: { ...safe, deployments } };
+    show({ phase: "paused", state: { ...state, accounts }, canSkip: true });
+    const bar = within(screen.getByRole("region", { name: "Safe" }));
+    expect(bar.getByText("1 owner signs")).toBeInTheDocument();
+    expect(bar.queryByText("Only you need to sign")).not.toBeInTheDocument();
+  });
+
+  test("no tab is the current page on a run", () => {
+    show({ phase: "paused", state: safeRun(), canSkip: true });
+    const bar = within(screen.getByRole("region", { name: "Safe" }));
+    expect(bar.getByRole("link", { name: "Tokens" })).not.toHaveAttribute("aria-current");
+    expect(bar.getByRole("link", { name: "History" })).not.toHaveAttribute("aria-current");
   });
 });

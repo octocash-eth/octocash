@@ -64,6 +64,9 @@ function shownSafe({ probe, listedChainIds, startsTicked }: Listed): SearchedSaf
 }
 
 /** Looks for the Safes of the connected wallets, only when asked, and stops when the page goes away. */
+/** How long the checks of how the found Safes were made may take together. */
+const CREATION_LIMIT_MS = 20_000;
+
 export function useSafeSearch() {
   const connected = useConnectedAddresses();
   const client = useQueryClient();
@@ -160,9 +163,17 @@ export function useSafeSearch() {
     // What was found the last time doesn't go away because something didn't answer now.
     if (!isComplete) for (const [key, one] of last) if (!safes.has(key)) safes.set(key, { ...one });
     const here = [...[...safes.values()].map(({ probe: { safe } }) => safe.address), ...added.current];
-    await mapWithConcurrency([...safes.values()], PROBE_CONCURRENCY, async (one) => {
-      if (one.startsTicked && !signal.aborted) one.startsTicked = await isOnlyYours(one.probe, here, creationOf);
+    // One limit for all of them together. What isn't known by then starts unticked.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outOfTime = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), CREATION_LIMIT_MS);
     });
+    await mapWithConcurrency([...safes.values()], PROBE_CONCURRENCY, async (one) => {
+      if (one.startsTicked && !signal.aborted) {
+        one.startsTicked = await Promise.race([isOnlyYours(one.probe, here, creationOf), outOfTime]);
+      }
+    });
+    clearTimeout(timer);
     if (signal.aborted) return;
     findings.current = { at, unlisted, safes };
     // An added Safe that the search missed shows something new as well, when what it shows is old.

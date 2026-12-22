@@ -11,7 +11,7 @@ import { receiverTitle } from "~/lib/run-totals";
 import { signatureNeeds } from "~/lib/safe-rounds";
 import { type ConsolidationState, ERROR_CODES } from "~/lib/types";
 import { RunAmounts } from "./run-amounts";
-import { Obstacles, RunLayout } from "./run-layout";
+import { homeOf, Obstacles, RunLayout } from "./run-layout";
 import { PlannedTooLittle, paymentText } from "./run-payment";
 import { feePayersText, SignaturesNeeded } from "./run-signatures";
 import { RunSteps } from "./run-steps";
@@ -62,7 +62,12 @@ export function RunReview({ view, state, otherRun, onStart, onReplan, onRaise = 
                 <span className="text-muted-foreground">{receiverTitle(state, "will")}</span>
                 <span className="font-semibold tabular-nums">{receivedText(state, "will")}</span>
               </p>
-              <Obstacles otherRun={otherRun} missingSigners={missingSigners} startError={startError} />
+              <Obstacles
+                history={homeOf(state).history}
+                otherRun={otherRun}
+                missingSigners={missingSigners}
+                startError={startError}
+              />
               <Button
                 onClick={onStart}
                 isLoading={isStarting}
@@ -88,7 +93,12 @@ export function RunReview({ view, state, otherRun, onStart, onReplan, onRaise = 
           </RunSummary>
         ) : (
           <div className="space-y-3 rounded-xl border border-border bg-card px-5 py-4 text-card-foreground">
-            <Obstacles otherRun={otherRun} missingSigners={[]} startError={startError} />
+            <Obstacles
+              history={homeOf(state).history}
+              otherRun={otherRun}
+              missingSigners={[]}
+              startError={startError}
+            />
             {view.phase === "plan-error" && isPayment && planMissing ? (
               <PlannedTooLittle state={state} missing={planMissing} onRaise={onRaise} />
             ) : view.phase === "plan-error" ? (

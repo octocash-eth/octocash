@@ -9,21 +9,24 @@ interface TotalBalanceProps {
   isLoading: boolean;
   isRefreshing: boolean;
   onRefresh: () => void;
+  /** It is the money of one Safe. */
+  isSafe?: boolean;
 }
 
-export function TotalBalance({ total, isLoading, isRefreshing, onRefresh }: TotalBalanceProps) {
+export function TotalBalance({ total, isLoading, isRefreshing, onRefresh, isSafe = false }: TotalBalanceProps) {
   const formatFiat = useFormatFiat();
+  const label = isSafe ? "Balance in this Safe" : "Total balance";
   const { pricedCount, unpricedCount } = total;
 
   return (
     <div>
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-sm text-muted-foreground">Total balance</p>
+          <p className="text-sm text-muted-foreground">{label}</p>
           {isLoading ? (
             <>
               <Skeleton className="my-1 h-7 w-36" />
-              <span className="sr-only">Loading total balance</span>
+              <span className="sr-only">Loading {isSafe ? "the balance" : "total balance"}</span>
             </>
           ) : (
             <p className="text-[28px] leading-9 font-bold break-words tabular-nums">

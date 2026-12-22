@@ -94,6 +94,8 @@ interface AddressSelectorProps {
   value: string;
   onChange: (value: string) => void;
   options?: ComboboxOption[];
+  /** How an address is called in the list and the field, given the way it is normally shown. */
+  nameOf?: (address: string, shown: React.ReactNode) => React.ReactNode;
   placeholder?: string;
   searchPlaceholder?: string;
   disabled?: boolean;
@@ -111,6 +113,7 @@ export function AddressSelector({
   value,
   onChange,
   options = [],
+  nameOf,
   placeholder = "0x...",
   searchPlaceholder = "Select or paste an address",
   disabled,
@@ -222,11 +225,11 @@ export function AddressSelector({
       return (
         <AddressDisplayRoot address={displayAddress} chainId={chainId} className="gap-2">
           <AddressDisplayAvatar className="size-4" />
-          <AddressDisplayText />
+          {nameOf ? nameOf(displayAddress, <AddressDisplayText />) : <AddressDisplayText />}
         </AddressDisplayRoot>
       );
     },
-    [chainId],
+    [chainId, nameOf],
   );
 
   // Every change and every new value makes an answer that is still on its way worthless: the field holds something else

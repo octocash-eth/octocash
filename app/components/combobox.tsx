@@ -8,6 +8,8 @@ import { cn } from "~/lib/utils";
 
 export interface ComboboxOption {
   value: string;
+  /** Other words that find it, such as the name it is shown with. */
+  keywords?: string;
   removable?: boolean;
 }
 
@@ -60,7 +62,8 @@ export function Combobox({
 
   const filteredOptions = React.useMemo(() => {
     if (!searchValue) return options;
-    return options.filter((option) => option.value.toLowerCase().includes(searchValue.toLowerCase()));
+    const typed = searchValue.toLowerCase();
+    return options.filter((option) => `${option.value} ${option.keywords ?? ""}`.toLowerCase().includes(typed));
   }, [options, searchValue]);
 
   const showAddOption = React.useMemo(() => {

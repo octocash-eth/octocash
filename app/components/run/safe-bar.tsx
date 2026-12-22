@@ -2,6 +2,7 @@ import { ChevronLeft, ShieldCheck } from "lucide-react";
 import { Link } from "react-router";
 import { AddressDisplayAvatar, AddressDisplayRoot } from "~/components/address";
 import { ChainIcons } from "~/components/chain/chain-icons";
+import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { accountFor, type SafeChainDeployment, toAccountsMap } from "~/lib/accounts";
 import { runScope } from "~/lib/run-scope";
 import { ownersText } from "~/lib/safe-rounds";
@@ -15,30 +16,38 @@ export interface SafeOnChain {
   chainId: number;
   owners: number;
   threshold: number;
+  /** Whether a connected wallet is one of the owners. Only then can "you" be the one who signs. */
+  isYours?: boolean;
 }
 
 interface SafeBarProps {
   address: string;
   networks: SafeOnChain[];
-  /** The part of the Safe this page belongs to. */
-  tab: "tokens" | "history";
+  /** The part of the Safe this page belongs to. None for a run, which is neither. */
+  tab: "tokens" | "history" | null;
+  /** The name of the Safe is the heading of the page. */
+  isPageTitle?: boolean;
 }
 
 /** On top of every page of a Safe. Turquoise is only for Safes. */
-export function SafeBar({ address, networks, tab }: SafeBarProps) {
+export function SafeBar({ address, networks, tab, isPageTitle = false }: SafeBarProps) {
+  const Name = isPageTitle ? "h1" : "p";
   const groups = new Map<string, number[]>();
-  for (const { chainId, owners, threshold } of networks) {
-    const text = ownersText(threshold, owners);
+  for (const { chainId, owners, threshold, isYours } of networks) {
+    const text = ownersText(threshold, owners, isYours);
     groups.set(text, [...(groups.get(text) ?? []), chainId]);
   }
   const page = safePage(address);
   return (
     <section
       aria-label="Safe"
-      className="border-b border-safe-strong bg-safe px-4 pt-2.5 pb-4 text-violet-500 [--ring:var(--color-violet-500)]"
+      className="border-b border-safe-strong bg-safe px-4 pt-2.5 pb-4 text-violet-500 max-md:pt-1 max-md:pb-3.5 [--ring:var(--color-violet-500)]"
     >
       <div className="mx-auto w-full max-w-7xl">
-        <Link to="/safes" className="-ml-1 inline-flex h-8 items-center gap-1 text-sm font-medium hover:underline">
+        <Link
+          to="/safes"
+          className="-ml-1 inline-flex h-8 items-center max-md:h-11 gap-1 text-sm font-medium hover:underline"
+        >
           <ChevronLeft aria-hidden className="size-[18px]" />
           All Safes
         </Link>
@@ -48,10 +57,10 @@ export function SafeBar({ address, networks, tab }: SafeBarProps) {
               <AddressDisplayAvatar className="size-11 rounded-lg ring-2 ring-white" />
             </AddressDisplayRoot>
             <div className="min-w-0">
-              <p title={address} className="flex items-center gap-2 text-xl leading-7 font-bold">
+              <Name title={address} className="flex items-center gap-2 text-xl leading-7 font-bold">
                 <ShieldCheck aria-hidden className="size-[18px] shrink-0" />
                 Safe {formatAddress(address)}
-              </p>
+              </Name>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-sm">
                 {[...groups].map(([text, chainIds]) => (
                   <span key={text} className="flex items-center gap-2.5">
@@ -91,10 +100,11 @@ function Tab({ to, isActive, children }: { to: string; isActive: boolean; childr
   );
 }
 
-const toNetwork = ({ chainId, owners, threshold }: SafeChainDeployment): SafeOnChain => ({
+const toNetwork = ({ chainId, owners, threshold }: SafeChainDeployment, connected: readonly string[]): SafeOnChain => ({
   chainId,
   owners: owners.length,
   threshold,
+  isYours: owners.some((owner) => connected.includes(owner.toLowerCase())),
 });
 
 /**
@@ -110,14 +120,18 @@ export function RunSafeBar({
   wait: SafeWait | null;
   request: ReturnType<typeof safeRequestOf>;
 }) {
+  const connected = useConnectedAddresses();
   const scope = state && runScope(state);
   if (!state || scope?.kind !== "safe") return null;
   const account = accountFor(toAccountsMap(state.accounts), scope.safe);
   const saved = account.kind === "safe" ? Object.values(account.deployments).filter((on) => on.controlled) : [];
-  const networks = saved.map(toNetwork).map((network) => {
-    if (wait?.kind !== "waiting" || network.chainId !== request?.record.chainId) return network;
-    const signed = wait.owners.filter((owner) => owner.signed).length;
-    return { ...network, owners: wait.owners.length, threshold: signed + wait.missing };
-  });
-  return <SafeBar address={scope.safe} networks={networks} tab="tokens" />;
+  const you = connected.map((address) => address.toLowerCase());
+  const networks = saved
+    .map((on) => toNetwork(on, you))
+    .map((network) => {
+      if (wait?.kind !== "waiting" || network.chainId !== request?.record.chainId) return network;
+      const signed = wait.owners.filter((owner) => owner.signed).length;
+      return { ...network, owners: wait.owners.length, threshold: signed + wait.missing };
+    });
+  return <SafeBar address={scope.safe} networks={networks} tab={null} />;
 }

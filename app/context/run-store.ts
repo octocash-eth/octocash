@@ -3,6 +3,7 @@ import { type LiveProgress, withRetry, withSkip } from "~/hooks/use-consolidatio
 import { findRecord } from "~/lib/consolidation-store";
 import type { PlanningPhase } from "~/lib/planning-progress";
 import { type DashboardForm, missingSigners, type RunRequest } from "~/lib/run-record";
+import { type RunScope, runScope } from "~/lib/run-scope";
 import type { ConsolidationState } from "~/lib/types";
 
 export type RunPhase =
@@ -65,8 +66,11 @@ export interface RunSnapshot {
   /** The plan being made or reviewed. Gone once it has started. `revision` tells two drafts with the same id apart. */
   draft: { request: RunRequest; revision: number } | null;
   plan: DraftPlan;
-  /** What is chosen on the dashboard, also while its draft is reviewed. Gone when a draft starts or the wallets change. */
-  form: DashboardForm | null;
+  /**
+   * What is chosen on the dashboard and in each Safe, by `scopeKey`, also while a draft of it is reviewed. One goes when
+   * its draft starts, all of them when the wallets change.
+   */
+  forms: Readonly<Record<string, DashboardForm>>;
   /** The last run of this tab. */
   run: { state: ConsolidationState; request: RunRequest | null; warnings: string[] } | null;
   /** The run that is being prepared: waiting for the lock, the wallet and the balances. */
@@ -96,7 +100,7 @@ const EMPTY: RunSnapshot = {
   isEngineOn: false,
   draft: null,
   plan: NO_PLAN,
-  form: null,
+  forms: {},
   run: null,
   startingId: null,
   runningId: null,
@@ -154,12 +158,26 @@ export function missingToGoOn(
 export function pausedRunOf(
   { run, runningId, elsewhereId }: RunSnapshot,
   records: Record<string, ConsolidationState>,
-): { id: string; kind: "consolidation" | "payment" } | null {
+): PausedRun | null {
   if (!run || runningId !== null) return null;
   const { id } = run.state;
   const stored = findRecord(records, id);
   if (!stored || stored.status === "completed" || stored.status === "partial" || elsewhereId === id) return null;
-  return { id, kind: stored.kind ?? "consolidation" };
+  let scope: RunScope = { kind: "accounts" };
+  try {
+    scope = runScope(stored);
+  } catch {
+    // A record too damaged to say whose it is: it is shown as the accounts'.
+  }
+  return { id, kind: stored.kind ?? "consolidation", scope };
+}
+
+/** This tab's last run, which is paused. */
+export interface PausedRun {
+  id: string;
+  kind: "consolidation" | "payment";
+  /** Whose money it uses. */
+  scope: RunScope;
 }
 
 /** What to show for a run, from this tab's snapshot and the stored records. */

@@ -12,6 +12,7 @@ import { forgetUnsavedConsolidations, getSnapshot } from "~/lib/consolidation-st
 import type { ExecuteOptions } from "~/lib/execution";
 import { addSend, allSends, forgetUnsavedSends } from "~/lib/open-sends";
 import { type DashboardForm, EMPTY_FORM, type RunRequest } from "~/lib/run-record";
+import { ACCOUNTS, type RunScope } from "~/lib/run-scope";
 import type { ConsolidationState, TransactionError, TransactionStep } from "~/lib/types";
 import { ERROR_CODES } from "~/lib/types";
 import {
@@ -235,6 +236,8 @@ let view: RunView;
 let actions: ReturnType<typeof useRunActions>;
 let active: ReturnType<typeof useActiveRun>;
 let draftForm: DashboardForm;
+let safeForm: DashboardForm;
+const IN_SAFE: RunScope = { kind: "safe", safe: OTHER };
 const ended = vi.fn();
 const renders = { bystander: 0 };
 
@@ -245,7 +248,8 @@ function Page({ id }: { id: string | null }) {
 function Always() {
   actions = useRunActions();
   active = useActiveRun();
-  [draftForm] = useDashboardForm();
+  [draftForm] = useDashboardForm(ACCOUNTS);
+  [safeForm] = useDashboardForm(IN_SAFE);
   useOnRunEnd(ended);
   return null;
 }
@@ -979,7 +983,6 @@ describe("leaving the app pages in the same tab", () => {
       amounts: { row: "1" },
       destination: {},
       railgunBetaAccepted: false,
-      isFromSafes: false,
       isToSafe: false,
     };
     const withForm = (id: string) => makeRequest({ id, form });
@@ -996,7 +999,7 @@ describe("leaving the app pages in the same tab", () => {
 
     act(() => actions.openDraft(withForm("run-2")));
     expect(draftForm).toMatchObject(form);
-    act(() => actions.forgetForm());
+    act(() => actions.forgetForms());
     expect(draftForm).toBe(EMPTY_FORM);
 
     holdExecution();
@@ -1004,6 +1007,40 @@ describe("leaving the app pages in the same tab", () => {
     await phase("review");
     await call(actions.start);
     expect(view.phase).toBe("running");
+    expect(draftForm).toBe(EMPTY_FORM);
+  });
+
+  test("what is chosen in a Safe never shows in the accounts or in another Safe", async () => {
+    const another: RunScope = { kind: "safe", safe: WALLET as Address };
+    await renderApp();
+    act(() => actions.updateForm(IN_SAFE, (form) => ({ ...form, selection: ["in the Safe"] })));
+    expect(safeForm.selection).toEqual(["in the Safe"]);
+    expect(draftForm).toBe(EMPTY_FORM);
+
+    // Its draft starting, or one of the accounts being opened, leaves the form of the other.
+    act(() => actions.openDraft(makeRequest({ id: "run-1", form: { ...EMPTY_FORM, selection: ["mine"] } })));
+    expect(draftForm.selection).toEqual(["mine"]);
+    expect(safeForm.selection).toEqual(["in the Safe"]);
+    holdExecution();
+    await phase("review");
+    await call(actions.start);
+    expect(view.phase).toBe("running");
+    expect(draftForm).toBe(EMPTY_FORM);
+    expect(safeForm.selection).toEqual(["in the Safe"]);
+
+    act(() =>
+      actions.openDraft(makeRequest({ id: "run-2", scope: another, form: { ...EMPTY_FORM, amounts: { a: "1" } } })),
+    );
+    expect(safeForm.amounts).toEqual({});
+    expect(draftForm).toBe(EMPTY_FORM);
+  });
+
+  test("a wallet change forgets what is chosen everywhere", async () => {
+    await renderApp();
+    act(() => actions.updateForm(IN_SAFE, (form) => ({ ...form, selection: ["in the Safe"] })));
+    act(() => actions.updateForm(ACCOUNTS, (form) => ({ ...form, selection: ["mine"] })));
+    connect(WALLET, OTHER);
+    expect(safeForm).toBe(EMPTY_FORM);
     expect(draftForm).toBe(EMPTY_FORM);
   });
 

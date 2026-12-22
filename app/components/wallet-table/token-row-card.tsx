@@ -18,6 +18,8 @@ interface TokenRowCardProps {
   pricePending: boolean;
   /** False once the selection limit is reached; the card can then only be deselected. */
   canSelectMore: boolean;
+  /** On the page of a Safe: the card says the token's name instead of its wallet, which is the same for all. */
+  isSafe?: boolean;
   /** Shown under the card's main line, and in it from md on, before the value. Clicks in it don't select the card. */
   children?: ReactNode;
   /** Something in `children` needs fixing. */
@@ -33,6 +35,7 @@ export function TokenRowCard({
   usd,
   pricePending,
   canSelectMore,
+  isSafe = false,
   children,
   isInvalid = false,
 }: TokenRowCardProps) {
@@ -99,14 +102,20 @@ export function TokenRowCard({
               <TokenDisplaySymbol data-slot="token-symbol" className="font-semibold" />
               <span className="shrink-[999] truncate text-xs text-muted-foreground">{chainName}</span>
             </div>
-            <AddressDisplayRoot
-              address={token.walletAddress}
-              chainId={token.chainId}
-              className="gap-1.5 text-xs leading-5 text-muted-foreground"
-            >
-              <AddressDisplayAvatar className="size-3.5" />
-              <AddressDisplayText />
-            </AddressDisplayRoot>
+            {isSafe ? (
+              <p title={token.name} className="truncate text-xs leading-5 text-muted-foreground">
+                {token.name || token.symbol}
+              </p>
+            ) : (
+              <AddressDisplayRoot
+                address={token.walletAddress}
+                chainId={token.chainId}
+                className="gap-1.5 text-xs leading-5 text-muted-foreground"
+              >
+                <AddressDisplayAvatar className="size-3.5" />
+                <AddressDisplayText />
+              </AddressDisplayRoot>
+            )}
           </div>
 
           <div
@@ -129,7 +138,7 @@ export function TokenRowCard({
         </TokenDisplayRoot>
 
         <div data-row-action className="md:order-2">
-          <TokenActionsMenu token={token} tokenLabel={tokenLabel} />
+          <TokenActionsMenu token={token} tokenLabel={tokenLabel} isSafe={isSafe} />
         </div>
       </div>
 

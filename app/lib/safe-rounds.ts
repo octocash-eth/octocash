@@ -60,8 +60,9 @@ export function signatureNeeds(state: ConsolidationState): SignatureNeed[] {
   }));
 }
 
-export function ownersText(threshold: number, owners: number): string {
+export function ownersText(threshold: number, owners: number, isYours = true): string {
   if (threshold > 1) return `${threshold} of ${owners} owners sign`;
   // The others can move its money without you.
-  return owners > 1 ? `Any of ${owners} owners can sign alone` : "Only you need to sign";
+  if (owners > 1) return `Any of ${owners} owners can sign alone`;
+  return isYours ? "Only you need to sign" : "1 owner signs";
 }

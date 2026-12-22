@@ -8,8 +8,10 @@ import { forgetTabRuns } from "~/context/tab-runs";
 import { USDC } from "~/data/token-contracts";
 import type { AccountsMap } from "~/lib/accounts";
 import { feeReserve, paymentFee } from "~/lib/payment-picker";
+import { ACCOUNTS, type RunScope } from "~/lib/run-scope";
 import { getTokenId } from "~/lib/tokens";
 import type { ConsolidationState, TokenAmount } from "~/lib/types";
+import type { SafeCheck } from "./use-enabled-safe-accounts";
 import {
   formatExactAmount,
   type PaymentFields,
@@ -74,7 +76,7 @@ vi.mock("~/lib/public-client", async (importOriginal) => ({
 
 const W1 = "0x1111111111111111111111111111111111111111" as Address;
 const W2 = "0x2222222222222222222222222222222222222222" as Address;
-const SAFE = "0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe" as Address;
+const SAFE = getAddress("0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe");
 const R = getAddress("0x9e21c4d7a03b58fe6612da97c0b3f845e1a6b7d4");
 const A = getAddress("0xd8da6bf26964af9d7eed9e03e53415d37aa96045");
 const B = getAddress("0x7a3f51c9b2e84d06f19a8bc35de27640fa91c8e2");
@@ -122,26 +124,40 @@ const usdOf = (t: TokenAmount) => {
 let form: PaymentForm;
 let client: QueryClient;
 function Probe({
+  scope,
   tokens,
+  safeChecks,
   connected,
   accounts,
 }: {
+  scope: RunScope;
   tokens: TokenAmount[];
+  safeChecks?: ReadonlyMap<string, SafeCheck>;
   connected: Address[];
   accounts?: AccountsMap;
 }) {
-  form = usePaymentForm({ tokens, connected, accounts, usdOf });
+  form = usePaymentForm({ scope, tokens, connected, accounts, safeChecks, usdOf });
   return null;
 }
 function renderForm(
   tokens: TokenAmount[],
-  { connected = [W1, W2], accounts }: { connected?: Address[]; accounts?: AccountsMap } = {},
+  {
+    connected = [W1, W2],
+    accounts,
+    safeChecks,
+    scope = ACCOUNTS,
+  }: {
+    connected?: Address[];
+    accounts?: AccountsMap;
+    safeChecks?: ReadonlyMap<string, SafeCheck>;
+    scope?: RunScope;
+  } = {},
 ) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const ui = (list: TokenAmount[]) => (
     <QueryClientProvider client={client}>
       <RunProvider>
-        <Probe tokens={list} connected={connected} accounts={accounts} />
+        <Probe scope={scope} safeChecks={safeChecks} tokens={list} connected={connected} accounts={accounts} />
       </RunProvider>
     </QueryClientProvider>
   );
@@ -457,7 +473,7 @@ describe("what the app can't do", () => {
   test("Safes' tokens are never offered", () => {
     const accounts: AccountsMap = new Map([
       [
-        SAFE,
+        SAFE.toLowerCase(),
         {
           kind: "safe",
           address: SAFE,
@@ -478,6 +494,182 @@ describe("what the app can't do", () => {
     expect(form.holding).toBe(W1);
     expect(form.request?.sourceTokens.map((t) => t.walletAddress)).toEqual([W1]);
     expect(form.request?.destinationToken.walletAddress).toBe(W1);
+  });
+});
+
+describe("from a Safe", () => {
+  const ANOTHER = getAddress("0xb000000000000000000000000000000000000002");
+  const IN_SAFE: RunScope = { kind: "safe", safe: SAFE };
+  const safeOn = (address: Address, chainIds: number[], threshold = 2, notYours: number[] = []) =>
+    [
+      address.toLowerCase(),
+      {
+        kind: "safe" as const,
+        address,
+        ownerAddress: W1,
+        deployments: Object.fromEntries(
+          [...chainIds, ...notYours].map((chainId) => [
+            chainId,
+            {
+              chainId,
+              owners: [W1, A, B],
+              threshold,
+              nonce: 0,
+              version: "1.4.1",
+              controlled: chainIds.includes(chainId),
+            },
+          ]),
+        ),
+        fetchedAt: 0,
+      },
+    ] as const;
+  const mapOf = (...safes: ReturnType<typeof safeOn>[]): AccountsMap => new Map(safes);
+
+  test("only its own tokens pay, only where it is controlled, and it gathers the money itself", () => {
+    const held = usdc(POLYGON, "2000", SAFE);
+    const notControlled = usdc(ARBITRUM, "9000", SAFE);
+    const mine = usdc(BASE, "5000");
+    const other = usdc(BASE, "5000", ANOTHER);
+    renderForm([mine, other, notControlled, held], {
+      scope: IN_SAFE,
+      accounts: mapOf(safeOn(SAFE, [BASE, POLYGON], 2, [ARBITRUM]), safeOn(ANOTHER, [BASE])),
+    });
+    set({ recipient: R, amount: "1000" });
+    expect([...form.candidates.keys()]).toEqual([getTokenId(held)]);
+    expect(form.holding).toBe(SAFE);
+    expect(form.request?.scope).toEqual(IN_SAFE);
+    expect(form.request?.sourceTokens.map((t) => t.walletAddress)).toEqual([SAFE]);
+    expect(form.request?.destinationToken).toMatchObject({ walletAddress: SAFE, chainId: BASE });
+  });
+
+  test("it starts on a network of the Safe, and can't send on another one", () => {
+    const held = usdc(POLYGON, "2000", SAFE);
+    renderForm([held], { scope: IN_SAFE, accounts: mapOf(safeOn(SAFE, [MAINNET, POLYGON], 2, [BASE])) });
+    expect(form.fields.chainId).toBe(POLYGON);
+    expect([...form.chainIds].sort((a, b) => a - b)).toEqual([MAINNET, POLYGON]);
+    set({ recipient: R, chainId: BASE });
+    set({ amount: "100" });
+    expect(form.request).toBeNull();
+    // It is there, but with other owners.
+    expect(form.message).toBe("You can't sign for this Safe on Base. Choose another chain.");
+  });
+
+  test("a network that couldn't be checked says that, and not that the Safe isn't there", () => {
+    const held = usdc(POLYGON, "2000", SAFE);
+    renderForm([held], {
+      scope: IN_SAFE,
+      accounts: mapOf(safeOn(SAFE, [POLYGON])),
+      safeChecks: new Map([[SAFE.toLowerCase(), { status: "read" as const, failedChainIds: [BASE] }]]),
+    });
+    set({ recipient: R, amount: "100", chainId: BASE });
+    set({ amount: "100" });
+    expect(form.request).toBeNull();
+    expect(form.message).toBe("We couldn't check this Safe on Base. Try again, or choose another chain.");
+  });
+
+  test("paying the Safe itself is refused", () => {
+    renderForm([usdc(BASE, "2000", SAFE)], { scope: IN_SAFE, accounts: mapOf(safeOn(SAFE, [BASE])) });
+    set({ recipient: SAFE, amount: "100" });
+    expect(form.message).toBe("Choose a different recipient. The money is already in this Safe.");
+    expect(form.request).toBeNull();
+  });
+
+  test("its owner pays the fees: all of its native coin can pay, and no fee comes on top", () => {
+    const coin = eth(BASE, "1", SAFE);
+    sendFee = { [BASE]: parseUnits("0.01", 18) };
+    reserve = { [BASE]: parseUnits("0.05", 18) };
+    renderForm([coin], { scope: IN_SAFE, accounts: mapOf(safeOn(SAFE, [BASE])) });
+    set({ recipient: R, token: { address: zeroAddress, decimals: 18, symbol: "ETH" } });
+    set({ amount: "1" });
+    expect(amountOf(coin)).toBe(parseUnits("1", 18));
+    expect(form.request).not.toBeNull();
+    expect(feeReserve).not.toHaveBeenCalled();
+    expect(paymentFee).not.toHaveBeenCalled();
+  });
+
+  test("several owners: tokens on the payment's network rank before USDC on other networks", () => {
+    const near = token("DAI", BASE, "3000", { wallet: SAFE });
+    const far = usdc(POLYGON, "3000", SAFE);
+    const view = { scope: IN_SAFE, accounts: mapOf(safeOn(SAFE, [BASE, POLYGON])) };
+    renderForm([far, near], view);
+    set({ recipient: R, amount: "1000" });
+    // With the 1% margin of a token that is swapped.
+    expect([...form.pick.amounts]).toEqual([[getTokenId(near), parseUnits("1010", 6)]]);
+    cleanup();
+    forgetTabRuns();
+
+    renderForm([far, near], { ...view, accounts: mapOf(safeOn(SAFE, [BASE, POLYGON], 1)) });
+    set({ recipient: R, amount: "1000" });
+    expect([...form.pick.amounts.keys()]).toEqual([getTokenId(far)]);
+  });
+
+  test("a ticked token still goes before what the app would pick on the payment's network", () => {
+    const near = token("DAI", BASE, "3000", { wallet: SAFE });
+    const far = usdc(POLYGON, "3000", SAFE);
+    renderForm([far, near], { scope: IN_SAFE, accounts: mapOf(safeOn(SAFE, [BASE, POLYGON])) });
+    set({ recipient: R });
+    act(() => form.toggle(getTokenId(far)));
+    set({ amount: "1000" });
+    expect([...form.pick.amounts.keys()]).toEqual([getTokenId(far)]);
+  });
+
+  test("what is typed in a Safe isn't on the dashboard", () => {
+    const held = usdc(BASE, "2000", SAFE);
+    const accounts = mapOf(safeOn(SAFE, [BASE]));
+    client = new QueryClient();
+    const ui = (scope: RunScope) => (
+      <QueryClientProvider client={client}>
+        <RunProvider>
+          <Probe scope={scope} tokens={[held]} connected={[W1]} accounts={accounts} />
+        </RunProvider>
+      </QueryClientProvider>
+    );
+    const view = render(ui(IN_SAFE));
+    set({ recipient: R, amount: "100" });
+    view.rerender(ui(ACCOUNTS));
+    expect(form.fields).toMatchObject({ recipient: "", amount: "" });
+    view.rerender(ui(IN_SAFE));
+    expect(form.fields).toMatchObject({ recipient: R, amount: "100" });
+  });
+});
+
+describe("a Safe of the person receives", () => {
+  const accounts: AccountsMap = new Map([
+    [
+      SAFE.toLowerCase(),
+      {
+        kind: "safe",
+        address: SAFE,
+        ownerAddress: W1,
+        deployments: {
+          [BASE]: { chainId: BASE, owners: [W1], threshold: 1, nonce: 0, version: "1.4.1", controlled: true },
+        },
+        fetchedAt: 0,
+      },
+    ],
+  ]);
+
+  test("only on the networks where that Safe is theirs", () => {
+    renderForm([usdc(BASE, "1000")], { accounts });
+    set({ recipient: SAFE, amount: "100" });
+    expect(form.recipientNote).toEqual({ kind: "own", text: "This is one of your Safes." });
+    expect(form.chainIds).toEqual([BASE]);
+    expect(form.request).not.toBeNull();
+    set({ chainId: ARBITRUM });
+    expect(form.request).toBeNull();
+    expect(form.message).toBe("That Safe isn't on Arbitrum One. Choose another chain.");
+  });
+
+  test.each<[SafeCheck["status"], string]>([
+    ["loading", "Checking that Safe…"],
+    ["unread", "We couldn't check that Safe. Try again later."],
+  ])("one that is %s isn't paid as if it were any address", (status, text) => {
+    renderForm([usdc(BASE, "1000")], {
+      safeChecks: new Map([[SAFE.toLowerCase(), { status, failedChainIds: [] }]]),
+    });
+    set({ recipient: SAFE, amount: "100" });
+    expect(form.message).toBe(text);
+    expect(form.request).toBeNull();
   });
 });
 
@@ -630,3 +822,33 @@ function paid(recipient: Address, at: number, outcome: "paid" | "not-sent" | nul
     updatedAt: at,
   } as ConsolidationState;
 }
+describe("review 5B: a Safe of the person that is on the network, but not theirs there", () => {
+  test("paying it there is refused without saying that it isn't there", () => {
+    const deployment = (chainId: number, owners: Address[], controlled: boolean) => ({
+      chainId,
+      owners,
+      threshold: 1,
+      nonce: 0,
+      version: "1.4.1",
+      controlled,
+    });
+    const accounts: AccountsMap = new Map([
+      [
+        SAFE.toLowerCase(),
+        {
+          kind: "safe",
+          address: SAFE,
+          ownerAddress: W1,
+          deployments: { [BASE]: deployment(BASE, [W1], true), [ARBITRUM]: deployment(ARBITRUM, [A, B], false) },
+          fetchedAt: 0,
+        },
+      ],
+    ]);
+    renderForm([usdc(BASE, "1000")], { accounts });
+    set({ recipient: SAFE, amount: "100" });
+    set({ chainId: ARBITRUM });
+    expect(form.request).toBeNull();
+    expect(form.message).toMatch(/Arbitrum One/);
+    expect(form.message).not.toMatch(/isn't on Arbitrum One/);
+  });
+});

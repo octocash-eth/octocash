@@ -9,13 +9,16 @@ interface BreakdownProps {
   tokens: readonly TokenAmount[];
   usdOf: (token: TokenAmount) => number | undefined;
   isLoading: boolean;
+  /** All of it is in the same wallet, so there is nothing to compare by wallet. */
+  isOneWallet?: boolean;
 }
 
-/** The three pies, side by side when there is room. Expects at least one token with a price, unless loading. */
-export function Breakdown({ tokens, usdOf, isLoading }: BreakdownProps) {
+/** The pies, side by side when there is room. Expects at least one token with a price, unless loading. */
+export function Breakdown({ tokens, usdOf, isLoading, isOneWallet = false }: BreakdownProps) {
+  const groupings = isOneWallet ? GROUPINGS.filter((by) => by !== "wallet") : GROUPINGS;
   return (
     <div className="flex flex-wrap gap-x-8">
-      {GROUPINGS.map((by) =>
+      {groupings.map((by) =>
         isLoading ? (
           <PieSection key={by} title={PIE_TITLES[by]}>
             <Skeleton className="size-20 shrink-0 rounded-full" />

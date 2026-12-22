@@ -21,7 +21,7 @@ import {
 } from "~/lib/types";
 import { cn, dateText, formatAddress } from "~/lib/utils";
 import { CopyLinkButton } from "./copy-link-button";
-import { Obstacles } from "./run-layout";
+import { homeOf, Obstacles } from "./run-layout";
 
 /** "2,000.00 USDC": the exact amount of a payment. */
 export function paymentText(state: ConsolidationState): string {
@@ -179,7 +179,7 @@ export function ShortChoices({ state, actions, isDisabled, isStarting, ...obstac
 
   return (
     <div className="mt-2 w-full space-y-3">
-      <Obstacles {...obstacles} neededTo="continue" />
+      <Obstacles history={homeOf(state).history} {...obstacles} neededTo="continue" />
       {isLoading ? (
         <p role="status">Looking for a token to add…</p>
       ) : (
@@ -248,6 +248,7 @@ export function PaidBeforeList({ state, paidBefore }: { state: ConsolidationStat
 
 /** The same payment had arrived already: end this run, or pay them once more on purpose. */
 export function PaidBeforeChoices({
+  state,
   actions,
   onPayAgain,
   isDisabled,
@@ -257,7 +258,7 @@ export function PaidBeforeChoices({
   const isOff = isDisabled || isStarting;
   return (
     <div className="mt-2 w-full space-y-3">
-      <Obstacles {...obstacles} neededTo="send a second payment" />
+      <Obstacles history={homeOf(state).history} {...obstacles} neededTo="send a second payment" />
       <div className={rowClass}>
         <Button onClick={actions.closeAsPaid} disabled={isOff} className={buttonClass}>
           Close, it's paid
@@ -332,7 +333,12 @@ export function UnsureChoices({
 
   return (
     <div className="mt-2 w-full space-y-3">
-      <Obstacles {...obstacles} startError={mode === "hash" ? null : startError} neededTo="continue" />
+      <Obstacles
+        history={homeOf(state).history}
+        {...obstacles}
+        startError={mode === "hash" ? null : startError}
+        neededTo="continue"
+      />
       {mode === "choose" && (
         <>
           <div className={rowClass}>

@@ -12,10 +12,19 @@ interface MobileTotalProps extends TokenPricing {
   isLoading: boolean;
   isRefreshing: boolean;
   onRefresh: () => void;
+  isSafe?: boolean;
 }
 
 /** The total on mobile, with the pies one tap away. */
-export function MobileTotal({ tokens, usdOf, isPricePending, isLoading, isRefreshing, onRefresh }: MobileTotalProps) {
+export function MobileTotal({
+  tokens,
+  usdOf,
+  isPricePending,
+  isLoading,
+  isRefreshing,
+  onRefresh,
+  isSafe,
+}: MobileTotalProps) {
   const [isOpen, setIsOpen] = useState(false);
   const breakdownId = useId();
   const total = sumTokens(tokens, { usdOf, isPricePending });
@@ -23,7 +32,13 @@ export function MobileTotal({ tokens, usdOf, isPricePending, isLoading, isRefres
 
   return (
     <div>
-      <TotalBalance total={total} isLoading={isLoading} isRefreshing={isRefreshing} onRefresh={onRefresh} />
+      <TotalBalance
+        total={total}
+        isLoading={isLoading}
+        isRefreshing={isRefreshing}
+        onRefresh={onRefresh}
+        isSafe={isSafe}
+      />
       {hasBreakdown && (
         <Button
           variant="link"
@@ -38,7 +53,7 @@ export function MobileTotal({ tokens, usdOf, isPricePending, isLoading, isRefres
       )}
       {hasBreakdown && isOpen && (
         <div id={breakdownId} className="mt-1.5 rounded-xl border bg-card px-4 [&_section:first-child]:border-t-0">
-          <Breakdown tokens={tokens} usdOf={usdOf} isLoading={isLoading} />
+          <Breakdown tokens={tokens} usdOf={usdOf} isLoading={isLoading} isOneWallet={isSafe} />
         </div>
       )}
     </div>

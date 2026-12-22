@@ -6,8 +6,10 @@ import { useDashboardForm } from "~/context/run-provider";
 import { usePriceMap, useRegisterPrices } from "~/context/token-price-provider";
 import { chains, supportedChains } from "~/data/supported-chains";
 import { USDC } from "~/data/token-contracts";
+import { defaultChain } from "~/hooks/use-consolidation-form";
 import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
-import { type AccountsMap, accountFor } from "~/lib/accounts";
+import type { SafeCheck } from "~/hooks/use-enabled-safe-accounts";
+import { type AccountsMap, accountFor, controlledChainIds, controlledOn, type SafeAccount } from "~/lib/accounts";
 import { chooseHoldingWallet, formatPaymentAmount } from "~/lib/payment";
 import {
   covers,
@@ -24,6 +26,7 @@ import {
 import { getPublicClient } from "~/lib/public-client";
 import { isRailgunAddress } from "~/lib/railgun";
 import type { DashboardForm, PaymentFormState, RunRequest, TokenOption } from "~/lib/run-record";
+import type { RunScope } from "~/lib/run-scope";
 import { getTokenId } from "~/lib/tokens";
 import type { ConsolidationState, SourceToken, TokenAmount } from "~/lib/types";
 
@@ -36,7 +39,7 @@ export const FEE_REFRESH_MS = 60_000;
 /** A slider within 1.5% of an end snaps to it. */
 const SNAP_PER_MILLE = 15n;
 /** Where a ticked token goes when it replaces nothing: after what is already in place, before the app's choices. */
-const TICKED_RANK = 0.5;
+const TICKED_RANK = 0.25;
 
 export interface PaymentFields {
   recipient: string;
@@ -53,6 +56,8 @@ export interface RecipientNote {
 export interface PaymentForm {
   fields: PaymentFields;
   set(patch: Partial<PaymentFields>): void;
+  /** Where can be paid: everywhere, but a Safe only pays and gets money where the person controls it. */
+  chainIds: number[];
   recipientNote: RecipientNote | null;
   /** The address that would be paid: typed, or what the name resolved to. Null while unknown or not allowed. */
   recipientAddress: Address | null;
@@ -107,9 +112,13 @@ export interface PaymentRow {
 }
 
 interface Options {
+  /** Whose money pays. A Safe pays from itself and gathers the money in itself; accounts never use a Safe. */
+  scope: RunScope;
   tokens: TokenAmount[];
   connected: readonly Address[];
   accounts?: AccountsMap;
+  /** How far each enabled Safe in `accounts` got, by lowercase address. */
+  safeChecks?: ReadonlyMap<string, SafeCheck>;
   usdOf: (token: TokenAmount) => number | undefined;
   /** Off while the form isn't on screen: then nothing is looked up or read again. */
   isActive?: boolean;
@@ -135,8 +144,10 @@ export function withPaymentRaised(form: DashboardForm, by: bigint): DashboardFor
 }
 
 /** Which form the sidebar shows. Switching keeps both. */
-export function usePaymentMode(): ["consolidate" | "payment", (mode: "consolidate" | "payment") => void] {
-  const [form, updateForm] = useDashboardForm();
+export function usePaymentMode(
+  scope: RunScope,
+): ["consolidate" | "payment", (mode: "consolidate" | "payment") => void] {
+  const [form, updateForm] = useDashboardForm(scope);
   const setMode = React.useCallback(
     (mode: "consolidate" | "payment") => updateForm((f) => (f.mode === mode ? f : { ...f, mode })),
     [updateForm],
@@ -162,11 +173,13 @@ export const RECIPIENT_TEXT = {
   notFound: (name: string) => `No address found for ${name}.`,
   lookupFailed: (name: string) => `Couldn't look up ${name}. Try again.`,
   own: "This is one of your own wallets.",
+  ownSafe: "This is one of your Safes.",
   paidBefore: (date: string) => `You last sent here on ${date}.`,
   new: "You haven't sent to this address before. Check every character.",
 } as const;
 
 export const ONLY_WALLET = "Choose a different recipient. This is already your wallet.";
+export const SAME_SAFE = "Choose a different recipient. The money is already in this Safe.";
 
 function parseRecipient(text: string): Recipient {
   const value = text.trim();
@@ -225,9 +238,9 @@ export function lastPaidAt(records: readonly ConsolidationState[], address: Addr
 }
 
 interface PickContext {
-  /** Tokens that may pay: connected, not in a Safe, not in the recipient's wallet. */
+  /** Tokens that may pay: of the scope, not in the recipient's wallet. */
   sources: TokenAmount[];
-  target: { token: Address; chainId: number; decimals: number; price: number | undefined };
+  target: { token: Address; chainId: number; decimals: number; price: number | undefined; hasCosigners: boolean };
   usdOf: (token: TokenAmount) => number | undefined;
   reserveOf: (chainId: number) => bigint | undefined;
 }
@@ -310,12 +323,25 @@ const CHECKING_FEES = "Checking network fees…";
 
 /**
  * The "Send exact amount" form: recipient, amount, token and chain, the tokens the app picks to pay it, the person's
- * changes to that pick, and the request for the run page. It lives in the tab's one dashboard form, beside the
- * consolidation, so it is still there after "Back" from the review.
+ * changes to that pick, and the request for the run page. It lives in the form that the tab has for this scope, beside
+ * the consolidation, so it is still there after "Back" from the review.
  */
-export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = true }: Options): PaymentForm {
-  const [form, updateForm] = useDashboardForm();
-  const state = form.payment ?? DEFAULT_PAYMENT;
+export function usePaymentForm({
+  scope,
+  tokens,
+  connected,
+  accounts,
+  safeChecks,
+  usdOf,
+  isActive = true,
+}: Options): PaymentForm {
+  const [form, updateForm] = useDashboardForm(scope);
+  const safe = scope.kind === "safe" ? getAddress(scope.safe) : null;
+  const safeAccount = safe ? safeOf(accounts, safe) : undefined;
+  // Of a Safe that isn't read yet nothing is known, so Base has to do.
+  const firstChain = safeAccount ? defaultChain(controlledChainIds(safeAccount)) : undefined;
+  const initial = React.useMemo(() => defaultPayment(firstChain), [firstChain]);
+  const state = form.payment ?? initial;
   const { consolidations } = useConsolidationRecords();
   const queryClient = useQueryClient();
   const fields: PaymentFields = React.useMemo(
@@ -325,8 +351,8 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
 
   const updatePayment = React.useCallback(
     (change: (p: PaymentFormState) => PaymentFormState) =>
-      updateForm((f) => ({ ...f, payment: change(f.payment ?? DEFAULT_PAYMENT) })),
-    [updateForm],
+      updateForm((f) => ({ ...f, payment: change(f.payment ?? initial) })),
+    [updateForm, initial],
   );
 
   // Recipient
@@ -367,7 +393,10 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
   else if (recipientAddress) {
     const paidAt = lastPaidAt(consolidations, recipientAddress);
     recipientNote = isOwnAddress(recipientAddress)
-      ? { kind: "own", text: RECIPIENT_TEXT.own }
+      ? {
+          kind: "own",
+          text: safeOf(accounts, recipientAddress) ? RECIPIENT_TEXT.ownSafe : RECIPIENT_TEXT.own,
+        }
       : paidAt !== null
         ? { kind: "paid-before", text: RECIPIENT_TEXT.paidBefore(shortDate(paidAt)) }
         : { kind: "new", text: RECIPIENT_TEXT.new };
@@ -377,22 +406,27 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
   const { raw: amountRaw, error: amountError } = parsePaymentAmount(state.amount, state.token);
   const extra = BigInt(state.extra ?? "0");
 
-  // What can pay: the person's own wallets, never a Safe.
+  // What can pay: the person's own wallets and never a Safe, or this Safe and nothing else.
   const own = React.useMemo(
     () =>
-      tokens.filter(
-        (t) =>
-          t.amount > 0n &&
-          accountFor(accounts, t.walletAddress).kind !== "safe" &&
-          connected.some((w) => isAddressEqual(w, t.walletAddress)),
-      ),
-    [tokens, accounts, connected],
+      tokens.filter(({ amount, walletAddress, chainId }) => {
+        if (amount <= 0n) return false;
+        const account = accountFor(accounts, walletAddress);
+        if (safe)
+          return account.kind === "safe" && isAddressEqual(walletAddress, safe) && controlledOn(account, chainId);
+        return account.kind !== "safe" && connected.some((w) => isAddressEqual(w, walletAddress));
+      }),
+    [tokens, accounts, connected, safe],
   );
 
-  // Native coin kept for fees, from the network's fees of now.
+  // Native coin kept for fees, from the network's fees of now. A Safe's owner pays the fees, so it keeps nothing.
+  const paysFees = safe === null;
   const nativeChains = React.useMemo(
-    () => [...new Set(own.filter((t) => t.token === zeroAddress).map((t) => t.chainId))].sort((a, b) => a - b),
-    [own],
+    () =>
+      paysFees
+        ? [...new Set(own.filter((t) => t.token === zeroAddress).map((t) => t.chainId))].sort((a, b) => a - b)
+        : [],
+    [own, paysFees],
   );
   const reserveQueries = useQueries({
     queries: nativeChains.map((chainId) => ({
@@ -409,7 +443,7 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
   );
 
   // A payment in the native coin also pays for its own sending out of what is gathered.
-  const isNativeTarget = state.token.address === zeroAddress;
+  const isNativeTarget = paysFees && state.token.address === zeroAddress;
   const feeOfPayment = useQuery({
     ...paymentFeeQuery(state.chainId),
     enabled: isActive && isNativeTarget,
@@ -437,8 +471,12 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
         .reduce((sum, t) => sum + t.amount, 0n),
     [own, state.chainId],
   );
-  const holdingFor = (recipientOrZero: Address) =>
-    chooseHoldingWallet({
+  const holdingFor = (recipientOrZero: Address) => {
+    if (safe) {
+      const canHold = safeAccount !== undefined && controlledOn(safeAccount, state.chainId);
+      return canHold && !isAddressEqual(safe, recipientOrZero) ? safe : null;
+    }
+    return chooseHoldingWallet({
       tokens: own,
       connected,
       accounts,
@@ -447,8 +485,41 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
       recipient: recipientOrZero,
       nativeOf,
     });
+  };
   const holding = holdingFor(recipientAddress ?? zeroAddress);
   const isOnlyWallet = holding === null && recipientAddress !== null && holdingFor(zeroAddress) !== null;
+
+  // Money for a Safe of the person is only theirs where they control it.
+  const receiver = recipientAddress ? safeOf(accounts, recipientAddress) : undefined;
+  const ends = [safeAccount, receiver].filter((account) => account !== undefined);
+  const chainIds = supportedChains
+    .map(({ id }) => id as number)
+    .filter((chainId) => ends.every((account) => controlledOn(account, chainId)));
+  const blockingSafe = ends.find((account) => !controlledOn(account, state.chainId));
+  let chainMessage: string | null = null;
+  if (blockingSafe) {
+    const isThis = blockingSafe === safeAccount;
+    const name = chainName(state.chainId);
+    const isUnchecked = safeChecks?.get(blockingSafe.address.toLowerCase())?.failedChainIds.includes(state.chainId);
+    // It can be there with other owners: then it is there, but not the person's.
+    const isThere = blockingSafe.deployments[state.chainId] !== undefined;
+    chainMessage = isUnchecked
+      ? `We couldn't check ${isThis ? "this" : "that"} Safe on ${name}. Try again, or choose another chain.`
+      : isThere
+        ? `You can't sign for ${isThis ? "this" : "that"} Safe on ${name}. Choose another chain.`
+        : isThis
+          ? `This Safe can't send on ${name}. Choose another chain.`
+          : `That Safe isn't on ${name}. Choose another chain.`;
+  } else if (recipientAddress && !receiver) {
+    // One of the person's Safes, but where it is isn't known.
+    const status = safeChecks?.get(recipientAddress.toLowerCase())?.status;
+    if (status === "loading") chainMessage = "Checking that Safe…";
+    if (status === "unread") chainMessage = "We couldn't check that Safe. Try again later.";
+  }
+
+  const hasCosigners =
+    safeAccount !== undefined &&
+    Object.values(safeAccount.deployments).some(({ controlled, threshold }) => controlled && threshold > 1);
 
   const ctx: PickContext = React.useMemo(
     () => ({
@@ -458,11 +529,12 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
         chainId: state.chainId,
         decimals: state.token.decimals,
         price: targetPrice,
+        hasCosigners,
       },
       usdOf,
-      reserveOf: (chainId: number) => reserves.get(chainId),
+      reserveOf: (chainId: number) => (paysFees ? reserves.get(chainId) : 0n),
     }),
-    [own, recipientAddress, state.token, state.chainId, targetPrice, usdOf, reserves],
+    [own, recipientAddress, state.token, state.chainId, targetPrice, hasCosigners, usdOf, reserves, paysFees],
   );
   const targetRaw = (amountRaw ?? 0n) + extra + (sendFee ?? 0n);
   const picked = React.useMemo(() => pickWith(ctx, state, targetRaw), [ctx, state, targetRaw]);
@@ -504,7 +576,8 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
   const isBeyondAll = hasAmount && isFeeKnown && pick.missing > 0n && targetRaw > picked.max;
   const isShort = hasAmount && isFeeKnown && pick.missing > 0n && !isBeyondAll;
   let message: string | null = null;
-  if (hasAmount && isOnlyWallet) message = ONLY_WALLET;
+  if (chainMessage) message = chainMessage;
+  else if (hasAmount && isOnlyWallet) message = safe ? SAME_SAFE : ONLY_WALLET;
   else if (isBeyondAll) {
     const besides = extra + (sendFee ?? 0n);
     const most = picked.max > besides ? picked.max - besides : 0n;
@@ -544,7 +617,7 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
     return {
       id: `payment-${Date.now()}`,
       kind: "payment",
-      scope: { kind: "accounts" },
+      scope,
       sourceTokens,
       destinationToken: {
         token: state.token.address,
@@ -562,11 +635,13 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
       },
     };
   };
-  const request = isResolving || isOnlyWallet || !isFeeKnown ? null : build(picked, recipientAddress, holding);
+  const request =
+    isResolving || isOnlyWallet || chainMessage || !isFeeKnown ? null : build(picked, recipientAddress, holding);
   const latestBuild = React.useRef(build);
   latestBuild.current = build;
-  const latestRecipient = React.useRef({ recipientAddress, holding, isResolving, isOnlyWallet });
-  latestRecipient.current = { recipientAddress, holding, isResolving, isOnlyWallet };
+  const isRefused = isOnlyWallet || chainMessage !== null;
+  const latestRecipient = React.useRef({ recipientAddress, holding, isResolving, isRefused });
+  latestRecipient.current = { recipientAddress, holding, isResolving, isRefused };
   const latestState = React.useRef(state);
   latestState.current = state;
 
@@ -585,10 +660,10 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
 
   const review = React.useCallback(async (): Promise<RunRequest | null> => {
     const { ctx: before, targetRaw: raw, sendFee: feeBefore } = latest.current;
-    const { chainId: payChain, token: payToken } = latestState.current;
+    const { chainId: payChain } = latestState.current;
     const fresh = new Map<number, bigint | undefined>();
     const readFee = async (): Promise<bigint | null> => {
-      if (payToken.address !== zeroAddress) return 0n;
+      if (!isNativeTarget) return 0n;
       try {
         return await queryClient.fetchQuery({ ...paymentFeeQuery(payChain), staleTime: 0 });
       } catch {
@@ -613,13 +688,13 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
       recipientAddress: payee,
       holding: owner,
       isResolving: resolving,
-      isOnlyWallet: only,
+      isRefused: refused,
     } = latestRecipient.current;
-    if (resolving || only) return null;
+    if (resolving || refused) return null;
     // The target with the fee of now in place of the one it was picked with.
     const target = raw - (feeBefore ?? 0n) + fee;
     return latestBuild.current(pickWith(now, latestState.current, target), payee, owner);
-  }, [nativeChains, queryClient]);
+  }, [nativeChains, isNativeTarget, queryClient]);
 
   // Changes by the person
   const set = React.useCallback(
@@ -709,6 +784,7 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
   return {
     fields,
     set,
+    chainIds,
     recipientNote,
     recipientAddress,
     recipientName: recipient.kind === "name" ? recipient.name : null,
@@ -741,7 +817,10 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
   };
 }
 
-const DEFAULT_PAYMENT = defaultPayment();
+function safeOf(accounts: AccountsMap | undefined, address: Address): SafeAccount | undefined {
+  const account = accountFor(accounts, address);
+  return account.kind === "safe" ? account : undefined;
+}
 
 function chainName(chainId: number): string {
   return supportedChains.find((chain) => chain.id === chainId)?.name ?? `Chain ${chainId}`;

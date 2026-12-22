@@ -395,6 +395,22 @@ describe("the box with found Safes", () => {
     expect(saved()).toEqual([]);
   });
 
+  test("creation data that takes longer than 20 seconds in all: the Safe starts unticked", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      vi.mocked(getSafeCreation).mockImplementation(() => new Promise(() => {}));
+      const { user } = show();
+      await user.click(refreshButton());
+      await act(() => vi.advanceTimersByTimeAsync(19_000));
+      expect(screen.queryByRole("region", { name: /Safes?/ })).not.toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(1_500));
+      await box();
+      expect(tick(SOLO)).not.toBeChecked();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("a Safe that was handed over starts unticked, and the page says nothing is wrong", async () => {
     const { address, creation } = madeSafe({ owners: [BEN] });
     there = { [address]: { [BASE]: { owners: [YOU], threshold: 1 } } };

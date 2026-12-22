@@ -11,27 +11,28 @@ import { SelectionBar } from "~/components/dashboard/selection-bar";
 import { selectionText } from "~/components/dashboard/selection-card";
 import { sumTokens } from "~/components/dashboard/token-sum";
 import { Button } from "~/components/ui/button";
+import { DataTable } from "~/components/wallet-table/data-table";
 import { useDashboardForm, useOnRunEnd } from "~/context/run-provider";
 import { useConsolidationForm, withSelection } from "~/hooks/use-consolidation-form";
 import type { SafeCheck } from "~/hooks/use-enabled-safe-accounts";
 import { useIsMobile } from "~/hooks/use-is-mobile";
 import { usePaymentForm, usePaymentMode } from "~/hooks/use-payment-form";
 import { useWalletTokens } from "~/hooks/use-wallet-tokens";
-import { type AccountsMap, accountFor } from "~/lib/accounts";
+import type { AccountsMap } from "~/lib/accounts";
+import type { RunScope } from "~/lib/run-scope";
 import { getTokenId } from "~/lib/tokens";
 import type { TokenAmount } from "~/lib/types";
-import { DataTable } from "./data-table";
 
-interface WalletTableProps {
-  connectedAddresses?: readonly string[];
-  /** Account-kind lookup for `connectedAddresses`; absent entries are EOAs. */
-  accounts?: AccountsMap;
+interface TokenWorkspaceProps {
   /**
-   * Shows the Addresses / Safes tabs — token selection is scoped to one
-   * wallet kind per consolidation, so Safe-held funds always plan with a
-   * Safe intermediate (funds never transit an EOA).
+   * Whose money this is about. Give the workspace this scope as its `key` too (see `scopeKey`): what it remembers by
+   * itself, like the search, is then new for every Safe.
    */
-  showSafesTab?: boolean;
+  scope: RunScope;
+  /** The wallets whose tokens are shown: the connected ones, or only the Safe. */
+  addresses: readonly Address[];
+  /** Every connected account and Safe, also those that can only receive. One that isn't in it is an EOA. */
+  accounts?: AccountsMap;
   /**
    * The same, to show tokens with: also the networks of a Safe that fail now but answered before. Nothing is planned
    * with those.
@@ -41,17 +42,22 @@ interface WalletTableProps {
   safeChecks?: ReadonlyMap<string, SafeCheck>;
 }
 
-type WalletTab = "addresses" | "safes";
-
-// Empty state component
-const EmptyState = ({ hasAddresses }: { hasAddresses: boolean }) => (
-  <div className="flex flex-col items-center justify-center h-64 text-center">
-    <p className="mb-2 text-muted-foreground">No tokens found</p>
-    <p className="text-sm text-muted-foreground">
-      {hasAddresses ? "Connect a wallet with tokens or try a different address" : "Connect a wallet to see your tokens"}
-    </p>
-  </div>
-);
+function EmptyState({ isSafe, hasAddresses }: { isSafe: boolean; hasAddresses: boolean }) {
+  const [title, text] = isSafe
+    ? ["No tokens in this Safe", "Tokens that you send to this Safe will show up here."]
+    : [
+        "No tokens found",
+        hasAddresses
+          ? "Connect a wallet with tokens or try a different address"
+          : "Connect a wallet to see your tokens",
+      ];
+  return (
+    <div className="flex flex-col items-center justify-center h-64 text-center">
+      <p className="mb-2 text-muted-foreground">{title}</p>
+      <p className="text-sm text-muted-foreground">{text}</p>
+    </div>
+  );
+}
 
 function toRowSelection(ids: readonly string[]): RowSelectionState {
   return Object.fromEntries(ids.map((id) => [id, true as const]));
@@ -67,17 +73,22 @@ function selectionWithin(tokens: readonly TokenAmount[], selection: RowSelection
   );
 }
 
-export function WalletTable({
-  connectedAddresses = [],
+/**
+ * The tokens of the connected wallets, or those of one Safe, and what can be done with them: consolidate, or send an
+ * exact amount. It is the whole dashboard, and the Tokens tab of a Safe.
+ */
+export function TokenWorkspace({
+  scope,
+  addresses,
   accounts,
   shownAccounts = accounts,
-  showSafesTab = false,
   safeChecks,
-}: WalletTableProps) {
+}: TokenWorkspaceProps) {
   const isMobile = useIsMobile();
-  // The selection is part of the tab's one dashboard form, with the amounts and the destination. It is still there when
+  const safe = scope.kind === "safe" ? scope.safe : undefined;
+  // The selection is part of the form that this browser tab has for the scope, with the amounts and the destination. It is still there when
   // the person comes back from reviewing a plan.
-  const [form, updateForm] = useDashboardForm();
+  const [form, updateForm] = useDashboardForm(scope);
   const storedSelection = React.useMemo(() => toRowSelection(form.selection), [form.selection]);
   const setStoredSelection = React.useCallback(
     (selection: React.SetStateAction<RowSelectionState>) =>
@@ -91,10 +102,7 @@ export function WalletTable({
     [updateForm],
   );
   // Consolidate or send an exact amount; both forms are kept when switching.
-  const [mode, setMode] = usePaymentMode();
-  // Part of the form too, so that it is right after "Back", also when the Safes turn up after the page. A payment only
-  // comes from the person's own wallets, never from a Safe.
-  const activeTab: WalletTab = showSafesTab && form.isFromSafes && mode !== "payment" ? "safes" : "addresses";
+  const [mode, setMode] = usePaymentMode(scope);
   const isPayment = mode === "payment";
   // On mobile, the list is out of the way of the payment form until a token is to be added.
   const [isPaymentListOpen, setIsPaymentListOpen] = React.useState(false);
@@ -103,43 +111,11 @@ export function WalletTable({
   const tokensScroll = React.useRef(0);
   const nextReasonId = React.useId();
   const listRef = React.useRef<HTMLElement>(null);
-  const showTabs = showSafesTab;
 
-  // Selection must never span both kinds — clear it when switching tabs.
-  const switchTab = React.useCallback(
-    (tab: WalletTab) => {
-      updateForm((current) => ({ ...withSelection(current, []), isFromSafes: tab === "safes" }));
-    },
-    [updateForm],
-  );
-
-  const addresses = React.useMemo(() => Array.from(connectedAddresses) as Address[], [connectedAddresses]);
-
-  const {
-    tokens: walletTokens,
-    usdOf,
-    isPricePending,
-    isLoading,
-    isTotalReady,
-    isRefreshing,
-    error,
-    refresh,
-  } = useWalletTokens({ addresses, accounts: shownAccounts });
-
-  // Scope rows to the active tab's wallet kind: Safes on their own tab
-  // (custody + co-signing make mixed plans incoherent), everything the user
-  // signs synchronously — EOAs and connected ERC-4337 smart wallets — on the
-  // Addresses tab. Without tabs (no Safes discovered), all rows pass through.
-  const matchesTab = React.useCallback(
-    (token: TokenAmount): boolean => {
-      if (!showTabs) return true;
-      const kind = accountFor(accounts, token.walletAddress).kind;
-      return activeTab === "safes" ? kind === "safe" : kind !== "safe";
-    },
-    [showTabs, activeTab, accounts],
-  );
-
-  const tokens = React.useMemo(() => walletTokens.filter(matchesTab), [walletTokens, matchesTab]);
+  const { tokens, usdOf, isPricePending, isLoading, isTotalReady, isRefreshing, error, refresh } = useWalletTokens({
+    addresses,
+    accounts: shownAccounts,
+  });
 
   // A rescan can remove a selected token. Its key then no longer counts, and the next change drops it, so it can't
   // come back selected on top of a full selection.
@@ -147,8 +123,16 @@ export function WalletTable({
   const selected = tokens.filter((token) => rowSelection[getTokenId(token)]);
   const changeSelection: OnChangeFn<RowSelectionState> = (updater) =>
     setStoredSelection((stored) => functionalUpdate(updater, selectionWithin(tokens, stored)));
-  const consolidation = useConsolidationForm({ tokens, rowSelection, accounts, safeChecks, usdOf });
-  const payment = usePaymentForm({ tokens: walletTokens, connected: addresses, accounts, usdOf, isActive: isPayment });
+  const consolidation = useConsolidationForm({ scope, tokens, rowSelection, accounts, safeChecks, usdOf });
+  const payment = usePaymentForm({
+    scope,
+    tokens,
+    connected: addresses,
+    accounts,
+    safeChecks,
+    usdOf,
+    isActive: isPayment,
+  });
   // In a payment, the ticked cards are the tokens it uses. Ticking one adds it in place of the most expensive one the
   // app picked; unticking takes it out.
   const paymentSelection = React.useMemo(
@@ -186,12 +170,13 @@ export function WalletTable({
         setStep("tokens");
         setMode(next);
       }}
-      isPaymentDisabled={activeTab === "safes"}
     />
   );
   const paymentPanel = (
     <PaymentPanel
       form={payment}
+      safe={safe}
+      accounts={accounts}
       tokens={tokens}
       isMobile={isMobile}
       onAddToken={() => {
@@ -227,37 +212,6 @@ export function WalletTable({
 
   const zerionApiKeyMissing = !import.meta.env.VITE_ZERION_API_KEY;
 
-  const walletTabs =
-    showTabs && !isPayment ? (
-      <div
-        role="tablist"
-        aria-label="Wallet kind"
-        className="inline-flex rounded-md border border-border p-0.5 bg-muted/40"
-      >
-        {(
-          [
-            ["addresses", "Addresses"],
-            ["safes", "Safes"],
-          ] as const
-        ).map(([tab, label]) => (
-          <button
-            key={tab}
-            type="button"
-            role="tab"
-            aria-selected={activeTab === tab}
-            onClick={() => switchTab(tab)}
-            className={
-              activeTab === tab
-                ? "rounded px-3 py-1 text-sm font-medium bg-background shadow-sm"
-                : "rounded px-3 py-1 text-sm text-muted-foreground hover:text-foreground"
-            }
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-    ) : null;
-
   const balanceProps = {
     tokens,
     usdOf,
@@ -265,6 +219,7 @@ export function WalletTable({
     isLoading: !isTotalReady,
     isRefreshing: isRefreshing || isLoading,
     onRefresh: handleRefresh,
+    isSafe: safe !== undefined,
   };
   const canGoOn = consolidation.amountReason === null;
   const nothingSelected = (
@@ -306,13 +261,12 @@ export function WalletTable({
             )}
             <DataTable
               ref={listRef}
-              filterScope={activeTab}
               data={tokens}
               usdOf={usdOf}
               isPricePending={isPricePending}
               rowSelection={isPayment ? paymentSelection : rowSelection}
               onRowSelectionChange={isPayment ? changePaymentSelection : changeSelection}
-              toolbarStart={walletTabs}
+              isSafe={safe !== undefined}
               // In a payment, a card is ticked to replace one token: a whole page at once makes no sense.
               canSelectPage={!isPayment}
               renderField={renderField}
@@ -333,12 +287,16 @@ export function WalletTable({
                   modeSwitch={modeSwitch}
                   panel={isPayment ? paymentPanel : undefined}
                 >
-                  {selected.length > 0 ? <ConsolidatePanel form={consolidation} accounts={accounts} /> : undefined}
+                  {selected.length > 0 ? (
+                    <ConsolidatePanel form={consolidation} safe={safe} accounts={accounts} />
+                  ) : undefined}
                 </BalanceSidebar>
               </div>
             </div>
           )}
-          {showsDestination && <DestinationStep form={consolidation} accounts={accounts} onBack={toTokens} />}
+          {showsDestination && (
+            <DestinationStep form={consolidation} safe={safe} accounts={accounts} onBack={toTokens} />
+          )}
           {isMobile && !isPayment && !showsDestination && selected.length > 0 && (
             <SelectionBar
               count={selected.length}
@@ -361,12 +319,7 @@ export function WalletTable({
           </p>
         </div>
       ) : (
-        <>
-          {/* Keep the tabs reachable so an empty tab (e.g. Safes with no
-              tokens) still offers a way back to the other one. */}
-          {walletTabs}
-          <EmptyState hasAddresses={connectedAddresses.length > 0} />
-        </>
+        <EmptyState isSafe={safe !== undefined} hasAddresses={addresses.length > 0} />
       )}
     </div>
   );

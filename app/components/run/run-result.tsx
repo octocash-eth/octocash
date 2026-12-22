@@ -188,7 +188,7 @@ export function RunResult({ state }: { state: ConsolidationState }) {
             </Button>
             {link && <CopyTransactionLink url={link} />}
             <Button asChild variant="outline" className="h-12 w-full md:h-[42px]">
-              <Link to="/history">View in History</Link>
+              <Link to={home.history}>View in History</Link>
             </Button>
           </div>
         </RunSummary>

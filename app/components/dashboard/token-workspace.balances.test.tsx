@@ -11,8 +11,9 @@ import {
   fetchTokenBalances,
   type TokenRef,
 } from "~/lib/api";
+import { ACCOUNTS } from "~/lib/run-scope";
 import type { ConsolidationState, TokenAmount } from "~/lib/types";
-import { WalletTable } from ".";
+import { TokenWorkspace } from "./token-workspace";
 
 vi.mock("~/lib/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/lib/api")>()),
@@ -25,7 +26,7 @@ vi.mock("~/context/token-price-provider", () => ({
   usePriceMap: () => ({ priceFor: () => 1, isPending: () => false, refresh: () => {} }),
   useRegisterPrices: () => {},
 }));
-vi.mock("./data-table", () => ({
+vi.mock("~/components/wallet-table/data-table", () => ({
   DataTable: ({ data }: { data: TokenAmount[] }) => (
     <ul>
       {data.map((t) => (
@@ -85,7 +86,7 @@ const newClient = () => new QueryClient({ defaultOptions: { queries: { retry: fa
 function renderTable(addresses: Address[], client = newClient()) {
   const ui = (a: Address[]) => (
     <QueryClientProvider client={client}>
-      <WalletTable connectedAddresses={a} />
+      <TokenWorkspace scope={ACCOUNTS} addresses={a} />
     </QueryClientProvider>
   );
   const view = render(ui(addresses));
@@ -102,7 +103,7 @@ const lastMainnetExtras = () =>
 
 const refreshButton = () => screen.getByRole("button", { name: "Refresh balances" });
 
-describe("WalletTable balance sourcing", () => {
+describe("TokenWorkspace balance sourcing", () => {
   beforeEach(() => {
     resetDashboardForm();
     vi.clearAllMocks();

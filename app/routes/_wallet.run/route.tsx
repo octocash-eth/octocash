@@ -1,5 +1,5 @@
 import { ChevronLeft, Loader2 } from "lucide-react";
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useRef } from "react";
 import { Link, useSearchParams } from "react-router";
 import { useAccount } from "wagmi";
 import { homeOf, usedText, useOtherRun } from "~/components/run/run-layout";
@@ -15,8 +15,10 @@ import { type RunView, useRun, useRunActions } from "~/context/run-provider";
 import { ownDestination } from "~/context/tab-runs";
 import { usePriceMap } from "~/context/token-price-provider";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
+import { useIsHydrated } from "~/hooks/use-is-hydrated";
 import { withPaymentRaised } from "~/hooks/use-payment-form";
 import { useSafeWait } from "~/hooks/use-safe-wait";
+import { toAccountsRecord } from "~/lib/accounts";
 import { snapshotPrices } from "~/lib/run-record";
 import { runScope } from "~/lib/run-scope";
 import { currentPhase, runTotals } from "~/lib/run-totals";
@@ -31,17 +33,6 @@ export function meta() {
     url: "/run",
     noIndex: true,
   });
-}
-
-const subscribeToNothing = () => () => {};
-
-/** False in the prerendered page and while React takes it over: until then neither the address nor the records are known. */
-function useIsHydrated() {
-  return useSyncExternalStore(
-    subscribeToNothing,
-    () => true,
-    () => false,
-  );
 }
 
 /** What the page shows of a run. Everything that only exists after the start is filled in for a draft. */
@@ -59,6 +50,8 @@ function useShownState({ state, request }: RunView): ConsolidationState | null {
       destinationToken: request.destinationToken,
       kind: request.kind,
       ...(request.payment ? { payment: request.payment } : {}),
+      // Whose money it is, for the bar of a Safe and the way back.
+      ...(request.accounts ? { accounts: toAccountsRecord(request.accounts) } : {}),
       createdAt: 0,
       updatedAt: 0,
     };
@@ -216,7 +209,9 @@ function Run({ id, view, state, wait }: RunProps) {
           // It resolves when the run ends, and the view follows it.
           onStart={() => void start()}
           onReplan={replan}
-          onRaise={(missing) => actions.updateForm((form) => withPaymentRaised(form, missing))}
+          onRaise={(missing) =>
+            actions.updateForm(view.request?.scope ?? runScope(state), (form) => withPaymentRaised(form, missing))
+          }
         />,
       );
     case "running":

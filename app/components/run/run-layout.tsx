@@ -38,11 +38,16 @@ export function RunLayout({
 /** The page of a Safe. */
 export const safePage = (safe: string) => `/safe?address=${safe}`;
 
-/** Where a run was made, and where the person goes back to. */
-export function homeOf(state: ConsolidationState | null): { to: string; name: string; back: string } {
+/** The History of a Safe. */
+export const safeHistory = (safe: string) => `${safePage(safe)}&tab=history`;
+
+/** Where a run was made, where the person goes back to, and the History it is in. */
+export function homeOf(state: ConsolidationState | null): { to: string; name: string; back: string; history: string } {
   const scope = state && runScope(state);
-  if (scope?.kind === "safe") return { to: safePage(scope.safe), name: "This Safe", back: "Back to this Safe" };
-  return { to: "/dashboard", name: "Dashboard", back: "Back to dashboard" };
+  if (scope?.kind === "safe") {
+    return { to: safePage(scope.safe), name: "This Safe", back: "Back to this Safe", history: safeHistory(scope.safe) };
+  }
+  return { to: "/dashboard", name: "Dashboard", back: "Back to dashboard", history: "/history" };
 }
 
 export function InfoCard({ children }: { children: ReactNode }) {
@@ -66,16 +71,18 @@ interface ObstaclesProps {
   /** What the missing wallets are needed for. */
   neededTo?: string;
   startError: string | null;
+  /** The History the run is in. */
+  history?: string;
 }
 
-/** Makes "History" in "… in History" a link to it. */
-export function withHistoryLink(text: string): ReactNode {
+/** Makes "History" in "… in History" a link to it: to the History of `to`, a Safe's for a run of a Safe. */
+export function withHistoryLink(text: string, to = "/history"): ReactNode {
   const at = text.indexOf("in History");
   if (at < 0) return text;
   return (
     <>
       {text.slice(0, at)}in{" "}
-      <Link to="/history" className="font-medium underline underline-offset-4">
+      <Link to={to} className="font-medium underline underline-offset-4">
         History
       </Link>
       {text.slice(at + "in History".length)}
@@ -84,14 +91,14 @@ export function withHistoryLink(text: string): ReactNode {
 }
 
 /** Why it can't start or go on. */
-export function Obstacles({ otherRun, missingSigners, neededTo = "continue", startError }: ObstaclesProps) {
+export function Obstacles({ otherRun, missingSigners, neededTo = "continue", startError, history }: ObstaclesProps) {
   // The link already says it.
   const error = otherRun && startError?.startsWith("Another consolidation is running") ? null : startError;
   return (
     <>
       {error && (
         <Alert variant="destructive" className="block px-3 py-2">
-          <AlertTitle className="line-clamp-none font-normal">{withHistoryLink(error)}</AlertTitle>
+          <AlertTitle className="line-clamp-none font-normal">{withHistoryLink(error, history)}</AlertTitle>
         </Alert>
       )}
       {otherRun && (

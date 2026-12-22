@@ -12,12 +12,14 @@ const PAGE_SIZE = 10;
 
 interface HistoryListProps {
   entries: HistoryEntry[];
+  /** The Safe whose runs these are: its address is "This Safe", and there are no wallets to filter by. */
+  safe?: string;
   /** Shown when there are no entries at all, instead of the search and filters. */
   emptyState: ReactNode;
 }
 
 /** Saved runs with their search, filters, groups and pages. */
-export function HistoryList({ entries, emptyState }: HistoryListProps) {
+export function HistoryList({ entries, safe, emptyState }: HistoryListProps) {
   const { removeConsolidation } = useConsolidationRecords();
   const [filters, setFilters] = useState(NO_FILTERS);
   const [pageIndex, setPageIndex] = useState(0);
@@ -54,7 +56,7 @@ export function HistoryList({ entries, emptyState }: HistoryListProps) {
         };
         return (
           <EntryBoundary key={entry.id} entry={entry} fallback={<BrokenCard {...deletion} />}>
-            <HistoryCard {...deletion} isOpen={openIds.has(entry.id)} onToggle={() => toggle(entry.id)} />
+            <HistoryCard {...deletion} safe={safe} isOpen={openIds.has(entry.id)} onToggle={() => toggle(entry.id)} />
           </EntryBoundary>
         );
       })}
@@ -63,7 +65,13 @@ export function HistoryList({ entries, emptyState }: HistoryListProps) {
 
   return (
     <>
-      <HistoryToolbar entries={entries} filters={filters} onChange={changeFilters} shownCount={shown.length} />
+      <HistoryToolbar
+        entries={entries}
+        isSafe={safe !== undefined}
+        filters={filters}
+        onChange={changeFilters}
+        shownCount={shown.length}
+      />
       <p role="status" className="mt-3 mb-5 text-sm text-muted-foreground max-md:mb-4">
         {countLine(entries, shown)}
       </p>

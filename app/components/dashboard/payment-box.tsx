@@ -24,6 +24,8 @@ export function TokenWithChain({ token }: { token: TokenAmount }) {
 
 interface PaymentBoxProps {
   form: PaymentForm;
+  /** The money comes from a Safe. */
+  isSafe?: boolean;
   isAdjusting: boolean;
   onAdjustingChange: (isAdjusting: boolean) => void;
   /** Under the sliders: how to add a token here (desktop: tick it in the list; mobile: open the list). */
@@ -34,7 +36,7 @@ interface PaymentBoxProps {
  * "You use": what the app picked to pay the amount, as a bar that only shows, and a list. "Adjust" turns the list into
  * linked sliders.
  */
-export function PaymentBox({ form, isAdjusting, onAdjustingChange, addToken }: PaymentBoxProps) {
+export function PaymentBox({ form, isSafe = false, isAdjusting, onAdjustingChange, addToken }: PaymentBoxProps) {
   const formatFiat = useFormatFiat();
   const headingId = React.useId();
   const listId = React.useId();
@@ -46,7 +48,7 @@ export function PaymentBox({ form, isAdjusting, onAdjustingChange, addToken }: P
     <section aria-labelledby={headingId}>
       <div className="flex min-h-11 items-center gap-2.5 md:min-h-9">
         <h3 id={headingId} className="text-sm font-medium">
-          You use
+          {isSafe ? "From this Safe" : "You use"}
         </h3>
         <span className="flex-1 text-[13px] text-muted-foreground">{form.isAdjusted ? "" : "Picked for you"}</span>
         <button

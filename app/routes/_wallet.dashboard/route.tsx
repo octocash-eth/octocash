@@ -1,9 +1,9 @@
-import { useMemo } from "react";
+import { TokenWorkspace } from "~/components/dashboard/token-workspace";
 import { CheckAgain } from "~/components/safes/check-again";
 import { SiteHeader } from "~/components/site";
 import { ConnectWallet } from "~/components/site/connect-wallet";
-import { WalletTable } from "~/components/wallet-table";
 import { useSpendableAccounts } from "~/hooks/use-spendable-accounts";
+import { ACCOUNTS } from "~/lib/run-scope";
 import { generateMeta } from "~/utils/meta";
 
 export function meta() {
@@ -22,19 +22,12 @@ export default function Dashboard() {
     accountAddresses,
     accounts,
     shownAccounts,
-    safes,
     safeStatus,
     safeChecks,
     hasUncheckedSafes,
-    enabledSafes,
     isCheckingSafes,
     checkSafesAgain,
   } = useSpendableAccounts();
-  const addresses = useMemo(
-    () => [...accountAddresses, ...safes.map(({ address }) => address)],
-    [accountAddresses, safes],
-  );
-
   const isUnchecked = safeStatus === "error" && hasUncheckedSafes;
 
   return (
@@ -53,14 +46,12 @@ export default function Dashboard() {
                 {SAFES_UNCHECKED}
               </CheckAgain>
             )}
-            <WalletTable
-              connectedAddresses={addresses}
+            <TokenWorkspace
+              scope={ACCOUNTS}
+              addresses={accountAddresses}
               accounts={accounts}
               shownAccounts={shownAccounts}
               safeChecks={safeChecks}
-              // Gated on the localStorage opt-in count, not on network
-              // discovery — the tabs can't vanish when the Safe API throttles.
-              showSafesTab={enabledSafes.length > 0}
             />
           </div>
         </div>

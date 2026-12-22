@@ -12,8 +12,9 @@ import { TokenPriceProvider } from "~/context/token-price-provider";
 import type { AccountsMap } from "~/lib/accounts";
 import { discoverZerionTokens, fetchTokenBalances } from "~/lib/api";
 import { planConsolidation } from "~/lib/planning";
+import { ACCOUNTS } from "~/lib/run-scope";
 import type { TokenAmount } from "~/lib/types";
-import { WalletTable } from ".";
+import { TokenWorkspace } from "./token-workspace";
 
 // The table, the hooks, the price provider and the run provider are real. Delora is a fake `fetch`; balances, discovery
 // and planning, which read from chains, are replaced, and so are the destination fields.
@@ -160,7 +161,7 @@ function setViewport(kind: "desktop" | "mobile") {
   });
 }
 
-function renderTable(props: { accounts?: AccountsMap; showSafesTab?: boolean } = {}) {
+function renderTable(props: { accounts?: AccountsMap } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } });
   render(
     <QueryClientProvider client={client}>
@@ -169,7 +170,7 @@ function renderTable(props: { accounts?: AccountsMap; showSafesTab?: boolean } =
           <RunProvider>
             <Link to="/run">Elsewhere</Link>
             <Routes>
-              <Route path="/dashboard" element={<WalletTable connectedAddresses={[W1, W2]} {...props} />} />
+              <Route path="/dashboard" element={<TokenWorkspace scope={ACCOUNTS} addresses={[W1, W2]} {...props} />} />
               <Route path="/run" element={<Link to="/dashboard">Back</Link>} />
             </Routes>
           </RunProvider>
@@ -377,19 +378,6 @@ describe("back from a plan that wasn't started", () => {
     expect(field("DAI").value).toBe("40");
   });
 
-  test("amounts are forgotten after a tab switch", async () => {
-    const controlled = { chainId: 1, owners: [W1], threshold: 1, nonce: 0, version: "1.4.1", controlled: true };
-    const accounts: AccountsMap = new Map([
-      [W2, { kind: "safe", address: W2, ownerAddress: W1, deployments: { 1: controlled }, fetchedAt: 0 }],
-    ]);
-    const user = await toPlan({ accounts, showSafesTab: true });
-    await back(user);
-    await user.click(screen.getByRole("tab", { name: "Safes" }));
-    await user.click(screen.getByRole("tab", { name: "Addresses" }));
-    await user.click(select("DAI"));
-    expect(field("DAI").value).toBe("100");
-  });
-
   test("they are gone after the connected wallets change", async () => {
     const user = await toPlan();
     connect(W1);
@@ -509,24 +497,6 @@ describe("filters, focus and announcements", () => {
     Array.from(document.querySelectorAll("[aria-live='polite']"), (region) => region.textContent).filter((text) =>
       text?.includes("selected"),
     );
-
-  test("switching between Addresses and Safes clears the filters and keeps focus on the tab", async () => {
-    hold("DAI");
-    hold("LINK");
-    hold("WETH", { wallet: W2 });
-    const controlled = { chainId: 1, owners: [W1], threshold: 1, nonce: 0, version: "1.4.1", controlled: true };
-    const accounts: AccountsMap = new Map([
-      [W2, { kind: "safe", address: W2, ownerAddress: W1, deployments: { 1: controlled }, fetchedAt: 0 }],
-    ]);
-    const { user } = await renderLoaded({ accounts, showSafesTab: true });
-    await user.type(search(), "dai");
-    expect(screen.queryByRole("checkbox", { name: /^Select LINK/ })).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole("tab", { name: "Safes" }));
-    expect(search()).toHaveValue("");
-    expect(select("WETH")).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Safes" })).toHaveFocus();
-  });
 
   test.each(["desktop", "mobile"] as const)("on %s, Clear moves focus to the list", async (viewport) => {
     setViewport(viewport);

@@ -28,6 +28,8 @@ interface TokenToolbarProps {
   order: TokenOrder;
   onOrderChange: (order: TokenOrder) => void;
   isMobile: boolean;
+  /** The tokens are all in one Safe, so ordering by wallet makes no sense. */
+  isSafe: boolean;
 }
 
 /** Search, filters and order. On mobile, filters and order share one panel. */
@@ -46,14 +48,20 @@ export function TokenToolbar({ isMobile, ...props }: TokenToolbarProps) {
       ) : (
         <>
           <WalletTableFilters table={props.table} filterConfigs={props.filterConfigs} />
-          <OrderDropdown order={props.order} onOrderChange={props.onOrderChange} />
+          <OrderDropdown order={props.order} onOrderChange={props.onOrderChange} isSafe={props.isSafe} />
         </>
       )}
     </div>
   );
 }
 
-function OrderDropdown({ order, onOrderChange }: Pick<TokenToolbarProps, "order" | "onOrderChange">) {
+const ordersFor = (isSafe: boolean) => ORDERS.filter(([order]) => !isSafe || order !== "wallet");
+
+function OrderDropdown({
+  order,
+  onOrderChange,
+  isSafe,
+}: Pick<TokenToolbarProps, "order" | "onOrderChange" | "isSafe">) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -65,7 +73,7 @@ function OrderDropdown({ order, onOrderChange }: Pick<TokenToolbarProps, "order"
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-48">
         <DropdownMenuRadioGroup value={order} onValueChange={(value) => onOrderChange(value as TokenOrder)}>
-          {ORDERS.map(([value, label]) => (
+          {ordersFor(isSafe).map(([value, label]) => (
             <DropdownMenuRadioItem key={value} value={value}>
               {label}
             </DropdownMenuRadioItem>
@@ -76,7 +84,13 @@ function OrderDropdown({ order, onOrderChange }: Pick<TokenToolbarProps, "order"
   );
 }
 
-function TokenFiltersPanel({ table, filterConfigs, order, onOrderChange }: Omit<TokenToolbarProps, "isMobile">) {
+function TokenFiltersPanel({
+  table,
+  filterConfigs,
+  order,
+  onOrderChange,
+  isSafe,
+}: Omit<TokenToolbarProps, "isMobile">) {
   const activeCount = filterConfigs.reduce((sum, { columnId }) => sum + selectedValues(table, columnId).length, 0);
   const shownCount = table.getFilteredRowModel().rows.length;
 
@@ -102,7 +116,7 @@ function TokenFiltersPanel({ table, filterConfigs, order, onOrderChange }: Omit<
         </ChipGroup>
       ))}
       <ChipGroup label="Order by">
-        {ORDERS.map(([value, label]) => (
+        {ordersFor(isSafe).map(([value, label]) => (
           <Chip key={value} pressed={value === order} onClick={() => onOrderChange(value)}>
             {label}
           </Chip>

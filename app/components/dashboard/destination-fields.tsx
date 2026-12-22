@@ -65,6 +65,8 @@ interface DestinationFieldsProps {
   note?: DestinationNote | null;
   /** `value.walletAddress` is a Safe the person chose that is still being loaded. */
   isSafeLoading?: boolean;
+  /** The Safe whose money it is: offered first, as "This Safe". */
+  thisSafe?: Address;
 }
 
 const LABELS = { wallet: "Send to", chain: "Chain", token: "Token" };
@@ -80,6 +82,7 @@ export function DestinationFields({
   hideBeta = false,
   note = null,
   isSafeLoading = false,
+  thisSafe,
 }: DestinationFieldsProps) {
   // A wallet can be chosen after an ENS answer, when the other fields may have changed since this render.
   const latest = React.useRef(value);
@@ -117,6 +120,21 @@ export function DestinationFields({
     () => Array.from(accounts?.values() ?? []).flatMap((account) => (account.kind === "safe" ? [account] : [])),
     [accounts],
   );
+  const isThisSafe = (address: string) => thisSafe?.toLowerCase() === address.toLowerCase();
+  const otherSafes = safeAddresses.filter((safe) => !isThisSafe(safe.address));
+  const addressOptions = [
+    ...(thisSafe ? [{ value: getAddress(thisSafe), keywords: "This Safe" }] : []),
+    ...addresses.map((address) => ({ value: address })),
+    ...otherSafes.map((safe) => ({ value: safe.address })),
+  ];
+  const nameOf = (address: string, shown: React.ReactNode): React.ReactNode =>
+    isThisSafe(address) ? (
+      "This Safe"
+    ) : otherSafes.some((safe) => safe.address.toLowerCase() === address.toLowerCase()) ? (
+      <>{shown} (Safe)</>
+    ) : (
+      shown
+    );
   const isOwn =
     isSafeLoading ||
     (isPublic &&
@@ -205,10 +223,8 @@ export function DestinationFields({
         <AddressSelector
           id={ids.wallet}
           aria-labelledby={`${ids.walletLabel} ${ids.wallet}`}
-          options={[
-            ...addresses.map((address) => ({ value: address, label: address })),
-            ...safeAddresses.map((safe) => ({ value: safe.address, label: `${safe.address} (Safe)` })),
-          ]}
+          options={addressOptions}
+          nameOf={nameOf}
           value={value.walletAddress ?? ""}
           onChange={handleWalletChange}
           chainId={value.chainId}
@@ -232,13 +248,16 @@ export function DestinationFields({
             <span className="font-mono break-all">{value.walletAddress}</span>
           </p>
         )}
-        {selectedSafe && value.chainId && selectedSafe.deployments[value.chainId] && (
-          <p className="text-xs text-muted-foreground">
-            Safe on this chain: {selectedSafe.deployments[value.chainId].threshold} of{" "}
-            {selectedSafe.deployments[value.chainId].owners.length} owners must sign (v
-            {selectedSafe.deployments[value.chainId].version}).
-          </p>
-        )}
+        {selectedSafe &&
+          !isThisSafe(selectedSafe.address) &&
+          value.chainId &&
+          selectedSafe.deployments[value.chainId] && (
+            <p className="text-xs text-muted-foreground">
+              Safe on this chain: {selectedSafe.deployments[value.chainId].threshold} of{" "}
+              {selectedSafe.deployments[value.chainId].owners.length} owners must sign (v
+              {selectedSafe.deployments[value.chainId].version}).
+            </p>
+          )}
       </div>
 
       <div className={"grid grid-cols-2 gap-2.5"}>

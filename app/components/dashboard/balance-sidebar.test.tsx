@@ -1,14 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { dashboardForm, resetDashboardForm } from "test/dashboard-form-mock";
+import { resetDashboardForm } from "test/dashboard-form-mock";
 import type { Address } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { WalletTable } from "~/components/wallet-table";
 import type { AccountsMap } from "~/lib/accounts";
 import { type DeloraCatalog, discoverZerionTokens, fetchDeloraTokensForChain, fetchTokenBalances } from "~/lib/api";
+import { ACCOUNTS, type RunScope } from "~/lib/run-scope";
 import type { TokenAmount } from "~/lib/types";
 import { BalanceSidebar } from "./balance-sidebar";
+import { TokenWorkspace } from "./token-workspace";
 
 vi.mock("react-router", () => ({ useNavigate: () => () => {}, Link: () => null }));
 vi.mock("~/context/run-provider", async () => (await import("test/dashboard-form-mock")).dashboardForm);
@@ -40,6 +41,7 @@ vi.mock("~/components/railgun/railgun-pool-warning", () => ({ RailgunPoolWarning
 
 const W1 = vi.hoisted(() => "0x1111111111111111111111111111111111111111" as Address);
 const W2 = "0x2222222222222222222222222222222222222222" as Address;
+const SAFE = "0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe" as Address;
 
 let nextToken = 1;
 const token = (symbol: string, chainId = 1, walletAddress = W1): TokenAmount => ({
@@ -244,14 +246,14 @@ describe("on the dashboard", () => {
     return t;
   }
 
-  async function renderDashboard(props: { accounts?: AccountsMap; showSafesTab?: boolean } = {}) {
+  async function renderDashboard(props: { scope?: RunScope; addresses?: Address[]; accounts?: AccountsMap } = {}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
-        <WalletTable connectedAddresses={[W1, W2]} {...props} />
+        <TokenWorkspace scope={ACCOUNTS} addresses={[W1, W2]} {...props} />
       </QueryClientProvider>,
     );
-    await waitFor(() => expect(screen.queryByText("Loading total balance")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText(/^Loading (the|total) balance$/)).not.toBeInTheDocument());
     return { user: userEvent.setup({ pointerEventsCheck: 0 }), client };
   }
 
@@ -281,7 +283,7 @@ describe("on the dashboard", () => {
     hold("USDC", 300);
     const { user } = await renderDashboard();
 
-    expect(summary().getByText("Select the tokens you want to consolidate.")).toBeInTheDocument();
+    expect(summary().getByText("Select tokens in the list to consolidate them.")).toBeInTheDocument();
     expect(summary().getByRole("button", { name: "Consolidate tokens" })).toBeDisabled();
     expect(summary().getByText("Breakdown")).toBeInTheDocument();
 
@@ -371,38 +373,82 @@ describe("on the dashboard", () => {
     expect(total()).toBe("$400.00");
   });
 
-  test("the numbers, pies and selection are about the active tab", async () => {
-    hold("USDC", 300);
-    hold("WETH", 100, 1, W2);
-    const controlled = { chainId: 1, owners: [W1], threshold: 1, nonce: 0, version: "1.4.1", controlled: true };
-    const accounts: AccountsMap = new Map([
-      [W2, { kind: "safe", address: W2, ownerAddress: W1, deployments: { 1: controlled }, fetchedAt: 0 }],
-    ]);
-    const { user } = await renderDashboard({ accounts, showSafesTab: true });
-    expect(total()).toBe("$300.00");
-    await user.click(select("USDC"));
+  describe("in a Safe", () => {
+    const deployment = (chainId: number, threshold: number, controlled = true) => ({
+      chainId,
+      owners: [W1, W2, SAFE],
+      threshold,
+      nonce: 0,
+      version: "1.4.1",
+      controlled,
+    });
+    const renderSafe = (...deployments: ReturnType<typeof deployment>[]) =>
+      renderDashboard({
+        scope: { kind: "safe", safe: SAFE },
+        addresses: [SAFE],
+        accounts: new Map([
+          [
+            SAFE.toLowerCase(),
+            {
+              kind: "safe",
+              address: SAFE,
+              ownerAddress: W1,
+              deployments: Object.fromEntries(deployments.map((d) => [d.chainId, d])),
+              fetchedAt: 0,
+            },
+          ],
+        ]),
+      });
 
-    await user.click(screen.getByRole("tab", { name: "Safes" }));
-    expect(total()).toBe("$100.00");
-    expect(pieRows("By type")).toEqual(["ETH-like$100.00100%"]);
-    expect(summary().getByText("Nothing selected yet")).toBeInTheDocument();
-    await user.click(screen.getByRole("tab", { name: "Addresses" }));
-    expect(select("USDC")).not.toBeChecked();
-  });
+    test("the balance is the Safe's, and nothing compares wallets", async () => {
+      hold("USDC", 300, 8453, SAFE);
+      hold("WETH", 100, 42161, SAFE); // not controlled there
+      hold("DAI", 50);
+      const { user } = await renderSafe(deployment(8453, 2), deployment(42161, 2, false));
+      expect(screen.getByText("Balance in this Safe").nextElementSibling).toHaveTextContent("$300.00");
+      expect(screen.getAllByRole("checkbox", { name: /^Select (?!page)/ })).toHaveLength(1);
+      expect(screen.queryByRole("heading", { name: "By wallet" })).not.toBeInTheDocument();
+      expect(pieRows("By type")).toEqual(["USD-like$300.00100%"]);
+      expect(pieRows("By chain")).toEqual(["Base$300.00100%"]);
+      expect(screen.queryByRole("button", { name: /Wallets/ })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Chains/ })).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /^Order by/ }));
+      expect(screen.getAllByRole("menuitemradio").map((item) => item.textContent)).not.toContain("Wallet");
+    });
 
-  test("coming back to Safe tokens shows the Safes tab, also when the Safes turn up after the page", async () => {
-    hold("USDC", 300);
-    dashboardForm.useRunActions().updateForm((form) => ({ ...form, isFromSafes: true }));
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const ui = (showSafesTab: boolean) => (
-      <QueryClientProvider client={client}>
-        <WalletTable connectedAddresses={[W1, W2]} showSafesTab={showSafesTab} />
-      </QueryClientProvider>
-    );
-    const { rerender } = render(ui(false));
-    await waitFor(() => expect(screen.queryByText("Loading total balance")).not.toBeInTheDocument());
-    rerender(ui(true));
-    expect(screen.getByRole("tab", { name: "Safes" })).toHaveAttribute("aria-selected", "true");
+    test("it goes to this Safe, and says which owners must sign", async () => {
+      hold("USDC", 300, 8453, SAFE);
+      const { user } = await renderSafe(deployment(8453, 2));
+      expect(screen.queryByText(/owners must sign/)).not.toBeInTheDocument();
+      await user.click(select("USDC"));
+      expect(summary().getByText("This Safe")).toBeInTheDocument();
+      expect(
+        summary()
+          .getAllByText(/must sign/)
+          .map((text) => text.textContent),
+      ).toEqual(["2 of 3 owners must sign"]);
+    });
+
+    test("thresholds that differ: only that other owners sign too", async () => {
+      hold("USDC", 300, 8453, SAFE);
+      hold("DAI", 300, 42161, SAFE);
+      const { user } = await renderSafe(deployment(8453, 2), deployment(42161, 3));
+      await user.click(select("USDC"));
+      await user.click(select("DAI"));
+      expect(summary().getByText("Other owners must sign too")).toBeInTheDocument();
+    });
+
+    test("one owner signs: nothing about others", async () => {
+      hold("USDC", 300, 8453, SAFE);
+      const { user } = await renderSafe(deployment(8453, 1));
+      await user.click(select("USDC"));
+      expect(summary().queryByText(/must sign/)).not.toBeInTheDocument();
+    });
+
+    test("without tokens it says so about the Safe", async () => {
+      await renderSafe(deployment(8453, 2));
+      expect(await screen.findByText("No tokens in this Safe")).toBeInTheDocument();
+    });
   });
 
   describe("mobile", () => {

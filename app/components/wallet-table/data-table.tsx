@@ -31,15 +31,13 @@ const ORDER_PHRASES: Record<TokenOrder, string> = {
 interface DataTableProps {
   /** The list, for moving focus to it. */
   ref: React.RefObject<HTMLElement | null>;
-  /** Search and filters are cleared when this changes. */
-  filterScope: string;
   data: TokenAmount[];
   usdOf: UsdOf;
   isPricePending: (token: TokenAmount) => boolean;
   rowSelection: RowSelectionState;
   onRowSelectionChange: OnChangeFn<RowSelectionState>;
-  /** Rendered above the search and filters. */
-  toolbarStart?: React.ReactNode;
+  /** They are all in one Safe: nothing to filter or order by wallet, and the cards don't name it. */
+  isSafe?: boolean;
   /** Extra content of a card, such as the amount field of a selected token. */
   renderField?: (token: TokenAmount) => React.ReactNode;
   /** Whether that content needs fixing. */
@@ -77,13 +75,12 @@ function RenderedChainCell({ chain }: { chain: string }) {
 
 export function DataTable({
   ref,
-  filterScope,
   data,
   usdOf,
   isPricePending,
   rowSelection,
   onRowSelectionChange,
-  toolbarStart,
+  isSafe = false,
   renderField,
   isInvalid,
   canSelectPage = true,
@@ -107,7 +104,7 @@ export function DataTable({
     });
     const chainIds = [...new Set(data.map((token) => token.chainId))];
 
-    return [
+    const configs: WalletTableFilterConfig[] = [
       {
         columnId: "walletAddress",
         label: "Wallets",
@@ -133,7 +130,8 @@ export function DataTable({
         })),
       },
     ];
-  }, [data]);
+    return isSafe ? configs.filter(({ columnId }) => columnId !== "walletAddress") : configs;
+  }, [data, isSafe]);
 
   const table = useTable({
     features: walletTableFeatures,
@@ -170,12 +168,6 @@ export function DataTable({
       table.setPageIndex(0);
     }
   }, [pageIndex, pageCount, table]);
-
-  // Not a `key` on this component: the tabs that change the scope are inside it and would lose focus.
-  // `table` is a new object on every render, so it can't be a dependency.
-  React.useEffect(() => {
-    clearFilters(table);
-  }, [filterScope]);
 
   const clearFiltersAndFocus = () => {
     clearFilters(table);
@@ -217,17 +209,17 @@ export function DataTable({
     <div className="space-y-3">
       {/* On mobile, keep the toolbar pinned below the sticky site header. */}
       <div className="space-y-3 max-md:sticky max-md:top-[57px] max-md:z-30 max-md:-mx-4 max-md:bg-background/95 max-md:px-4 max-md:pt-3 max-md:pb-2 max-md:backdrop-blur">
-        {toolbarStart}
         <TokenToolbar
           table={table}
           filterConfigs={filterConfigs}
           order={order}
           onOrderChange={changeOrder}
           isMobile={isMobile}
+          isSafe={isSafe}
         />
       </div>
 
-      {/* `WalletTable` shows its own empty state, so no data here means still loading. */}
+      {/* `TokenWorkspace` shows its own empty state, so no data here means still loading. */}
       {data.length === 0 ? (
         <TokenListSkeleton />
       ) : (
@@ -261,6 +253,7 @@ export function DataTable({
                 isPricePending={isPricePending}
                 canSelectMore={canSelectMore}
                 endless={isMobile}
+                isSafe={isSafe}
                 renderField={renderField}
                 isInvalid={isInvalid}
               />

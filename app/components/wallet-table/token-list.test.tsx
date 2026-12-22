@@ -4,9 +4,10 @@ import userEvent from "@testing-library/user-event";
 import { resetDashboardForm } from "test/dashboard-form-mock";
 import { type Address, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import { TokenWorkspace } from "~/components/dashboard/token-workspace";
 import { type DeloraCatalog, discoverZerionTokens, fetchDeloraTokensForChain, fetchTokenBalances } from "~/lib/api";
+import { ACCOUNTS } from "~/lib/run-scope";
 import type { TokenAmount } from "~/lib/types";
-import { WalletTable } from ".";
 import { sortingFor } from "./columns";
 import type { WalletRow } from "./features";
 import { TokenRowCard } from "./token-row-card";
@@ -93,7 +94,7 @@ async function renderTable(addresses: Address[] = [W1]) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const ui = () => (
     <QueryClientProvider client={client}>
-      <WalletTable connectedAddresses={addresses} />
+      <TokenWorkspace scope={ACCOUNTS} addresses={addresses} />
     </QueryClientProvider>
   );
   const view = render(ui());

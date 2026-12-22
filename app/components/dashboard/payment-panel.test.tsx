@@ -6,7 +6,7 @@ import { Link, MemoryRouter, Route, Routes } from "react-router";
 import { type Address, getAddress, zeroAddress } from "viem";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { DestinationSelection } from "~/components/dashboard/destination-fields";
-import { WalletTable } from "~/components/wallet-table";
+import { TokenWorkspace } from "~/components/dashboard/token-workspace";
 import { RunProvider } from "~/context/run-provider";
 import { forgetTabRuns } from "~/context/tab-runs";
 import { TokenPriceProvider } from "~/context/token-price-provider";
@@ -15,6 +15,7 @@ import type { AccountsMap } from "~/lib/accounts";
 import { discoverZerionTokens, fetchTokenBalances } from "~/lib/api";
 import { feeReserve } from "~/lib/payment-picker";
 import { planConsolidation } from "~/lib/planning";
+import { ACCOUNTS, type RunScope } from "~/lib/run-scope";
 import type { TokenAmount } from "~/lib/types";
 
 // The table, the hooks, the price provider and the run provider are real. Delora is a fake `fetch`; balances, discovery
@@ -171,7 +172,7 @@ function setViewport(kind: "desktop" | "mobile") {
   });
 }
 
-function renderTable(props: { accounts?: AccountsMap; showSafesTab?: boolean } = {}) {
+function renderTable(props: { scope?: RunScope; addresses?: Address[]; accounts?: AccountsMap } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } });
   render(
     <QueryClientProvider client={client}>
@@ -180,7 +181,7 @@ function renderTable(props: { accounts?: AccountsMap; showSafesTab?: boolean } =
           <RunProvider>
             <Link to="/run">Elsewhere</Link>
             <Routes>
-              <Route path="/dashboard" element={<WalletTable connectedAddresses={[W1, W2]} {...props} />} />
+              <Route path="/dashboard" element={<TokenWorkspace scope={ACCOUNTS} addresses={[W1, W2]} {...props} />} />
               <Route path="/run" element={<Link to="/dashboard">Back</Link>} />
             </Routes>
           </RunProvider>
@@ -201,8 +202,8 @@ async function renderLoaded(...args: Parameters<typeof renderTable>) {
 }
 
 const total = () => {
-  const label = screen.getByText("Total balance");
-  return screen.queryByText("Loading total balance")?.textContent ?? label.nextElementSibling?.textContent;
+  const label = screen.getByText(/^(Total balance|Balance in this Safe)$/);
+  return screen.queryByText(/^Loading (the|total) balance$/)?.textContent ?? label.nextElementSibling?.textContent;
 };
 const button = (name: string) => screen.getByRole("button", { name });
 const select = (symbol: string) => screen.getByRole("checkbox", { name: new RegExp(`^Select ${symbol} on`) });
@@ -297,29 +298,38 @@ test("switching modes keeps both forms", async () => {
   expect(amount()).toHaveValue("100.00");
 });
 
-test("Safes' tokens are never offered", async () => {
-  hold("DAI", { wallet: W1 });
+test("a Safe pays from itself, on its own networks", async () => {
   hold("USDC", { amount: 5000, chainId: BASE, wallet: W2, address: BASE_USDC });
-  const controlled = { chainId: BASE, owners: [W1], threshold: 1, nonce: 0, version: "1.4.1", controlled: true };
-  const accounts: AccountsMap = new Map([
-    [W2, { kind: "safe", address: W2, ownerAddress: W1, deployments: { [BASE]: controlled }, fetchedAt: 0 }],
-  ]);
-  const { user } = await renderLoaded({ accounts, showSafesTab: true });
-
-  await user.click(screen.getByRole("tab", { name: "Safes" }));
-  expect(mode("Send exact amount")).toBeDisabled();
-  expect(screen.getByText("Payments from a Safe aren't available yet.")).toBeInTheDocument();
-
-  await user.click(screen.getByRole("tab", { name: "Addresses" }));
-  await user.click(mode("Send exact amount"));
-  // No tabs, and no Safe tokens in the list, in the pick or in the request.
-  expect(screen.queryByRole("tab", { name: "Safes" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("checkbox", { name: /^Select USDC/ })).not.toBeInTheDocument();
-  await user.type(recipient(), R);
-  await user.tab();
-  await user.type(amount(), "100");
-  expect(await screen.findByRole("status")).toHaveTextContent("You can send up to about");
-  expect(button("Review")).toBeDisabled();
+  hold("DAI", { wallet: W1 });
+  const on = (chainId: number) => ({
+    chainId,
+    owners: [W1, R, USDC[BASE]],
+    threshold: 2,
+    nonce: 0,
+    version: "1.4.1",
+    controlled: true,
+  });
+  const { user } = await renderLoaded({
+    scope: { kind: "safe", safe: W2 },
+    addresses: [W2],
+    accounts: new Map([
+      [
+        W2,
+        {
+          kind: "safe",
+          address: W2,
+          ownerAddress: W1,
+          deployments: { [BASE]: on(BASE), [POLYGON]: on(POLYGON) },
+          fetchedAt: 0,
+        },
+      ],
+    ]),
+  });
+  await pay(user, R, "100");
+  expect(await screen.findByText("From this Safe")).toBeInTheDocument();
+  expect(screen.queryByText("You use")).not.toBeInTheDocument();
+  expect(screen.getByText("2 of 3 owners must sign")).toBeInTheDocument();
+  expect(button("Review")).toBeEnabled();
 });
 
 test("Adjust shows a slider per token; ticking a card adds it", async () => {

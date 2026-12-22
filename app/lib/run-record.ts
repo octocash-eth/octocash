@@ -13,7 +13,7 @@ import type {
 } from "./types";
 
 /**
- * What is chosen on the dashboard: the one copy of it, which the fields show and the draft is made from. It stays while
+ * What is chosen on the dashboard, or in a Safe: the one copy of it, which the fields show and the draft is made from. It stays while
  * the person reviews the plan, so that "Back" finds it again.
  */
 export interface DashboardForm {
@@ -28,8 +28,6 @@ export interface DashboardForm {
     tokenInfo?: { address: Address; decimals: number; symbol: string };
   };
   railgunBetaAccepted: boolean;
-  /** The selected tokens are in Safes. */
-  isFromSafes: boolean;
   /** The destination is one of the enabled Safes. */
   isToSafe: boolean;
   /** The panel has shown `destination`; from then on only the person changes it, or it empties when not allowed. */
@@ -38,8 +36,6 @@ export interface DashboardForm {
   destinationNote?: string;
   /** The person changed the destination; before that it is the defaults. */
   isDestinationChosen?: boolean;
-  /** The defaults in `destination` are those of Safe tokens, or of an address's tokens. */
-  destinationDefaultsFor?: "safes" | "addresses";
   /** The connected wallets and enabled Safes when the person last changed something here. */
   madeFor?: string;
   /** Which form the sidebar shows. Switching keeps both. */
@@ -78,7 +74,6 @@ export const EMPTY_FORM: DashboardForm = {
   amounts: {},
   destination: {},
   railgunBetaAccepted: false,
-  isFromSafes: false,
   isToSafe: false,
 };
 

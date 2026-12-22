@@ -6,13 +6,12 @@ import { madeSafe, PLAIN_INFO } from "test/safe-creations";
 import { ANA, BASE, BEN, SAFE as RECORD_SAFE, YOU } from "test/safe-records";
 import { type Address, getAddress } from "viem";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { RunProvider, useDashboardForm } from "~/context/run-provider";
+import { RunProvider } from "~/context/run-provider";
 import { forgetTabRuns } from "~/context/tab-runs";
 import { TokenPriceProvider } from "~/context/token-price-provider";
 import { type DeloraCatalog, discoverZerionTokens, fetchDeloraTokensForChain, fetchTokenBalances } from "~/lib/api";
 import { deloraPriceKey, fetchDeloraPrices } from "~/lib/api/delora";
 import { getSafeCreation, getSafeInfo, getSafesByOwner } from "~/lib/api/safe-transaction-service";
-import Dashboard from "../_wallet.dashboard/route";
 import Safes from "./route";
 
 // The pages, the query cache, the balances and the prices are real. Only what answers from outside isn't.
@@ -126,13 +125,15 @@ afterEach(() => onlineManager.setOnline(true));
 
 const save = (...safes: string[]) => localStorage.setItem(KEY, JSON.stringify(safes.map((safe) => safe.toLowerCase())));
 
-function show(page = <Safes />) {
+function show() {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
       <TokenPriceProvider>
         <MemoryRouter>
-          <RunProvider>{page}</RunProvider>
+          <RunProvider>
+            <Safes />
+          </RunProvider>
         </MemoryRouter>
       </TokenPriceProvider>
     </QueryClientProvider>,
@@ -238,36 +239,4 @@ test("a Safe that isn't added is never shown to Zerion; after adding it is", asy
   await user.click(button("Save"));
   expect(await card(SOLO).findByText("$100.00")).toBeInTheDocument();
   expect(vi.mocked(discoverZerionTokens).mock.calls.flat()).toEqual([SAFE, SOLO]);
-});
-
-test("dashboard: an outage keeps a Safe's tokens and their selection, but nothing can be planned with them", async () => {
-  save(SAFE);
-  let form: ReturnType<typeof useDashboardForm>[0] | undefined;
-  function Form() {
-    form = useDashboardForm()[0];
-    return null;
-  }
-  const user = show(
-    <>
-      <Dashboard />
-      <Form />
-    </>,
-  );
-  await user.click(await screen.findByRole("tab", { name: "Safes" }));
-  await user.click(await screen.findByRole("checkbox", { name: /^Select USDC on/ }));
-  expect(form?.selection).toHaveLength(1);
-
-  down = () => true;
-  await act(() => client.refetchQueries({ queryKey: ["safe-account"] }));
-  expect(
-    await screen.findByText(/^We couldn't check your Safe on Base\. Try again, or leave out its tokens there\.$/),
-  ).toBeInTheDocument();
-  expect(screen.getByRole("checkbox", { name: /^Select USDC on/ })).toBeChecked();
-  expect(form?.selection).toHaveLength(1);
-  expect(button("Review")).toBeDisabled();
-
-  down = () => false;
-  await user.click(button("Try again."));
-  await waitFor(() => expect(screen.queryByText(/We couldn't check/)).not.toBeInTheDocument());
-  expect(screen.getByRole("checkbox", { name: /^Select USDC on/ })).toBeChecked();
 });

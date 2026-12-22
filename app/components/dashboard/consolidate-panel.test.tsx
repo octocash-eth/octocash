@@ -7,11 +7,14 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { DestinationSelection } from "~/components/dashboard/destination-fields";
 import type { ConsolidationForm } from "~/hooks/use-consolidation-form";
 import type { RunRequest } from "~/lib/run-record";
+import type { RunScope } from "~/lib/run-scope";
 import { ConsolidatePanel, DestinationStep } from "./consolidate-panel";
 
+const THIS_SAFE = "0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe" as const;
+const OTHER_SAFE = "0x0afe5afe5afe5afe5afe5afe5afe5afe5afe5afe" as const;
 const run = vi.hoisted(() => ({
   active: null as { id: string; kind: "consolidation" | "payment" } | null,
-  paused: null as { id: string; kind: "consolidation" | "payment" } | null,
+  paused: null as { id: string; kind: "consolidation" | "payment"; scope: RunScope } | null,
   openDraft: vi.fn(),
   navigate: vi.fn(),
 }));
@@ -143,7 +146,7 @@ describe("ConsolidatePanel", () => {
     ["consolidation", "A consolidation is paused. View it"],
     ["payment", "A payment is paused. View it"],
   ] as const)("a paused %s is linked, and Review can still start another", async (kind, text) => {
-    run.paused = { id: "consolidation-1", kind };
+    run.paused = { id: "consolidation-1", kind, scope: { kind: "accounts" } };
     const user = userEvent.setup();
     render(<ConsolidatePanel form={formWith()} />);
     expect(screen.getByText(/is paused/)).toHaveTextContent(text);
@@ -152,8 +155,29 @@ describe("ConsolidatePanel", () => {
     expect(run.openDraft).toHaveBeenCalledWith(REQUEST);
   });
 
+  test.each([
+    ["the wallets'", { kind: "accounts" } as const, THIS_SAFE, "A consolidation from your wallets is paused. View it"],
+    [
+      "another Safe's",
+      { kind: "safe", safe: OTHER_SAFE } as const,
+      THIS_SAFE,
+      "A consolidation from another Safe is paused. View it",
+    ],
+    ["this Safe's", { kind: "safe", safe: THIS_SAFE } as const, THIS_SAFE, "A consolidation is paused. View it"],
+    [
+      "a Safe's, on the dashboard",
+      { kind: "safe", safe: THIS_SAFE } as const,
+      undefined,
+      "A consolidation from a Safe is paused. View it",
+    ],
+  ])("a paused run that is %s says whose it is", (_, scope, safe, text) => {
+    run.paused = { id: "consolidation-1", kind: "consolidation", scope };
+    render(<ConsolidatePanel form={formWith()} safe={safe} />);
+    expect(screen.getByText(/is paused/)).toHaveTextContent(text);
+  });
+
   test("a paused run is also linked next to the form's reason", () => {
-    run.paused = { id: "consolidation-1", kind: "consolidation" };
+    run.paused = { id: "consolidation-1", kind: "consolidation", scope: { kind: "accounts" } };
     render(<ConsolidatePanel form={formWith({ request: null, blockedReason: "Choose a chain and a token." })} />);
     expect(review()).toHaveAccessibleDescription("Choose a chain and a token. A consolidation is paused. View it");
   });

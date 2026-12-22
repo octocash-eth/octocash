@@ -31,7 +31,7 @@ export function SelectionCard({ selected, sum, totalUsd, onClear, action, isComp
     return (
       <div>
         <p className="text-sm font-semibold">Nothing selected yet</p>
-        <p className="mt-0.5 mb-3.5 text-sm text-muted-foreground">Select the tokens you want to consolidate.</p>
+        <p className="mt-0.5 mb-3.5 text-sm text-muted-foreground">Select tokens in the list to consolidate them.</p>
         {action}
       </div>
     );

@@ -1,12 +1,13 @@
 import { bech32m } from "@scure/base";
 import { act, cleanup, render } from "@testing-library/react";
 import { useSyncExternalStore } from "react";
-import { type Address, zeroAddress } from "viem";
+import { type Address, getAddress, zeroAddress } from "viem";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { RunProvider, useDashboardForm } from "~/context/run-provider";
 import { forgetTabRuns, getTabRuns } from "~/context/tab-runs";
 import { USDC } from "~/data/token-contracts";
 import type { AccountsMap } from "~/lib/accounts";
+import { ACCOUNTS, type RunScope } from "~/lib/run-scope";
 import { getTokenId } from "~/lib/tokens";
 import type { TokenAmount } from "~/lib/types";
 import { type ConsolidationForm, useConsolidationForm, withSelection } from "./use-consolidation-form";
@@ -60,7 +61,8 @@ const connect = (...addresses: string[]) =>
 
 const W1 = "0x1111111111111111111111111111111111111111" as Address;
 const W2 = "0x2222222222222222222222222222222222222222" as Address;
-const SAFE = "0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe" as Address;
+const SAFE = getAddress("0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe");
+const IN_SAFE: RunScope = { kind: "safe", safe: SAFE };
 const BASE = 8453;
 const ARBITRUM = 42161;
 const GNOSIS = 100;
@@ -101,18 +103,21 @@ const checks = (status: SafeCheck["status"], failedChainIds: number[] = []): Rea
   new Map([["0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe", { status, failedChainIds }]]);
 
 function Dashboard({
+  scope,
   tokens,
   accounts,
   safeChecks,
 }: {
+  scope: RunScope;
   tokens: TokenAmount[];
   accounts?: AccountsMap;
   safeChecks?: ReadonlyMap<string, SafeCheck>;
 }) {
-  const [stored, update] = useDashboardForm();
+  const [stored, update] = useDashboardForm(scope);
   const [, setEnabledSafes] = useEnabledSafes();
   const rowSelection = Object.fromEntries(stored.selection.map((id) => [id, true as const]));
   const result = useConsolidationForm({
+    scope,
     tokens,
     rowSelection,
     accounts,
@@ -133,11 +138,17 @@ function renderForm(
     accounts,
     selected = tokens,
     safeChecks,
-  }: { accounts?: AccountsMap; selected?: TokenAmount[]; safeChecks?: ReadonlyMap<string, SafeCheck> } = {},
+    scope = ACCOUNTS,
+  }: {
+    accounts?: AccountsMap;
+    selected?: TokenAmount[];
+    safeChecks?: ReadonlyMap<string, SafeCheck>;
+    scope?: RunScope;
+  } = {},
 ) {
   const view = render(
     <RunProvider>
-      <Dashboard tokens={tokens} accounts={accounts} safeChecks={safeChecks} />
+      <Dashboard scope={scope} tokens={tokens} accounts={accounts} safeChecks={safeChecks} />
     </RunProvider>,
   );
   act(() => form.select(selected.map(getTokenId)));
@@ -150,7 +161,7 @@ function renderForm(
     ) =>
       view.rerender(
         <RunProvider>
-          {show && <Dashboard tokens={next} accounts={nextAccounts} safeChecks={safeChecks} />}
+          {show && <Dashboard scope={scope} tokens={next} accounts={nextAccounts} safeChecks={safeChecks} />}
         </RunProvider>,
       ),
   };
@@ -166,7 +177,7 @@ const deployment = (chainId: number, controlled = true) => ({
 });
 const safeAccount = (address: Address, chains: Record<number, boolean>) =>
   [
-    address,
+    address.toLowerCase(),
     {
       kind: "safe" as const,
       address,
@@ -274,40 +285,62 @@ test("0zk: zeroAddress + railgunAddress, and no request before the beta box", ()
   });
 });
 
-test("a Safe's tokens limit the chains", () => {
-  const deployment = (chainId: number, controlled: boolean) => ({
-    chainId,
-    owners: [W1],
-    threshold: 1,
-    nonce: 0,
-    version: "1.4.1",
-    controlled,
-  });
-  const accounts: AccountsMap = new Map([
-    [
-      SAFE,
-      {
-        kind: "safe",
-        address: SAFE,
-        ownerAddress: W1,
-        deployments: { 1: deployment(1, true), [GNOSIS]: deployment(GNOSIS, true), [BASE]: deployment(BASE, false) },
-        fetchedAt: 0,
-      },
-    ],
-  ]);
+describe("in a Safe", () => {
+  const ANOTHER = getAddress("0xb000000000000000000000000000000000000002");
   const held = token("ffff", 5_000_000n, 6, SAFE);
-  renderForm([held], { accounts });
-  expect([...(form.allowedChainIds ?? [])].sort((a, b) => a - b)).toEqual([1, GNOSIS]);
-  // Base is not allowed, so there is no chain until one is chosen.
-  expect(form.destination.chainId).toBeUndefined();
-  expect(form.request).toBeNull();
+  const inSafe = (chains: Record<number, boolean>, ...others: ReturnType<typeof safeAccount>[]) => ({
+    accounts: new Map([safeAccount(SAFE, chains), ...others]) as AccountsMap,
+    scope: IN_SAFE,
+  });
 
-  act(() => form.setDestination({ ...form.destination, chainId: GNOSIS }));
-  expect(form.request?.destinationToken).toMatchObject({ chainId: GNOSIS, token: USDC[GNOSIS] });
-  expect(form.request?.form?.isFromSafes).toBe(true);
-  expect(form.request?.scope).toEqual({ kind: "safe", safe: SAFE });
-  // The request keeps every account, also those that can't hold this money.
-  expect(form.request?.accounts).toBe(accounts);
+  test("the default destination is this Safe, with USDC on Base", () => {
+    const { accounts, scope } = inSafe({ 1: true, [ARBITRUM]: true, [BASE]: true });
+    renderForm([held], { accounts, scope });
+    expect(form.destination).toMatchObject({ walletAddress: SAFE, chainId: BASE, tokenInfo: { symbol: "USDC" } });
+    expect(form.request?.scope).toEqual(IN_SAFE);
+    expect(form.request?.destinationToken).toMatchObject({ walletAddress: SAFE, chainId: BASE });
+    // The request keeps every account, also those that can't hold this money.
+    expect(form.request?.accounts).toBe(accounts);
+  });
+
+  test.each<[string, Record<number, boolean>, number]>([
+    ["another network when it isn't on Base", { 1: true, [GNOSIS]: true, [BASE]: false }, GNOSIS],
+    ["mainnet when it is nowhere else", { 1: true }, 1],
+  ])("the default chain is %s", (_, chains, chainId) => {
+    renderForm([held], inSafe(chains));
+    expect(form.destination.chainId).toBe(chainId);
+    expect(form.request?.destinationToken.chainId).toBe(chainId);
+  });
+
+  test("only the networks where it is controlled, also when another Safe receives", () => {
+    renderForm([held], inSafe({ 1: true, [GNOSIS]: true, [BASE]: false }, safeAccount(ANOTHER, { [ARBITRUM]: true })));
+    expect([...(form.allowedChainIds ?? [])].sort((a, b) => a - b)).toEqual([1, GNOSIS]);
+    act(() => form.setDestination({ walletAddress: ANOTHER, chainId: undefined, tokenInfo: undefined }));
+    expect([...(form.allowedChainIds ?? [])].sort((a, b) => a - b)).toEqual([1, GNOSIS]);
+    act(() => form.setDestination({ ...form.destination, chainId: ARBITRUM }));
+    expect(form.request).toBeNull();
+    expect(form.blockedReason).toBe("Arbitrum One can't receive these tokens any more. Choose another chain.");
+  });
+
+  test("what is chosen in it never shows on the dashboard", () => {
+    const { accounts } = inSafe({ [BASE]: true });
+    const both = (scope: RunScope) => (
+      <RunProvider>
+        <Dashboard scope={scope} tokens={[scope === ACCOUNTS ? DAI : held]} accounts={accounts} />
+      </RunProvider>
+    );
+    const view = render(both(IN_SAFE));
+    act(() => form.select([getTokenId(held)]));
+    act(() => form.setAmount(getTokenId(held), "2"));
+    act(() => form.setDestination({ ...form.destination, walletAddress: W2 }));
+    view.rerender(both(ACCOUNTS));
+    expect(form.request).toBeNull();
+    act(() => form.select([getTokenId(DAI)]));
+    expect(form.destination.walletAddress).toBe(W1);
+    view.rerender(both(IN_SAFE));
+    expect(form.amounts).toEqual({ [getTokenId(held)]: "2" });
+    expect(form.destination.walletAddress).toBe(W2);
+  });
 });
 
 test("changing wallets clears amounts, destination and the Railgun beta box, but not during a run", () => {
@@ -390,30 +423,26 @@ test("a clear, an empty field and a token that leaves and comes back: field and 
 
 describe("the destination only changes by the person's hand", () => {
   const A = "0xa000000000000000000000000000000000000001" as Address;
-  const B = "0xb000000000000000000000000000000000000002" as Address;
   const DAI_ARBITRUM = {
     address: "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1" as Address,
     decimals: 18,
     symbol: "DAI",
   };
 
-  test("(a) a chosen chain that the selected Safe tokens no longer allow becomes empty, with a reason, and stays so", () => {
-    const accounts: AccountsMap = new Map([
-      safeAccount(A, { [BASE]: true, [GNOSIS]: true }),
-      safeAccount(B, { [ARBITRUM]: true }),
-    ]);
+  test("(a) a chosen chain where this Safe isn't controlled any more becomes empty, with a reason, and stays so", () => {
+    const both: AccountsMap = new Map([safeAccount(A, { [BASE]: true, [ARBITRUM]: true })]);
+    const onlyBase: AccountsMap = new Map([safeAccount(A, { [BASE]: true, [ARBITRUM]: false })]);
     const inA = token("aaa1", 5_000_000n, 6, A);
-    const inB = token("bbb1", 5_000_000n, 6, B);
-    renderForm([inA, inB], { accounts });
-    act(() => form.setDestination({ ...form.destination, chainId: ARBITRUM, tokenInfo: DAI_ARBITRUM }));
+    const view = renderForm([inA], { accounts: both, scope: { kind: "safe", safe: A } });
+    act(() => form.setDestination({ walletAddress: W1, chainId: ARBITRUM, tokenInfo: DAI_ARBITRUM }));
     expect(form.destination).toMatchObject({ chainId: ARBITRUM, tokenInfo: DAI_ARBITRUM });
 
-    act(() => form.select([getTokenId(inA)]));
+    view.rerender([inA], true, onlyBase);
     expect(form.destination).toEqual({ walletAddress: W1, chainId: undefined, tokenInfo: undefined });
     expect(form.request).toBeNull();
     expect(form.blockedReason).toBe("Arbitrum One can't receive these tokens any more. Choose another chain.");
 
-    act(() => form.select([getTokenId(inA), getTokenId(inB)]));
+    view.rerender([inA], true, both);
     expect(form.destination).toEqual({ walletAddress: W1, chainId: undefined, tokenInfo: undefined });
   });
 
@@ -620,32 +649,6 @@ describe("a destination chosen as a Safe stays a Safe", () => {
   });
 });
 
-describe("defaults follow the tab until the person changes them", () => {
-  const S = "0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe" as Address;
-  const accounts: AccountsMap = new Map([safeAccount(S, { [GNOSIS]: true })]);
-  const held = token("ffff", 5_000_000n, 6, S);
-
-  test("an untouched Base from the Addresses tab is taken again for Safe tokens, without a note", () => {
-    renderForm([DAI, held], { accounts, selected: [DAI] });
-    expect(form.destination.chainId).toBe(BASE);
-    act(() => form.select([getTokenId(held)]));
-    expect(form.destination).toEqual({ walletAddress: W1, chainId: undefined, tokenInfo: undefined });
-    expect(form.destinationNote).toBeNull();
-    expect(form.blockedReason).toBe("Choose a chain and a token.");
-
-    act(() => form.select([getTokenId(DAI)]));
-    expect(form.destination.chainId).toBe(BASE);
-  });
-
-  test("a chain the person chose is not replaced", () => {
-    renderForm([DAI, held], { accounts, selected: [DAI] });
-    act(() => form.setDestination({ ...form.destination, chainId: BASE }));
-    act(() => form.select([getTokenId(held)]));
-    expect(form.destination.chainId).toBeUndefined();
-    expect(form.blockedReason).toBe("Base can't receive these tokens any more. Choose another chain.");
-  });
-});
-
 describe("a network of a Safe that couldn't be checked", () => {
   const S = "0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe" as Address;
   const UNCHECKED = "We couldn't check your Safe on Gnosis. Try again, or choose another chain.";
@@ -683,7 +686,7 @@ describe("a network of a Safe that couldn't be checked", () => {
 
   test("tokens of a Safe that show from an earlier check can't be planned with", () => {
     const all = new Map([safeAccount(S, { [inSafe.chainId]: true, [GNOSIS]: true })]);
-    const view = renderForm([inSafe], { accounts: all });
+    const view = renderForm([inSafe], { accounts: all, scope: { kind: "safe", safe: S } });
     act(() => form.setDestination({ walletAddress: W1, chainId: GNOSIS, tokenInfo: undefined }));
     expect(form.request).not.toBeNull();
     const unchecked = checks("read", [inSafe.chainId]);

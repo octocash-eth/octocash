@@ -18,14 +18,17 @@ import { PaymentShortfallError } from "~/lib/payment";
 import { balanceShortfall } from "~/lib/run-balances";
 import { ACTIVE_RUN_KEY } from "~/lib/run-lock";
 import { type DashboardForm, EMPTY_FORM, involvedTokens, type RunRequest } from "~/lib/run-record";
+import { type RunScope, scopeKey } from "~/lib/run-scope";
 import { type ConsolidationState, ERROR_CODES } from "~/lib/types";
-import { pausedRunOf, type RunView, viewOf } from "./run-store";
+import { type PausedRun, pausedRunOf, type RunSnapshot, type RunView, viewOf } from "./run-store";
 import { getTabRuns, type RunActions, saveRun, type TabRuns, type WalletStatus } from "./tab-runs";
 
 export type { RunPhase, RunView } from "./run-store";
 
 /** How often to check that another tab is still running. Closing that tab gives no event. */
 const ELSEWHERE_POLL_MS = 3_000;
+
+const NO_FORMS: RunSnapshot["forms"] = {};
 
 /** Its value never changes: what does change is in the store. */
 const RunContext = React.createContext<TabRuns | null>(null);
@@ -158,7 +161,7 @@ function FormKeeper() {
   const { store } = useRunContext();
   const hasForm = React.useSyncExternalStore(
     store.subscribe,
-    () => store.get().form !== null,
+    () => Object.keys(store.get().forms).length > 0,
     () => false,
   );
   return hasForm ? <FormGuard /> : null;
@@ -170,7 +173,7 @@ function FormKeeper() {
  * over, a form made for other wallets than those of now is cleared; one the person changed since is theirs.
  */
 function FormGuard() {
-  const { store, actions } = useRunContext();
+  const { store } = useRunContext();
   const connected = useConnectedAddresses();
   const [enabledSafes] = useEnabledSafes();
   const key = [
@@ -187,17 +190,20 @@ function FormGuard() {
     },
     () => false,
   );
-  const form = React.useSyncExternalStore(
+  const forms = React.useSyncExternalStore(
     store.subscribe,
-    () => store.get().form,
-    () => null,
+    () => store.get().forms,
+    () => NO_FORMS,
   );
   React.useLayoutEffect(() => {
-    if (!form) return;
-    // Just changed by the person: made for the wallets and Safes of now.
-    if (form.madeFor === undefined) store.set({ form: { ...form, madeFor: key } });
-    else if (form.madeFor !== key && !isRunning) actions.forgetForm();
-  }, [store, actions, form, key, isRunning]);
+    const next: Record<string, DashboardForm> = {};
+    for (const [scope, form] of Object.entries(forms)) {
+      // Just changed by the person: made for the wallets and Safes of now.
+      if (form.madeFor === undefined) next[scope] = { ...form, madeFor: key };
+      else if (form.madeFor === key || isRunning) next[scope] = form;
+    }
+    if (Object.keys(forms).some((scope) => next[scope] !== forms[scope])) store.set({ forms: next });
+  }, [store, forms, key, isRunning]);
   return null;
 }
 
@@ -305,15 +311,28 @@ export function useRunActions(): RunActions {
   return useRunContext().actions;
 }
 
-/** What is chosen on the dashboard, and how to change it. One copy per tab, which a draft's "Back" also returns to. */
-export function useDashboardForm(): [DashboardForm, RunActions["updateForm"]] {
+export type UpdateForm = (update: (form: DashboardForm) => DashboardForm, options?: { isAutomatic?: boolean }) => void;
+
+/**
+ * What is chosen on the dashboard or in a Safe, and how to change it. Each has one copy per tab, which a draft's "Back"
+ * also returns to. Nothing chosen in one shows in another.
+ */
+export function useDashboardForm(scope: RunScope): [DashboardForm, UpdateForm] {
   const { store, actions } = useRunContext();
+  const key = scopeKey(scope);
   const form = React.useSyncExternalStore(
     store.subscribe,
-    () => store.get().form,
-    () => null,
+    () => store.get().forms[key],
+    () => undefined,
   );
-  return [form ?? EMPTY_FORM, actions.updateForm];
+  const latest = React.useRef(scope);
+  latest.current = scope;
+  const updateForm = React.useCallback<UpdateForm>(
+    // The key is what tells scopes apart: the object can be new on every render.
+    (update, options) => actions.updateForm(latest.current, update, options),
+    [actions, key],
+  );
+  return [form ?? EMPTY_FORM, updateForm];
 }
 
 /** The run that is going on, in this tab or another one. */
@@ -333,7 +352,7 @@ export function useActiveRun(): { id: string; kind: "consolidation" | "payment" 
 }
 
 /** The last run of this tab when it paused or was interrupted. Another run can start meanwhile. */
-export function usePausedRun(): { id: string; kind: "consolidation" | "payment" } | null {
+export function usePausedRun(): PausedRun | null {
   const { store } = useRunContext();
   const subscribe = React.useCallback(
     (listener: () => void) => {
@@ -349,15 +368,11 @@ export function usePausedRun(): { id: string; kind: "consolidation" | "payment" 
     subscribe,
     () => {
       const paused = pausedRunOf(store.get(), getRecords());
-      return paused && `${paused.kind}:${paused.id}`;
+      return paused && JSON.stringify(paused);
     },
     () => null,
   );
-  return React.useMemo(() => {
-    if (key === null) return null;
-    const at = key.indexOf(":");
-    return { id: key.slice(at + 1), kind: key.slice(0, at) as "consolidation" | "payment" };
-  }, [key]);
+  return React.useMemo(() => (key === null ? null : (JSON.parse(key) as PausedRun)), [key]);
 }
 
 /** Calls back when a run of this tab is done, partly done, or stops before that. */

@@ -19,7 +19,7 @@ import { getChainName } from "~/lib/tokens";
 import { type ConsolidationState, ERROR_CODES, type TransactionStep } from "~/lib/types";
 import { cn, formatAddress } from "~/lib/utils";
 import { CopyLinkButton } from "./copy-link-button";
-import { Obstacles } from "./run-layout";
+import { homeOf, Obstacles } from "./run-layout";
 import { type PaymentActions, UnsureChoices } from "./run-payment";
 
 const list = (words: string[]) => new Intl.ListFormat("en").format(words);
@@ -368,6 +368,7 @@ export function RunSignatures({
       <div className="mt-3.5 space-y-3 text-sm">
         {!needsOthers && (
           <Obstacles
+            history={homeOf(state).history}
             otherRun={otherRun}
             missingSigners={missing}
             neededTo={isAskedAgain ? "ask again" : "continue"}

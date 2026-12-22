@@ -5,6 +5,12 @@ import type { ConsolidationState, SourceToken } from "./types";
 /** Whose money a run uses: that of the person's accounts, which can be mixed, or that of one Safe. */
 export type RunScope = { kind: "accounts" } | { kind: "safe"; safe: Address };
 
+/** The scope of the dashboard. */
+export const ACCOUNTS: RunScope = { kind: "accounts" };
+
+/** The same for the same scope, whatever the case of the Safe's address. */
+export const scopeKey = (scope: RunScope): string => (scope.kind === "safe" ? scope.safe.toLowerCase() : "accounts");
+
 /** The scope the sources are in. Only the first Safe counts: planning refuses a mix, but old runs can have one. */
 export function scopeOfSources(sourceTokens: readonly SourceToken[], accounts: AccountsMap | undefined): RunScope {
   for (const { walletAddress } of sourceTokens) {

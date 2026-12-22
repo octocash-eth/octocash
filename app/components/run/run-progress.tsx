@@ -18,7 +18,7 @@ import { getChainName } from "~/lib/tokens";
 import { type ConsolidationState, ERROR_CODES, type TransactionError } from "~/lib/types";
 import { formatAddress } from "~/lib/utils";
 import { RunAmounts } from "./run-amounts";
-import { InfoCard, Obstacles, RunLayout, withHistoryLink } from "./run-layout";
+import { homeOf, InfoCard, Obstacles, RunLayout, withHistoryLink } from "./run-layout";
 import {
   PaidBeforeChoices,
   PaidBeforeList,
@@ -109,12 +109,13 @@ function errorHere(
   error: TransactionError,
   mayBeSent: boolean,
   isShared = false,
+  history = "/history",
 ): { title: string; message: ReactNode } {
   if (isShared && error.code === ERROR_CODES.SEND_UNCERTAIN) {
     return { title: error.title, message: "A request may have gone to the other owners. Sign or reject it in Safe." };
   }
   if (error.code === ERROR_CODES.RUN_NOT_SAVED) {
-    return { title: error.title, message: withHistoryLink(notSavedHere(mayBeSent)) };
+    return { title: error.title, message: withHistoryLink(notSavedHere(mayBeSent), history) };
   }
   const message = (mayBeSent ? MESSAGES_AFTER_A_TRY[error.code] : undefined) ?? MESSAGES_HERE[error.code];
   return { title: error.title, message: message ?? error.message };
@@ -235,7 +236,7 @@ export function RunPaused({
   if (wait && request && !isEarlierOpen && !paidBefore) {
     const { error } = failed ?? {};
     const said = lastTryText(wait, error?.code);
-    const own = error && said === "own-text" ? errorHere(error, true) : null;
+    const own = error && said === "own-text" ? errorHere(error, true, false, homeOf(state).history) : null;
     return (
       <RunLayout
         aside={
@@ -314,7 +315,7 @@ export function RunPaused({
     : pause
       ? paymentPauseText(state, pause)
       : failed
-        ? failed.error && errorHere(failed.error, mayBeSent, isShared)
+        ? failed.error && errorHere(failed.error, mayBeSent, isShared, homeOf(state).history)
         : INTERRUPTED;
   const choices = {
     state,
@@ -379,6 +380,7 @@ export function RunPaused({
             {isShared
               ? "Skip and continue leaves this step out, and every step that needs it, but the owners can still execute a request that is there."
               : "Skip and continue leaves out this step and every step that needs it."}
+            {!isShared && mayStillLand && " What was sent may still go through, also after you skip this step."}
           </p>
         ) : (
           isSkipShown && (
@@ -391,6 +393,7 @@ export function RunPaused({
         {!isPaymentAnswer && (
           <div className="mt-2 w-full space-y-3">
             <Obstacles
+              history={homeOf(state).history}
               otherRun={otherRun}
               missingSigners={missing}
               neededTo={isSkipShown ? "retry this step" : "continue"}

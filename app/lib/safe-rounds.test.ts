@@ -57,4 +57,6 @@ test("ownersText", () => {
   expect(ownersText(2, 3)).toBe("2 of 3 owners sign");
   expect(ownersText(1, 1)).toBe("Only you need to sign");
   expect(ownersText(1, 3)).toBe("Any of 3 owners can sign alone");
+  // Somebody else is the one owner.
+  expect(ownersText(1, 1, false)).toBe("1 owner signs");
 });

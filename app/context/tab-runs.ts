@@ -36,7 +36,7 @@ import {
   type RunRequest,
   snapshotPrices,
 } from "~/lib/run-record";
-import { holdersForScope, runScope } from "~/lib/run-scope";
+import { holdersForScope, type RunScope, runScope, scopeKey } from "~/lib/run-scope";
 import {
   type ConsolidationState,
   ERROR_CODES,
@@ -113,14 +113,17 @@ export interface RunActions {
   closeAsPaid(id: string): Promise<void>;
   /** Checks on chain that `hash` is this payment; true when it is and the run is saved as paid. A wrong one changes nothing. */
   confirmPaid(id: string, hash: Hex): Promise<boolean>;
-  /** Changes what is chosen on the dashboard. */
   /**
-   * A change by the person makes the form one for the wallets and Safes of now. One the dashboard makes by itself, like
-   * storing what it shows, doesn't.
+   * Changes what is chosen on the dashboard, or in a Safe. A change by the person makes the form one for the wallets and
+   * Safes of now. One the page makes by itself, like storing what it shows, doesn't.
    */
-  updateForm(update: (form: DashboardForm) => DashboardForm, options?: { isAutomatic?: boolean }): void;
-  /** Forgets what is chosen on the dashboard. A draft stays. */
-  forgetForm(): void;
+  updateForm(
+    scope: RunScope,
+    update: (form: DashboardForm) => DashboardForm,
+    options?: { isAutomatic?: boolean },
+  ): void;
+  /** Forgets what is chosen everywhere. A draft stays. */
+  forgetForms(): void;
 }
 
 interface RunContextValue {
@@ -199,6 +202,12 @@ export interface TabRuns extends RunContextValue {
   onCrash: () => void;
   onMount: () => void;
   onUnmount: () => void;
+}
+
+/** The forms with this one for `scope`, or without one for it. */
+function withForm(forms: RunSnapshot["forms"], scope: RunScope, form: DashboardForm | undefined): RunSnapshot["forms"] {
+  const { [scopeKey(scope)]: _, ...others } = forms;
+  return form ? { ...others, [scopeKey(scope)]: form } : others;
 }
 
 function createTabRuns(): TabRuns {
@@ -280,7 +289,7 @@ function createTabRuns(): TabRuns {
   const onUnmount = () => {
     engine.canMount = false;
     for (const resolve of engine.waiting.splice(0)) resolve();
-    store.set({ isEngineOn: false, draft: null, plan: NO_PLAN, form: null, isElsewhereKnown: false, startError: null });
+    store.set({ isEngineOn: false, draft: null, plan: NO_PLAN, forms: {}, isElsewhereKnown: false, startError: null });
   };
 
   /** The run to execute for the plan on screen, stored; null when it can't start. */
@@ -459,7 +468,7 @@ function createTabRuns(): TabRuns {
         fail(id, canReadRecords() ? NOT_SAVED : UNREADABLE);
         return;
       }
-      const { draft, plan } = store.get();
+      const { draft, plan, forms } = store.get();
       store.set({
         run,
         startingId: null,
@@ -468,7 +477,9 @@ function createTabRuns(): TabRuns {
         elsewhereId: null,
         isElsewhereKnown: true,
         // It isn't a draft anymore, which also unmounts its planner.
-        ...(draft?.request.id === id ? { draft: null, plan: NO_PLAN, form: null } : { draft, plan }),
+        ...(draft?.request.id === id
+          ? { draft: null, plan: NO_PLAN, forms: withForm(forms, draft.request.scope, undefined) }
+          : { draft, plan }),
       });
       window.addEventListener("beforeunload", askBeforeLeaving);
       execution.load(run.state);
@@ -511,7 +522,7 @@ function createTabRuns(): TabRuns {
         isEngineOn: true,
         draft: { request, revision: ++revision },
         plan: NO_PLAN,
-        form: request.form ?? null,
+        forms: withForm(store.get().forms, request.scope, request.form),
         startError: null,
       });
     },
@@ -620,15 +631,16 @@ function createTabRuns(): TabRuns {
       });
       return isPaid;
     },
-    updateForm: (update, { isAutomatic = false } = {}) => {
-      const form = store.get().form;
+    updateForm: (scope, update, { isAutomatic = false } = {}) => {
+      const { forms } = store.get();
+      const form = forms[scopeKey(scope)];
       const next = update(form ?? EMPTY_FORM);
       if (next === form) return;
       // Made for the wallets of now: the form's guard writes which those are.
-      store.set({ form: isAutomatic ? next : { ...next, madeFor: undefined } });
+      store.set({ forms: withForm(forms, scope, isAutomatic ? next : { ...next, madeFor: undefined }) });
     },
-    forgetForm: () => {
-      if (store.get().form) store.set({ form: null });
+    forgetForms: () => {
+      if (Object.keys(store.get().forms).length > 0) store.set({ forms: {} });
     },
   };
 
