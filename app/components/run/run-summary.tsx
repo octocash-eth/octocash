@@ -3,7 +3,8 @@ import { formatUnits } from "viem";
 import { useFormatFiat } from "~/context/currency-provider";
 import { formatExactAmount } from "~/lib/payment";
 import { runOutcome } from "~/lib/run-outcome";
-import { receiverTitle, runTotals } from "~/lib/run-totals";
+import { runScope } from "~/lib/run-scope";
+import { keptTitle, receiverTitle, runTotals, usedTitle } from "~/lib/run-totals";
 import { formatAdaptiveAmount } from "~/lib/tokens";
 import type { ConsolidationState } from "~/lib/types";
 import { formatAddress } from "~/lib/utils";
@@ -25,6 +26,8 @@ export function receivedText(state: ConsolidationState, tense: "will" | "did"): 
   const { decimals, symbol } = state.destinationToken;
   if (state.payment) {
     if (certainty !== "exact") return "Not certain";
+    // Another transaction may have paid them.
+    if (state.payment.placeUnknown && amount === 0n) return "Nothing from this request";
     return amount === 0n ? "Nothing" : `${formatExactAmount(amount, decimals)} ${symbol}`;
   }
   if (certainty === "less-than-planned") return "Less than planned";
@@ -41,10 +44,13 @@ function staysLine(
 ): [string, string][] {
   if (!payment?.stays || (payment.fate !== "done" && payment.fate !== "open")) return [];
   const { decimals, symbol } = state.destinationToken;
-  const wallet = formatAddress(state.destinationToken.walletAddress);
   const approximately = tense === "will" || payment.isEstimate ? "~" : "";
   const amount = formatAdaptiveAmount(Number(formatUnits(payment.stays, decimals)));
-  return [[`${tense === "will" ? "Stays" : "Stayed"} in ${wallet}`, `${approximately}${amount} ${symbol}`]];
+  const label =
+    runScope(state).kind === "safe"
+      ? keptTitle(state, tense)
+      : `${tense === "will" ? "Stays" : "Stayed"} in ${formatAddress(state.destinationToken.walletAddress)}`;
+  return [[label, `${approximately}${amount} ${symbol}`]];
 }
 
 interface RunSummaryProps {
@@ -84,16 +90,18 @@ export function RunTotalsList({ state, tense, receiver = receiverTitle(state, te
   const leftovers = outcome.leftovers.filter(({ kind }) => kind !== "unsure" && kind !== "short");
   const networkFee = !networkFeesUsd ? undefined : feeText(networkFeesUsd, formatFiat);
   const lines: [label: string, value: string | false | undefined][] = [
-    [tense === "will" ? "You use" : "You used", usedUsd !== undefined && formatFiat(usedUsd)],
+    [usedTitle(state, tense), usedUsd !== undefined && formatFiat(usedUsd)],
     // A bridge or an earlier step did move it, when it isn't where it was.
     [
       leftovers.every(({ kind }) => kind === "kept")
         ? "Not moved"
-        : // What was gathered for a payment that wasn't sent is in the person's wallet.
+        : // What was gathered for a payment that wasn't sent is still with the person.
           state.payment && leftovers.every(({ kind }) => kind === "kept" || kind === "halfway")
-          ? tense === "will"
-            ? "Stays with you"
-            : "Stayed with you"
+          ? runScope(state).kind === "safe"
+            ? "Not used"
+            : tense === "will"
+              ? "Stays with you"
+              : "Stayed with you"
           : leftovers.every(({ kind }) => kind === "arriving")
             ? "Arrives by itself"
             : "Not arrived",

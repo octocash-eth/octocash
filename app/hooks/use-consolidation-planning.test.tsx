@@ -318,6 +318,24 @@ describe("useConsolidationPlanning", () => {
       expect(result.current.planFailure).toBeNull();
     });
 
+    test("sources outside the run's scope are refused before anything is planned", async () => {
+      const { result } = renderHook(
+        () =>
+          useConsolidationPlanning({
+            sourceTokens: [createMockSourceToken()],
+            destinationToken: createMockDestinationToken(),
+            planId: "test-plan-scope",
+            scope: { kind: "safe", safe: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+          }),
+        { wrapper: createWrapper() },
+      );
+
+      await waitFor(() => {
+        expect(result.current.planError).toMatch(/This run can only use tokens in Safe/);
+      });
+      expect(mockPlanConsolidation).not.toHaveBeenCalled();
+    });
+
     test("planFailure is the error itself, so a shortfall keeps its missing amount", async () => {
       const error = Object.assign(new Error("PlanningError: You need 3.2 USDC more for this payment."), {
         missing: 3_200000n,

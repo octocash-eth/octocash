@@ -34,7 +34,7 @@ interface TokenPriceRegistry {
 const TokenPriceRegistryContext = React.createContext<TokenPriceRegistry | null>(null);
 
 /**
- * Volatile data context: whether a refresh is currently in flight. Consumers
+ * Volatile data context: whether a refresh is currently in flight, or waits for a connection. Consumers
  * that *read* prices subscribe to this so they re-render at each
  * fetch-completed boundary; consumers that only *register* tokens stick to
  * the registry context and skip these updates.
@@ -159,6 +159,8 @@ export function TokenPriceProvider({ children }: { children: React.ReactNode }) 
   });
 
   const { refetch } = query;
+  // One that waits for a connection has no answer yet either.
+  const isFetching = query.isFetching || query.isPaused;
   const refresh = React.useCallback(() => {
     lastFullFetchAtRef.current = 0;
     refetch();
@@ -173,7 +175,7 @@ export function TokenPriceProvider({ children }: { children: React.ReactNode }) 
     [registerTokens, refresh],
   );
 
-  const data = React.useMemo<TokenPriceData>(() => ({ isFetching: query.isFetching }), [query.isFetching]);
+  const data = React.useMemo<TokenPriceData>(() => ({ isFetching }), [isFetching]);
 
   return (
     <TokenPriceRegistryContext.Provider value={registry}>

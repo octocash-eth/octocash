@@ -1,4 +1,15 @@
-import { Check, Circle, CirclePause, ExternalLink, Forward, Loader2, TriangleAlert, X } from "lucide-react";
+import {
+  Check,
+  Circle,
+  CirclePause,
+  Clock,
+  ExternalLink,
+  Forward,
+  Loader2,
+  PencilLine,
+  TriangleAlert,
+  X,
+} from "lucide-react";
 import { type ComponentType, Fragment, type ReactNode, useEffect, useState } from "react";
 import { ChainIcon } from "~/components/chain/chain-icon";
 import { TokenIcon } from "~/components/token";
@@ -9,6 +20,8 @@ import type { LiveProgress, StepLiveProgress } from "~/hooks/use-consolidation-e
 import { formatExactAmount } from "~/lib/payment";
 import { runOutcome, type StepOutcome } from "~/lib/run-outcome";
 import { type StepTense, type StepWord, stepFeeUsd, stepWords } from "~/lib/run-totals";
+import { sharesSignature } from "~/lib/safe-rounds";
+import { isOver, type SafeWait, waitLabel } from "~/lib/safe-wait";
 import { formatAdaptiveAmount, formatTokenAmount, getChainName, getTokenIconUrl } from "~/lib/tokens";
 import type { ConsolidationState, StepStatus, TokenAmount, TransactionStep } from "~/lib/types";
 import { cn, formatAddress } from "~/lib/utils";
@@ -34,6 +47,17 @@ const UNSURE = {
   className: "text-yellow-900 dark:text-yellow-500",
 };
 
+/** A step whose request waits in a Safe. Null when nobody can tell what happened to it. */
+function heldStatus(wait: SafeWait) {
+  if (wait.kind === "unsure") return null;
+  const label = waitLabel(wait);
+  if (isOver(wait)) return { ...STATUS.failed, label };
+  const isReady = wait.kind === "executed" || (wait.kind === "ready" && !wait.isRefused);
+  return isReady
+    ? { label, Icon: Clock, className: "text-green-700 dark:text-green-500" }
+    : { label, Icon: Clock, className: "text-pink-700 dark:text-pink-400" };
+}
+
 const linkClass =
   "inline-flex items-center gap-1 whitespace-nowrap text-pink-700 hover:underline focus-visible:underline dark:text-pink-400";
 
@@ -42,12 +66,14 @@ interface RunStepsProps {
   liveProgress?: LiveProgress;
   /** Nothing is running now, also when a step is stored as executing. */
   isStopped?: boolean;
+  /** Where the request of the step that stopped stands in its Safe. */
+  wait?: SafeWait | null;
   /** A part of a card: a deeper heading, and on a phone "View tx" goes below its text. */
   isInCard?: boolean;
 }
 
 /** The steps of a plan: numbered before the start, and with their status after it. */
-export function RunSteps({ state, liveProgress, isStopped = false, isInCard = false }: RunStepsProps) {
+export function RunSteps({ state, liveProgress, isStopped = false, wait = null, isInCard = false }: RunStepsProps) {
   const Heading = isInCard ? "h3" : "h2";
   const { steps } = runOutcome(state);
   const hasStarted = state.status !== "ready" || state.plan.some((step) => step.status !== "pending");
@@ -68,6 +94,8 @@ export function RunSteps({ state, liveProgress, isStopped = false, isInCard = fa
               number={hasStarted ? undefined : index + 1}
               progress={liveProgress?.[outcome.step.id]}
               isStopped={isStopped}
+              wait={wait}
+              mark={signatureMark(state, index)}
               wrapsLink={isInCard}
             />
           ))}
@@ -83,23 +111,37 @@ interface StepRowProps {
   number?: number;
   progress?: StepLiveProgress;
   isStopped: boolean;
+  wait: SafeWait | null;
+  mark: string | null;
   wrapsLink: boolean;
 }
 
-function StepRow({ state, outcome, number, progress, isStopped, wrapsLink }: StepRowProps) {
+/** Who has to sign for a step of a Safe with several owners. Null for every other step. */
+function signatureMark(state: ConsolidationState, index: number): string | null {
+  const step = state.plan[index];
+  if (step?.execution?.via !== "safe" || step.execution.threshold < 2) return null;
+  if (!sharesSignature(state.plan, index)) return `${step.execution.threshold} owners sign`;
+  const above = state.plan[index - 1].type;
+  return `Signed together with the ${above === "swap" || above === "transfer" ? above : "step"} above`;
+}
+
+function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrapsLink }: StepRowProps) {
   const { step, mayBeSent, hash } = outcome;
   const isInterrupted = isStopped && step.status === "executing";
   const isBusy = step.status === "executing" && !isStopped;
   const isDone = step.status === "success";
   const tense: StepTense = isDone ? "did" : isBusy ? "doing" : "will";
   const { what, where } = stepWords(outcome, tense);
-  const status = mayBeSent
-    ? UNSURE
-    : isInterrupted
-      ? INTERRUPTED
-      : step.status === "pending"
-        ? undefined
-        : STATUS[step.status];
+  const held = wait && (step.status === "failed" || isInterrupted) ? heldStatus(wait) : null;
+  const status = held
+    ? held
+    : mayBeSent
+      ? UNSURE
+      : isInterrupted
+        ? INTERRUPTED
+        : step.status === "pending"
+          ? undefined
+          : STATUS[step.status];
   const explorer = supportedChains.find(({ id }) => id === step.chainId)?.explorerUrl;
   const txUrl = hash && explorer ? `${explorer}/tx/${hash}` : undefined;
   const isLinkBelow = wrapsLink && txUrl !== undefined;
@@ -145,8 +187,14 @@ function StepRow({ state, outcome, number, progress, isStopped, wrapsLink }: Ste
         {mayBeSent && step.status === "skipped" && (
           <p className="text-[13px] text-muted-foreground">Skipped. We can't tell if this was sent.</p>
         )}
+        {mark && step.status === "pending" && (
+          <p className="flex items-center gap-1 text-xs leading-[18px] text-muted-foreground">
+            <PencilLine aria-hidden className="size-3 shrink-0" />
+            {mark}
+          </p>
+        )}
         {isBusy && progress && <StageLine progress={progress} />}
-        {(isBusy || isInterrupted || step.status === "failed") && <SafeQueueLink step={step} />}
+        {!held && (isBusy || isInterrupted || step.status === "failed") && <SafeQueueLink step={step} />}
       </div>
 
       <div
@@ -280,11 +328,18 @@ function SafeQueueLink({ step }: { step: TransactionStep }) {
   const url = safeAppQueueUrl(step.chainId, step.execution.safeAddress);
   return (
     url && (
-      <a href={url} target="_blank" rel="noopener noreferrer" className={cn(linkClass, "text-[13px] max-md:min-h-10")}>
-        Open the Safe queue
-        <ExternalLink aria-hidden className="size-3" />
-        <span className="sr-only">(opens in a new tab)</span>
-      </a>
+      <p>
+        <a
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className={cn(linkClass, "text-[13px] max-md:min-h-10")}
+        >
+          Open the Safe queue
+          <ExternalLink aria-hidden className="size-3" />
+          <span className="sr-only">(opens in a new tab)</span>
+        </a>
+      </p>
     )
   );
 }

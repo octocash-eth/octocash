@@ -7,6 +7,7 @@ import { toAccountsMap } from "~/lib/accounts";
 import { paymentStep } from "~/lib/payment";
 import { feeReserve } from "~/lib/payment-picker";
 import { suggestTopUp } from "~/lib/payment-topup";
+import { runScope } from "~/lib/run-scope";
 import type { ConsolidationState, TokenAmount } from "~/lib/types";
 
 export interface TopUpSuggestion {
@@ -26,7 +27,12 @@ export interface TopUpSuggestion {
 export function useTopUpSuggestion(state: ConsolidationState): TopUpSuggestion {
   const connected = useConnectedAddresses();
   const accounts = React.useMemo(() => toAccountsMap(state.accounts), [state.accounts]);
-  const { tokens, usdOf, isTotalReady, isRefreshing } = useWalletTokens({ addresses: connected, accounts });
+  // A Safe's payment only gets money from that Safe.
+  const addresses = React.useMemo(() => {
+    const scope = runScope(state);
+    return scope.kind === "safe" ? [scope.safe] : connected;
+  }, [state, connected]);
+  const { tokens, usdOf, isTotalReady, isRefreshing } = useWalletTokens({ addresses, accounts });
 
   // The payment's token needs a price to compare the others with.
   const pay = paymentStep(state);

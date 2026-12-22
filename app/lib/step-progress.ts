@@ -41,13 +41,12 @@ export function omnibridgeStageMessage(direction: "exit" | "enter"): string {
 }
 
 /**
- * Friendly line for the Safe submission lifecycle. The confirmations phase is
- * the long-lived one. It is the only stage with numbers: how many owners have
- * signed tells the user who they're waiting on (the plan pauses recoverable if
- * it outlasts the in-step wait budget).
+ * Friendly line for the Safe submission lifecycle. Only the one after posting
+ * has numbers: how many owners have signed. The run doesn't wait for the others:
+ * it pauses right after.
  */
 export function safeStageMessage(
-  phase: "signing" | "proposed" | "confirmations" | "executing",
+  phase: "signing" | "proposed" | "executing",
   confirmed: number,
   threshold: number,
 ): string {
@@ -55,7 +54,6 @@ export function safeStageMessage(
     case "signing":
       return "Sign the Safe transaction in your wallet…";
     case "proposed":
-    case "confirmations":
       return `${confirmed} of ${threshold} owners have signed`;
     case "executing":
       return "Executing the Safe transaction…";

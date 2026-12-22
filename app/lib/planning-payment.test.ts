@@ -434,6 +434,25 @@ describe("gas top-ups never spend what a wallet needs itself", () => {
     });
   }
 
+  test("a receiver only pays for gas when it is connected", async () => {
+    // W sends its USDC on Base to Y without ETH there. Y has plenty everywhere; W has POL on Polygon.
+    refuel(1_900_000_000_000_000n);
+    vi.mocked(getNativeBalance).mockImplementation(async (chain, address) => {
+      if (address.toLowerCase() === Y.toLowerCase()) return 100n * ETH;
+      return chain.id === 137 ? 10n * ETH : 0n;
+    });
+    const send = (connected: Address[]) =>
+      plan([token(USDC_BASE, 1500_000000n, BASE, "USDC", 6)], usdcOnBase(Y), undefined, connected);
+
+    const [fromSender] = await send([WALLET]);
+    expect(fromSender).toMatchObject({ type: "gas-topup", chainId: 137 });
+    expect(fromSender.inputTokens[0].walletAddress).toBe(WALLET);
+
+    const [fromReceiver] = await send([WALLET, Y]);
+    expect(fromReceiver).toMatchObject({ type: "gas-topup", chainId: BASE });
+    expect(fromReceiver.inputTokens[0].walletAddress).toBe(Y);
+  });
+
   test("pay 2,000 USDC: the holding wallet's ETH for its own claim and payment isn't used for a top-up", async () => {
     // W has 0.002 ETH on Base and needs 0.0002 (claim + payment): 0.0018 is spare, the deposit is 0.0019.
     balances(2_000_000_000_000_000n);

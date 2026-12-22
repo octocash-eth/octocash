@@ -1,8 +1,18 @@
 import type { Account, Address, Chain, Hex, HttpTransport, WalletClient } from "viem";
-import { BaseError, ExecutionRevertedError, NonceTooLowError, UserRejectedRequestError } from "viem";
+import {
+  BaseError,
+  ExecutionRevertedError,
+  encodeErrorResult,
+  NonceTooLowError,
+  parseAbi,
+  RpcRequestError,
+  UserRejectedRequestError,
+} from "viem";
 import type { WaitForTransactionReceiptReturnType } from "viem/actions";
 import { beforeEach, describe, expect, type Mock, test, vi } from "vitest";
 import { prepareSendCalls, SendCallsError, switchChain, TransactionNotBroadcastError } from "./send-calls";
+
+const ERROR_STRING = parseAbi(["error Error(string)"]);
 
 // Mock the estimateGas and getTransactionCount functions
 vi.mock("viem/actions", async () => {
@@ -1215,6 +1225,27 @@ describe("sendCalls", () => {
 
           const callArgs = vi.mocked(mockClient.sendTransaction).mock.calls[0][0];
           expect(callArgs.gas).toBeUndefined();
+        });
+
+        test.each([
+          [
+            "its data has the reason",
+            encodeErrorResult({ abi: ERROR_STRING, args: ["GS020"] }),
+            /would revert: GS020$/,
+          ],
+          ["its data can't be read", "0x12345678", /would revert: execution reverted$/],
+          ["it has no data", undefined, /would revert: execution reverted$/],
+        ])("a revert without a reason in its text: %s", async (_name, data, expected) => {
+          const cause = new RpcRequestError({
+            body: {},
+            url: "",
+            error: { code: 3, message: "execution reverted", data },
+          });
+          const revert = new ExecutionRevertedError({ cause, message: "execution reverted" });
+          vi.mocked(estimateGas).mockRejectedValueOnce(revert);
+          const to = "0x1111111111111111111111111111111111111111" as Address;
+          const send = prepareSendCalls(mockClient, mockWaitForReceipt);
+          await expect(send("test-tx", 1, to, [{ to, data: "0x" }], "atomic-steps")).rejects.toThrow(expected);
         });
 
         test("aborts without sending when estimation says the tx would revert", async () => {

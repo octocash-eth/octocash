@@ -41,6 +41,22 @@ const USDT_OP = "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58" as Address;
 const WETH_ARB = "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1" as Address;
 const RECIPIENT = "0x9e21aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab7d4" as Address;
 const SAFE = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as Address;
+const OTHER_SAFE = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" as Address;
+const EXECUTOR = "0x4444444444444444444444444444444444444444" as Address;
+
+const safeOn = (address: Address) => ({
+  kind: "safe" as const,
+  address,
+  ownerAddress: WALLET,
+  deployments: Object.fromEntries(
+    [ARBITRUM, OPTIMISM, BASE].map((chainId) => [
+      chainId,
+      { chainId, owners: [WALLET], threshold: 2, nonce: 0, version: "1.4.1", controlled: chainId !== BASE },
+    ]),
+  ),
+  fetchedAt: 0,
+});
+const SAFES = { [SAFE]: safeOn(SAFE), [OTHER_SAFE]: safeOn(OTHER_SAFE) };
 
 const usdc = (amount: bigint, options: { provenance?: string; walletAddress?: Address } = {}) =>
   makeToken(USDC_ARB, amount, ARBITRUM, options);
@@ -193,6 +209,100 @@ describe("suggestTopUp", () => {
     const inSafe = usdc(1000_000000n, { walletAddress: SAFE });
     const atRecipient = usdc(1000_000000n, { walletAddress: RECIPIENT });
     expect(suggestTopUp(pausedShort({ accounts }), [inSafe, atRecipient], usdOf)).toBeNull();
+  });
+});
+
+/** The same payment from a Safe: it gathered in the Safe and pays from there. */
+function pausedInSafe(overrides: Partial<ConsolidationState> = {}): ConsolidationState {
+  const state = pausedShort({ accounts: SAFES, ...overrides });
+  const inSafe = (t: TokenAmount): TokenAmount => (t.walletAddress === WALLET ? { ...t, walletAddress: SAFE } : t);
+  const execution = {
+    via: "safe" as const,
+    safeAddress: SAFE,
+    ownerAddress: WALLET,
+    threshold: 2,
+    safeVersion: "1.4.1",
+  };
+  return {
+    ...state,
+    plan: state.plan.map((step) => ({
+      ...step,
+      inputTokens: step.inputTokens.map(inSafe) as TransactionStep["inputTokens"],
+      outputToken: inSafe(step.outputToken),
+      execution: { ...execution, batchId: `safe-batch-${step.id}` },
+    })),
+    results: {
+      ...state.results,
+      "step-1": { ...state.results["step-1"], actualOutput: inSafe(state.plan[0].outputToken) },
+    },
+    sourceTokens: state.sourceTokens.map(inSafe),
+    destinationToken: { ...state.destinationToken, walletAddress: SAFE },
+  };
+}
+
+describe("a top-up stays in the run's scope", () => {
+  const usdtIn = (walletAddress: Address, amount = 10_000000n) =>
+    makeToken(USDT_OP, amount, OPTIMISM, { symbol: "USDT", walletAddress });
+
+  test("a Safe's payment only offers tokens of that same Safe, where it can sign", () => {
+    const all = [usdtIn(WALLET), usdtIn(OTHER_SAFE)];
+    expect(suggestTopUp(pausedInSafe(), all, usdOf)).toBeNull();
+    expect(suggestTopUp(pausedInSafe(), [...all, usdtIn(SAFE)], usdOf)).toEqual({
+      token: usdtIn(SAFE),
+      amount: 3_232000n,
+    });
+    // It is on Base too, but with other owners.
+    const onBase = makeToken(USDC_BASE, 10_000000n, BASE, { walletAddress: SAFE });
+    expect(suggestTopUp(pausedInSafe(), [onBase], usdOf)).toBeNull();
+    // What it gathered isn't offered again.
+    expect(suggestTopUp(pausedInSafe(), [usdc(498_800000n, { walletAddress: SAFE })], usdOf)).toBeNull();
+  });
+
+  test("a Safe's native coin is offered in full: it pays no fees", () => {
+    const ETH = "0x0000000000000000000000000000000000000000" as Address;
+    const eth = (walletAddress: Address) =>
+      makeToken(ETH, 2n * 10n ** 15n, ARBITRUM, { symbol: "ETH", decimals: 18, walletAddress });
+    const priced = (t: TokenAmount) => (t.token === ETH ? (3000 * Number(t.amount)) / 1e18 : usdOf(t));
+    // 0.002 ETH is worth $6, and all of it is under what fees would need.
+    const reserve = () => 10n ** 16n;
+    expect(suggestTopUp(pausedShort(), [eth(WALLET)], priced, reserve)).toBeNull();
+    expect(suggestTopUp(pausedInSafe(), [eth(SAFE)], priced, reserve)?.token).toEqual(eth(SAFE));
+    // Also while the fees can't be read.
+    expect(suggestTopUp(pausedInSafe(), [eth(SAFE)], priced)?.token).toEqual(eth(SAFE));
+  });
+
+  test("insertTopUp refuses a token from outside it", () => {
+    for (const wallet of [WALLET, OTHER_SAFE]) {
+      expect(() => insertTopUp(pausedInSafe(), plannedFromOptimism(), usdtIn(wallet))).toThrow(
+        /only use tokens in Safe/,
+      );
+    }
+    expect(() => insertTopUp(pausedShort({ accounts: SAFES }), plannedFromOptimism(), usdtIn(SAFE))).toThrow(
+      /not in a Safe/,
+    );
+    const next = insertTopUp(pausedInSafe(), [], usdc(3_200000n, { walletAddress: SAFE }));
+    expect(missingAfterTopUp(next)).toBe(0n);
+    expect(next.plan[1].inputTokens.every((t) => t.walletAddress === SAFE)).toBe(true);
+  });
+
+  test("heldForPayment: the Safe keeps what was gathered, and whoever pays its fees keeps the gas", () => {
+    const fee = { gasUnits: 21_000n, maxFeePerGas: 10n, gasCostWei: 210_000n, nativeSymbol: "ETH" };
+    const state = pausedInSafe();
+    state.plan[1] = { ...state.plan[1], estimatedGas: fee };
+    expect(heldForPayment(state)).toEqual([{ chainId: ARBITRUM, walletAddress: WALLET, wei: 210_000n }]);
+
+    const eth = (walletAddress: Address) =>
+      makeToken("0x0000000000000000000000000000000000000000", 10n ** 18n, ARBITRUM, {
+        symbol: "ETH",
+        decimals: 18,
+        walletAddress,
+      });
+    const execution = { ...state.plan[1].execution, executorAddress: EXECUTOR } as TransactionStep["execution"];
+    state.plan[1] = { ...state.plan[1], inputTokens: [eth(SAFE)], outputToken: eth(RECIPIENT), execution };
+    expect(heldForPayment(state)).toEqual([
+      { chainId: ARBITRUM, walletAddress: SAFE, wei: 10n ** 18n },
+      { chainId: ARBITRUM, walletAddress: EXECUTOR, wei: 210_000n },
+    ]);
   });
 });
 

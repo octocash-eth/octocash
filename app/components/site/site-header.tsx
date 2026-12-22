@@ -1,6 +1,6 @@
 import { Menu, X } from "lucide-react";
 import { lazy, Suspense, useId, useState } from "react";
-import { Link, NavLink, useLocation } from "react-router";
+import { Link, useLocation } from "react-router";
 import { ThemeToggle } from "~/components/theme";
 import { Button, buttonVariants } from "~/components/ui/button";
 import { SITE_NAME } from "~/data/site";
@@ -12,13 +12,8 @@ const GatedConnectButton = lazy(() =>
   import("~/components/site/gated-connect-button").then((m) => ({ default: m.GatedConnectButton })),
 );
 
-// Lazy for the same reason: it pulls wagmi + TanStack Query via its dialog.
-const ConnectSafesButton = lazy(() =>
-  import("~/components/site/connect-safes-button").then((m) => ({ default: m.ConnectSafesButton })),
-);
-
 // Lazy load currency selector — it lives inside <CurrencyProvider> (which is
-// only mounted on /dashboard and /history) and depends on TanStack Query +
+// only mounted on the app pages) and depends on TanStack Query +
 // the CoinGecko fetcher, so we keep it out of the marketing bundle.
 const CurrencySelector = lazy(() =>
   import("~/components/site/currency-selector").then((m) => ({ default: m.CurrencySelector })),
@@ -38,8 +33,19 @@ const HOME_NAV: NavItem[] = [
 
 const APP_NAV: NavItem[] = [
   { to: "/dashboard", label: "Dashboard" },
+  { to: "/safes", label: "Safes" },
   { to: "/history", label: "History" },
 ] as const;
+
+/** Every page of the app. The run page is in no item of its own. */
+const APP_PAGES = /^\/(dashboard|safes?|history|run)(\/|$)/;
+
+/** The item a page is in: the one with its path, and Safes for every page of a Safe. */
+function isActiveItem(to: string, pathname: string, isInSafe: boolean): boolean {
+  const page = `/${pathname.split("/")[1]}`;
+  if (to === "/safes") return isInSafe || page === "/safes" || page === "/safe";
+  return !isInSafe && page === to;
+}
 
 function MainButton({ isAppPage }: { isAppPage: boolean }) {
   if (!isAppPage) {
@@ -50,34 +56,26 @@ function MainButton({ isAppPage }: { isAppPage: boolean }) {
     );
   }
   return (
-    <>
-      <Suspense
-        fallback={
-          <Button variant="outline" disabled>
-            Connect Safes
-          </Button>
-        }
-      >
-        <ConnectSafesButton />
-      </Suspense>
-      <Suspense fallback={<Button disabled>Connect Wallet</Button>}>
-        <GatedConnectButton />
-      </Suspense>
-    </>
+    <Suspense fallback={<Button disabled>Connect Wallet</Button>}>
+      <GatedConnectButton />
+    </Suspense>
   );
 }
 
 function Links({
   items,
   isAppPage,
+  isInSafe,
   isMobile,
   onLinkClick,
 }: {
   items: readonly NavItem[];
   isAppPage: boolean;
+  isInSafe: boolean;
   isMobile?: boolean;
   onLinkClick?: () => void;
 }) {
+  const { pathname } = useLocation();
   const linkClassName = cn(
     buttonVariants({ variant: "link", size: isMobile ? "default" : "lg" }),
     isMobile && "justify-start",
@@ -85,24 +83,35 @@ function Links({
 
   return (
     <>
-      {items.map(({ to, label }) =>
-        isAppPage ? (
-          <NavLink key={to} to={to} onClick={onLinkClick} className={linkClassName}>
+      {items.map(({ to, label }) => {
+        if (!isAppPage) {
+          return (
+            <NavAnchor key={to} href={to} onClick={onLinkClick} className={linkClassName}>
+              {label}
+            </NavAnchor>
+          );
+        }
+        const isActive = isActiveItem(to, pathname, isInSafe);
+        return (
+          <Link
+            key={to}
+            to={to}
+            onClick={onLinkClick}
+            aria-current={isActive ? "page" : undefined}
+            className={cn(linkClassName, isActive && "bg-pink-100 font-semibold dark:bg-violet-400")}
+          >
             {label}
-          </NavLink>
-        ) : (
-          <NavAnchor key={to} href={to} onClick={onLinkClick} className={linkClassName}>
-            {label}
-          </NavAnchor>
-        ),
-      )}
+          </Link>
+        );
+      })}
     </>
   );
 }
 
-export function SiteHeader() {
+/** `isInSafe`: the page belongs to a Safe although its address doesn't say so, like the page of its run. */
+export function SiteHeader({ isInSafe = false }: { isInSafe?: boolean }) {
   const location = useLocation();
-  const isAppPage = ["/dashboard", "/history", "/run"].some((path) => location.pathname.startsWith(path));
+  const isAppPage = APP_PAGES.test(location.pathname);
   const NAV = isAppPage ? APP_NAV : HOME_NAV;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const mobileMenuId = useId();
@@ -122,7 +131,7 @@ export function SiteHeader() {
             <ThemeToggle variant="ghost" />
           </div>
           <nav className="hidden md:flex items-center gap-2" aria-label="Main navigation">
-            <Links items={NAV} isAppPage={isAppPage} />
+            <Links items={NAV} isAppPage={isAppPage} isInSafe={isInSafe} />
             {isAppPage && (
               <Suspense
                 fallback={
@@ -157,7 +166,13 @@ export function SiteHeader() {
       {mobileMenuOpen && (
         <div id={mobileMenuId} className="md:hidden mt-4 pb-4 border-t pt-4">
           <nav className="flex flex-col gap-2" aria-label="Mobile navigation">
-            <Links items={NAV} isAppPage={isAppPage} isMobile onLinkClick={() => setMobileMenuOpen(false)} />
+            <Links
+              items={NAV}
+              isAppPage={isAppPage}
+              isInSafe={isInSafe}
+              isMobile
+              onLinkClick={() => setMobileMenuOpen(false)}
+            />
           </nav>
           {isAppPage && (
             <div className="mt-2 px-3">

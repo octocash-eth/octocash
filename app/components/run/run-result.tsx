@@ -3,12 +3,13 @@ import { Link } from "react-router";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Button } from "~/components/ui/button";
 import { type Leftover, runOutcome } from "~/lib/run-outcome";
+import { holderWord, runScope } from "~/lib/run-scope";
 import { tokenText } from "~/lib/run-totals";
 import { consolidateTokenAmounts, getChainName } from "~/lib/tokens";
 import type { ConsolidationState } from "~/lib/types";
 import { formatAddress } from "~/lib/utils";
 import { RunAmounts } from "./run-amounts";
-import { RunLayout } from "./run-layout";
+import { homeOf, RunLayout } from "./run-layout";
 import { CopyTransactionLink, paymentLink, paymentResultTitle } from "./run-payment";
 import { RunSteps } from "./run-steps";
 import { RunSummary } from "./run-summary";
@@ -29,7 +30,9 @@ function outcomeText(state: ConsolidationState, leftovers: Leftover[]): string {
       ? "Payment complete"
       : fate === "unsure"
         ? "We can't tell if it was sent"
-        : "Nothing was sent";
+        : state.payment.placeUnknown
+          ? "This request sent nothing"
+          : "Nothing was sent";
   }
   if (leftovers.some(({ kind }) => kind === "unsure")) return "We can't tell if everything arrived";
   if (state.status !== "completed") return "Some steps were skipped";
@@ -43,7 +46,7 @@ const NOTICES = {
 };
 
 /** What to say about money that didn't arrive, when the list of what was used doesn't say it already. */
-function noticeOf(leftover: Leftover): { about: keyof typeof NOTICES; text: string } | null {
+function noticeOf(state: ConsolidationState, leftover: Leftover): { about: keyof typeof NOTICES; text: string } | null {
   const { token, isAmountUnknown } = leftover;
   const amount = isAmountUnknown ? `Some ${token.symbol}` : tokenText(token);
   const chain = getChainName(token.chainId);
@@ -77,7 +80,7 @@ function noticeOf(leftover: Leftover): { about: keyof typeof NOTICES; text: stri
       }
       return {
         about: "unsure",
-        text: `${amount} on ${chain} in ${wallet} may have been sent. Check that wallet's activity.`,
+        text: `${amount} on ${chain} in ${wallet} may have been sent. Check ${holderWord(state, token.walletAddress) === "Safe" ? "the history of that Safe" : "that wallet's activity"}.`,
       };
     }
   }
@@ -89,10 +92,19 @@ function paymentNotice(state: ConsolidationState, leftovers: Leftover[]): { titl
   const fate = runOutcome(state).payment?.fate;
   if (!payment || fate === "done" || fate === "open") return null;
   const to = formatAddress(payment.recipient);
+  const inSafe = runScope(state).kind === "safe";
+  const holder = inSafe ? "this Safe" : "your wallet";
   if (fate === "unsure") {
     return {
       title: "We can't tell if this payment was sent",
-      text: `It may have gone out to ${to}. Check your wallet's activity before you pay again.`,
+      text: `It may have gone out to ${to}. Check ${inSafe ? "the history of this Safe" : "your wallet's activity"} before you pay again.`,
+    };
+  }
+  if (payment.placeUnknown) {
+    // Proven is only that: the transaction that replaced it may have paid.
+    return {
+      title: "This request sent nothing",
+      text: `We can't tell where the money is now. Another transaction may have used it, so check the history of ${holder} before you pay ${to} again.`,
     };
   }
   const known = leftovers.filter(
@@ -101,26 +113,27 @@ function paymentNotice(state: ConsolidationState, leftovers: Leftover[]): { titl
   const places = consolidateTokenAmounts(known.map(({ token }) => token)).map(
     (token) => `${tokenText(token, 2)} on ${getChainName(token.chainId)} in ${formatAddress(token.walletAddress)}`,
   );
-  const where = places.length > 0 ? ` The money is in your wallet: ${new Intl.ListFormat("en").format(places)}.` : "";
+  const where = places.length > 0 ? ` The money is in ${holder}: ${new Intl.ListFormat("en").format(places)}.` : "";
   // The wallet spent some of what was gathered elsewhere: only where the rest is can be said.
   const unknown = leftovers.find(
     ({ kind, isAmountUnknown }) => (kind === "kept" || kind === "halfway") && isAmountUnknown,
   );
   const rest = unknown
-    ? ` What is left of it is in your wallet on ${getChainName(unknown.token.chainId)} in ${formatAddress(unknown.token.walletAddress)}.`
+    ? ` What is left of it is in ${holder} on ${getChainName(unknown.token.chainId)} in ${formatAddress(unknown.token.walletAddress)}.`
     : "";
   return { title: "Not sent", text: `Nothing was sent to ${to}.${where}${rest}` };
 }
 
 export function RunResult({ state }: { state: ConsolidationState }) {
   const { leftovers } = runOutcome(state);
+  const home = homeOf(state);
   const isPayment = state.payment !== undefined;
   const isPaid = isPayment && runOutcome(state).payment?.fate === "done";
   const hasAllArrived = isPayment ? isPaid : state.status === "completed" && leftovers.length === 0;
   // A payment's own notice says where what was gathered for it is.
   const notices = leftovers
     .filter(({ kind }) => !isPayment || (kind !== "kept" && kind !== "halfway" && kind !== "unsure"))
-    .map(noticeOf)
+    .map((leftover) => noticeOf(state, leftover))
     .filter((notice) => notice !== null);
   const payment = paymentNotice(state, leftovers);
   const link = paymentLink(state);
@@ -147,7 +160,7 @@ export function RunResult({ state }: { state: ConsolidationState }) {
         >
           <div className="mt-4 space-y-2.5">
             <Button asChild className="h-12 w-[calc(100%-3px)] text-base font-semibold md:h-[46px]">
-              <Link to="/dashboard">Back to dashboard</Link>
+              <Link to={home.to}>{home.back}</Link>
             </Button>
             {link && <CopyTransactionLink url={link} />}
             <Button asChild variant="outline" className="h-12 w-full md:h-[42px]">

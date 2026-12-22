@@ -12,7 +12,8 @@ import { selectionText } from "~/components/dashboard/selection-card";
 import { sumTokens } from "~/components/dashboard/token-sum";
 import { Button } from "~/components/ui/button";
 import { useDashboardForm, useOnRunEnd } from "~/context/run-provider";
-import { type SafesStatus, useConsolidationForm, withSelection } from "~/hooks/use-consolidation-form";
+import { useConsolidationForm, withSelection } from "~/hooks/use-consolidation-form";
+import type { SafeCheck } from "~/hooks/use-enabled-safe-accounts";
 import { useIsMobile } from "~/hooks/use-is-mobile";
 import { usePaymentForm, usePaymentMode } from "~/hooks/use-payment-form";
 import { useWalletTokens } from "~/hooks/use-wallet-tokens";
@@ -31,8 +32,13 @@ interface WalletTableProps {
    * Safe intermediate (funds never transit an EOA).
    */
   showSafesTab?: boolean;
-  /** Of the enabled Safes in `accounts`: a Safe chosen as the destination is waited for while they load. */
-  safesStatus?: SafesStatus;
+  /**
+   * The same, to show tokens with: also the networks of a Safe that fail now but answered before. Nothing is planned
+   * with those.
+   */
+  shownAccounts?: AccountsMap;
+  /** How far each enabled Safe got: one chosen as the destination is waited for while it loads. */
+  safeChecks?: ReadonlyMap<string, SafeCheck>;
 }
 
 type WalletTab = "addresses" | "safes";
@@ -64,8 +70,9 @@ function selectionWithin(tokens: readonly TokenAmount[], selection: RowSelection
 export function WalletTable({
   connectedAddresses = [],
   accounts,
+  shownAccounts = accounts,
   showSafesTab = false,
-  safesStatus,
+  safeChecks,
 }: WalletTableProps) {
   const isMobile = useIsMobile();
   // The selection is part of the tab's one dashboard form, with the amounts and the destination. It is still there when
@@ -117,7 +124,7 @@ export function WalletTable({
     isRefreshing,
     error,
     refresh,
-  } = useWalletTokens({ addresses, accounts });
+  } = useWalletTokens({ addresses, accounts: shownAccounts });
 
   // Scope rows to the active tab's wallet kind: Safes on their own tab
   // (custody + co-signing make mixed plans incoherent), everything the user
@@ -140,7 +147,7 @@ export function WalletTable({
   const selected = tokens.filter((token) => rowSelection[getTokenId(token)]);
   const changeSelection: OnChangeFn<RowSelectionState> = (updater) =>
     setStoredSelection((stored) => functionalUpdate(updater, selectionWithin(tokens, stored)));
-  const consolidation = useConsolidationForm({ tokens, rowSelection, accounts, safesStatus, usdOf });
+  const consolidation = useConsolidationForm({ tokens, rowSelection, accounts, safeChecks, usdOf });
   const payment = usePaymentForm({ tokens: walletTokens, connected: addresses, accounts, usdOf, isActive: isPayment });
   // In a payment, the ticked cards are the tokens it uses. Ticking one adds it in place of the most expensive one the
   // app picked; unticking takes it out.

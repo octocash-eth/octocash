@@ -15,9 +15,12 @@ import {
   usdt,
   WALLET_A,
 } from "test/history-records";
+import { QUEUE, safePayment, safeRun, waitingRun } from "test/safe-records";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { CurrencyProvider } from "~/context/currency-provider";
 import { type HistoryEntry, toHistoryEntry } from "~/lib/history-entry";
+import { withKeptMoney } from "~/lib/payment-topup";
+import type { SafeWait } from "~/lib/safe-wait";
 import { type ConsolidationState, ERROR_CODES } from "~/lib/types";
 import { HistoryCard } from "./history-card";
 
@@ -48,10 +51,12 @@ vi.mock("~/lib/api/coingecko", async (importOriginal) => ({
   fetchCoinGeckoExchangeRates: vi.fn(async () => ({ USD: 1, EUR: 0.5 })),
 }));
 
+const waits = { now: null as SafeWait | null };
 function entryOf(state: ConsolidationState): HistoryEntry {
   const entry = toHistoryEntry(state, {
     connected: wallet.connected as `0x${string}`[],
     isRunning: (id) => id === active.run?.id,
+    ...(waits.now ? { waits: new Map([[state.id, waits.now]]) } : {}),
   });
   if (!entry) throw new Error("no entry");
   return entry;
@@ -60,12 +65,12 @@ function entryOf(state: ConsolidationState): HistoryEntry {
 function show(state: ConsolidationState, isOpen = false) {
   const onToggle = vi.fn();
   const onDelete = vi.fn();
-  render(
+  const { unmount } = render(
     <MemoryRouter>
       <HistoryCard entry={entryOf(state)} isOpen={isOpen} onToggle={onToggle} onDelete={onDelete} onDeleted={vi.fn()} />
     </MemoryRouter>,
   );
-  return { card: screen.getByRole("article"), onToggle, onDelete, user: userEvent.setup() };
+  return { card: screen.getByRole("article"), onToggle, onDelete, unmount, user: userEvent.setup() };
 }
 /** The parts of an open card load by themselves. */
 async function showOpen(state: ConsolidationState) {
@@ -77,6 +82,7 @@ const section = (name: string) => within(screen.getByRole("region", { name }));
 
 beforeEach(() => {
   active.run = null;
+  waits.now = null;
   details.fail = false;
   wallet.connected = [WALLET_A];
   localStorage.clear();
@@ -313,6 +319,19 @@ describe("open card", () => {
     expect(section("Totals").getByText("They received").nextSibling).toHaveTextContent("Nothing");
   });
 
+  test("a replaced payment from a Safe: nothing says where the money is, paused or kept", async () => {
+    const paused = safePayment({ status: "superseded", outcome: "replaced" }, ERROR_CODES.SAFE_TX_SUPERSEDED);
+    const { unmount } = await showOpen(paused);
+    expect(screen.queryByRole("region", { name: "In this Safe for now" })).not.toBeInTheDocument();
+    unmount();
+
+    const kept = withKeptMoney(paused, true);
+    if (!kept) throw new Error("not kept");
+    const { card } = await showOpen(kept);
+    expect(card).toHaveTextContent("This request sent nothing.");
+    expect(document.body.textContent).not.toMatch(/Kept in|kept|stayed|Not moved/i);
+  });
+
   test("a payment nobody can confirm gives no amount", async () => {
     await showOpen(payment("unsure"));
     expect(section("They received").getByText("Not certain:")).toBeInTheDocument();
@@ -458,4 +477,66 @@ test("a name that is cut can be read with the mouse, and a click on it still ope
     await user.click(name);
     expect(onToggle).toHaveBeenCalledTimes(index + 1);
   }
+});
+
+describe("a run that waits in a Safe", () => {
+  const link = (name: string) => screen.getByRole("link", { name });
+
+  test("history: both statuses need attention; Continue opens the run page", () => {
+    waits.now = { kind: "ready", link: QUEUE };
+    const { card } = show(waitingRun());
+    expect(entryOf(waitingRun()).needsAttention).toBe(true);
+    expect(card).toHaveTextContent("Ready to continue");
+    expect(card).toHaveTextContent("Swap of USDT on Base: enough owners have signed.");
+    expect(link("Continue")).toHaveAttribute("href", "/run?id=run-1");
+    expect(screen.queryByRole("button", { name: "Copy link to sign" })).not.toBeInTheDocument();
+  });
+
+  test("waiting: the link to sign, and the run page", async () => {
+    waits.now = { kind: "waiting", missing: 1, owners: [], link: QUEUE };
+    const { card, user } = show(safePayment());
+    expect(entryOf(safePayment()).needsAttention).toBe(true);
+    expect(card).toHaveTextContent("Waiting for signatures");
+    expect(link("View")).toHaveAttribute("href", "/run?id=run-1");
+    expect(screen.queryByRole("link", { name: /Finish payment|Resume|Continue/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Copy link to sign" }));
+    expect(await navigator.clipboard.readText()).toBe(QUEUE);
+  });
+
+  test("open: where the step stands, and the words of a Safe", async () => {
+    waits.now = { kind: "waiting", missing: 1, owners: [], link: QUEUE };
+    await showOpen(waitingRun());
+    expect(section("Steps").getAllByRole("listitem")[0]).toHaveTextContent("Waiting for signatures: Swap");
+    expect(screen.getByRole("region", { name: "From this Safe" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "This Safe receives" })).toBeInTheDocument();
+  });
+
+  test("a payment from a Safe that is short: what is in this Safe for now", async () => {
+    await showOpen(safePayment(null, ERROR_CODES.PAYMENT_SHORTFALL));
+    expect(screen.getByRole("region", { name: "In this Safe for now" })).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/your wallet/);
+  });
+
+  test("deleting it says that the request stays in the Safe", async () => {
+    waits.now = { kind: "waiting", missing: 1, owners: [], link: QUEUE };
+    const { user } = await showOpen(waitingRun());
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent(
+      "The request stays in the Safe, where the owners can still execute it.",
+    );
+  });
+
+  test("a finished run from a Safe has no words about a wallet", async () => {
+    const { results: _, ...state } = safeRun();
+    const plan = state.plan.map((step) => ({ ...step, status: "success" as const }));
+    const results = Object.fromEntries(
+      plan.map(({ id, chainId, outputToken }) => [
+        id,
+        { stepId: id, status: "success" as const, chainId, actualOutput: outputToken },
+      ]),
+    );
+    await showOpen({ ...state, plan, results, status: "completed" });
+    expect(screen.getByRole("region", { name: "Used from this Safe" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "This Safe received" })).toBeInTheDocument();
+  });
 });

@@ -1,8 +1,8 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { type Address, zeroAddress } from "viem";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { TokenPriceProvider } from "~/context/token-price-provider";
 import { type DeloraCatalog, discoverZerionTokens, fetchDeloraTokensForChain, fetchTokenBalances } from "~/lib/api";
 import { deloraPriceKey, fetchDeloraPrices } from "~/lib/api/delora";
@@ -88,6 +88,7 @@ function renderTokens(addresses: Address[]) {
 }
 
 describe("useWalletTokens: when the total is ready", () => {
+  afterEach(() => onlineManager.setOnline(true));
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(fetchDeloraTokensForChain).mockImplementation(async (chainId) =>
@@ -168,5 +169,45 @@ describe("useWalletTokens: when the total is ready", () => {
     rerender({ addresses: [W1] });
     await waitFor(() => expect(last().usd).toBe(4000));
     expect(snapshots.slice(before).every((s) => s.ready && s.usd === 4000)).toBe(true);
+  });
+
+  test("prices that wait for a connection are on their way, not missing", async () => {
+    const mainnet = gate();
+    vi.mocked(fetchTokenBalances).mockImplementation(async (chainId, ...rest) => {
+      if (chainId !== 1) return [];
+      await mainnet.opened;
+      return balances(chainId, ...rest);
+    });
+    const { last } = renderTokens([W1]);
+    await waitFor(() => expect(vi.mocked(fetchTokenBalances).mock.calls.map(([id]) => id)).toContain(1));
+    await act(async () => {});
+    act(() => onlineManager.setOnline(false));
+    await mainnet.open();
+    await waitFor(() => expect(last().count).toBe(2));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(last()).toMatchObject({ ready: false, noPrice: 0 });
+    await act(async () => onlineManager.setOnline(true));
+    await waitFor(() => expect(last()).toMatchObject({ ready: true, usd: 2000 }));
+  });
+
+  test("says which chains couldn't be read, and what is known of discovery per wallet", async () => {
+    vi.mocked(fetchTokenBalances).mockImplementation(async (chainId, ...rest) => {
+      if (chainId === 10) throw new Error("RPC down");
+      return balances(chainId, ...rest);
+    });
+    vi.mocked(fetchDeloraTokensForChain).mockImplementation(async (chainId) => {
+      if (chainId === 100) throw new DOMException("late", "TimeoutError");
+      return catalog;
+    });
+    vi.mocked(discoverZerionTokens).mockImplementation(async (wallet) => {
+      if (wallet === W2) throw new Error("down");
+      return [];
+    });
+    const { last, result } = renderTokens([W1, W2]);
+    await waitFor(() => expect(last().ready).toBe(true));
+    expect(result.current.discoveryOf(W2)).toBe("busy");
+    await waitFor(() => expect(result.current.discoveryOf(W2)).toBe("missing"), { timeout: 3000 });
+    expect(result.current.discoveryOf(W1)).toBe("done");
+    expect([...result.current.failedChainIds].sort((a, b) => a - b)).toEqual([10, 100]);
   });
 });

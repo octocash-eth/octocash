@@ -23,7 +23,18 @@ import type { TokenAmount } from "~/lib/types";
 /** Chain IDs the wallet table cares about. */
 const SUPPORTED_CHAIN_IDS = Object.keys(chains).map(Number);
 
-export function useWalletTokens({ addresses, accounts }: { addresses: readonly Address[]; accounts?: AccountsMap }): {
+interface WalletTokensOptions {
+  addresses: readonly Address[];
+  accounts?: AccountsMap;
+  /** Zerion is only asked about these; about all `addresses` when not given. */
+  discoverFor?: readonly Address[];
+}
+
+/** A query that has no answer yet, also when it waits for a connection. Not one that isn't asked. */
+const isUnanswered = (query: { isPending: boolean; fetchStatus: string }) =>
+  query.isPending && query.fetchStatus !== "idle";
+
+export function useWalletTokens({ addresses, accounts, discoverFor = addresses }: WalletTokensOptions): {
   /** Allowed, reachable, highest value first. */
   tokens: TokenAmount[];
   /** USD value via the live Delora price; undefined without a price. */
@@ -38,6 +49,12 @@ export function useWalletTokens({ addresses, accounts }: { addresses: readonly A
    */
   isTotalReady: boolean;
   isRefreshing: boolean;
+  /** Some scan, price or check can still add a token. `isTotalReady` doesn't wait for all of them. */
+  isStillReading: boolean;
+  /** Chains of which the list or a balance couldn't be read. One scan reads all wallets, so this counts for each. */
+  failedChainIds: readonly number[];
+  /** Whether the tokens that only Zerion knows are found for this wallet. "missing" when that failed or wasn't asked. */
+  discoveryOf: (address: string) => "busy" | "missing" | "done";
   error: string | null;
   refresh: () => void;
 } {
@@ -75,6 +92,7 @@ export function useWalletTokens({ addresses, accounts }: { addresses: readonly A
     queries: addresses.map((address) => ({
       queryKey: ["zerion-discovery", address.toLowerCase()],
       queryFn: () => discoverZerionTokens(address),
+      enabled: discoverFor.includes(address),
       staleTime: Number.POSITIVE_INFINITY,
       retry: 1,
     })),
@@ -373,8 +391,7 @@ export function useWalletTokens({ addresses, accounts }: { addresses: readonly A
     );
 
   // Catalog scans alone are not the whole balance: the scan of the other tokens and the prices come after it.
-  const allAnswered =
-    !isLoading && !extraBalanceQueries.some((q) => q.isLoading) && !allFetchedTokens.some(isPricePending);
+  const allAnswered = !isLoading && !extraBalanceQueries.some(isUnanswered) && !allFetchedTokens.some(isPricePending);
   // A refresh starts new scans but shows the previous balances until they are in, so once complete, the total stays.
   // A wallet that was added since has no previous balances.
   const answeredWallets = React.useRef<ReadonlySet<Address>>(new Set());
@@ -386,6 +403,20 @@ export function useWalletTokens({ addresses, accounts }: { addresses: readonly A
   // Discovery is left out on purpose: balances are already on screen without
   // it, so a slow or unreachable Zerion must not keep the spinner going.
   const isRefreshing = [...balanceQueries, ...deloraTokenListQueries].some((q) => q.isFetching);
+
+  // A token outside the catalog isn't in `tokens` until it has a price, so look at everything that was scanned.
+  const isStillReading =
+    [...balanceQueries, ...routabilityQueries].some(isUnanswered) || allFetchedTokens.some(isPricePending);
+  const failedChainIds = SUPPORTED_CHAIN_IDS.filter(
+    (_, i) =>
+      (deloraTokenListQueries[i].isError && !deloraTokenListQueries[i].data) ||
+      [catalogBalanceQueries[i], extraBalanceQueries[i]].some((q) => q.isError || q.isPaused),
+  );
+  const discoveryOf = (address: string) => {
+    const query = discoveryQueries[addresses.findIndex((one) => one.toLowerCase() === address.toLowerCase())];
+    if (query?.data) return "done";
+    return query && isUnanswered(query) ? "busy" : "missing";
+  };
 
   // Without its token list, a chain is only scanned for tokens known from elsewhere, so say that some may be missing.
   const chainsWithoutCatalog = SUPPORTED_CHAIN_IDS.filter(
@@ -405,5 +436,17 @@ export function useWalletTokens({ addresses, accounts }: { addresses: readonly A
     refreshPrices();
   }, [balanceQueries, deloraTokenListQueries, refreshPrices]);
 
-  return { tokens, usdOf, isPricePending, isLoading, isTotalReady, isRefreshing, error, refresh };
+  return {
+    tokens,
+    usdOf,
+    isPricePending,
+    isLoading,
+    isTotalReady,
+    isRefreshing,
+    isStillReading,
+    failedChainIds,
+    discoveryOf,
+    error,
+    refresh,
+  };
 }

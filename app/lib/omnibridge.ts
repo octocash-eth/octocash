@@ -342,7 +342,8 @@ export const executeOmnibridgeBurn = async (
 /**
  * Executes the mainnet->Gnosis deposit step. Reads the receiver's balance of
  * the delivered Gnosis-side token (`tokenOut.token`) BEFORE depositing so the
- * wait step's delivery check is idempotent.
+ * wait step's delivery check is idempotent. `onBaseline` gets that balance
+ * before anything is asked, so it can be saved.
  * @returns The deposit transaction hash and the delivery record to persist.
  */
 export const executeOmnibridgeDeposit = async (
@@ -350,9 +351,11 @@ export const executeOmnibridgeDeposit = async (
   tokenOut: TokenAmount,
   sendCalls: SendCallsFn,
   retryHints?: Parameters<SendCallsFn>[5],
+  onBaseline?: (units: bigint) => void,
 ): Promise<[string, OmnibridgeDelivery]> => {
   const receiver = tokenOut.walletAddress;
   const baseline = await getTokenBalance(gnosis.id, receiver, tokenOut.token);
+  onBaseline?.(baseline);
 
   const calls = await getMainnetIngressCalls(tokenIn, receiver);
   const [depositTx] = await sendCalls(

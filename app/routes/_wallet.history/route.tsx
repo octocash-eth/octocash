@@ -1,5 +1,5 @@
 import { Ellipsis, Inbox, Trash2 } from "lucide-react";
-import { type RefObject, useMemo, useRef, useState } from "react";
+import { type RefObject, useRef, useState } from "react";
 import { Link } from "react-router";
 import { UNKNOWN_RUN } from "~/components/history/history-card";
 import { HistoryList } from "~/components/history/history-list";
@@ -20,9 +20,9 @@ import {
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { useActiveRun } from "~/context/run-provider";
-import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
-import { type HistoryEntry, toHistoryEntry } from "~/lib/history-entry";
+import { useHistoryEntries } from "~/hooks/use-history-entries";
+import type { HistoryEntry } from "~/lib/history-entry";
 import { currentRunLock } from "~/lib/run-lock";
 import { generateMeta } from "~/utils/meta";
 
@@ -36,17 +36,10 @@ export function meta() {
 }
 
 export default function History() {
-  const { consolidations, clearAll } = useConsolidationRecords();
-  const connected = useConnectedAddresses();
+  const { clearAll } = useConsolidationRecords();
   const activeId = useActiveRun()?.id;
   const title = useRef<HTMLHeadingElement>(null);
-  const entries = useMemo(
-    () =>
-      consolidations
-        .map((state) => toHistoryEntry(state, { connected, isRunning: (id) => id === activeId }))
-        .filter((entry) => entry !== null),
-    [consolidations, connected, activeId],
-  );
+  const entries = useHistoryEntries();
 
   return (
     <div className="flex min-h-svh flex-col bg-linear-to-br from-background to-accent/10">

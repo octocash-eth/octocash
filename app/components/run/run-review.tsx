@@ -6,11 +6,14 @@ import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Button } from "~/components/ui/button";
 import type { RunView } from "~/context/run-store";
 import { createTransactionError } from "~/lib/errors";
+import { runScope } from "~/lib/run-scope";
 import { receiverTitle } from "~/lib/run-totals";
+import { signatureNeeds } from "~/lib/safe-rounds";
 import { type ConsolidationState, ERROR_CODES } from "~/lib/types";
 import { RunAmounts } from "./run-amounts";
 import { Obstacles, RunLayout } from "./run-layout";
 import { PlannedTooLittle, paymentText } from "./run-payment";
+import { feePayersText, SignaturesNeeded } from "./run-signatures";
 import { RunSteps } from "./run-steps";
 import { RunSummary, receivedText } from "./run-summary";
 
@@ -43,6 +46,8 @@ export function RunReview({ view, state, otherRun, onStart, onReplan, onRaise = 
   const { planError, planWarnings, missingSigners, startError, isStarting, planMissing } = view;
   const hasPlan = view.phase === "review";
   const isPayment = state.payment !== undefined;
+  const needs = signatureNeeds(state);
+  const holder = runScope(state).kind === "safe" ? "this Safe" : "your wallet";
 
   return (
     <RunLayout
@@ -50,6 +55,7 @@ export function RunReview({ view, state, otherRun, onStart, onReplan, onRaise = 
       aside={
         hasPlan ? (
           <RunSummary state={state} tense="will">
+            {needs.length > 0 && <SignaturesNeeded state={state} needs={needs} />}
             <ActionBar>
               {/* Below, the summary itself is off the screen. */}
               <p aria-hidden className="flex justify-between gap-4 text-sm md:hidden">
@@ -64,14 +70,21 @@ export function RunReview({ view, state, otherRun, onStart, onReplan, onRaise = 
                 // Leaves room for the shadow, and on mobile for the support button.
                 className="h-12 w-[calc(100%-3px)] text-base font-semibold max-md:w-[calc(100%-62px)] md:h-[46px]"
               >
-                {isStarting ? "Starting…" : isPayment ? `Send ${paymentText(state)}` : "Consolidate tokens"}
+                {isStarting
+                  ? "Starting…"
+                  : needs.length > 0
+                    ? "Sign and ask the others"
+                    : isPayment
+                      ? `Send ${paymentText(state)}`
+                      : "Consolidate tokens"}
               </Button>
             </ActionBar>
             <p className="mt-3 text-[13px] text-muted-foreground">
               {isPayment
-                ? "If prices move and there isn't enough, nothing is sent to them. The money stays in your wallet."
+                ? `If prices move and there isn't enough, nothing is sent to them. The money stays in ${holder}.`
                 : "Your wallet will ask you to confirm each transaction."}
             </p>
+            {needs.length > 0 && <p className="mt-2 text-[13px] text-muted-foreground">{feePayersText(state)}</p>}
           </RunSummary>
         ) : (
           <div className="space-y-3 rounded-xl border border-border bg-card px-5 py-4 text-card-foreground">

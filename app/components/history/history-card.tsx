@@ -1,8 +1,9 @@
-import { ChevronDown, CircleCheck, Trash2 } from "lucide-react";
+import { ChevronDown, CircleCheck, Clock, Trash2 } from "lucide-react";
 import { lazy, type ReactNode, Suspense, useId, useRef, useState } from "react";
 import { Link } from "react-router";
 import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
 import { ChainIcon } from "~/components/chain/chain-icon";
+import { CopyLinkButton } from "~/components/run/copy-link-button";
 import { receivedText } from "~/components/run/run-summary";
 import { TokenIcon } from "~/components/token";
 import { Button } from "~/components/ui/button";
@@ -23,6 +24,7 @@ import { type HistoryEntry, type HistoryStatus, STATUS_LABELS } from "~/lib/hist
 import { formatExactAmount } from "~/lib/payment";
 import { currentRunLock } from "~/lib/run-lock";
 import { tokenText, usdValue } from "~/lib/run-totals";
+import { isOver } from "~/lib/safe-wait";
 import { getChainName, getTokenIconUrl, getTokenId } from "~/lib/tokens";
 import type { TokenAmount } from "~/lib/types";
 import { cn } from "~/lib/utils";
@@ -40,6 +42,14 @@ const STATUS_COLORS: Record<Exclude<HistoryStatus, "completed">, { label: string
     label: "bg-blue-100 text-blue-700 dark:bg-blue-400/20 dark:text-blue-200",
     line: "bg-blue-50 dark:bg-blue-400/5",
   },
+  "ready-to-continue": {
+    label: "bg-green-100 text-green-800 dark:bg-green-400/20 dark:text-green-200",
+    line: "bg-green-50 dark:bg-green-400/5",
+  },
+  "waiting-signatures": {
+    label: "bg-purple-100 text-purple-800 dark:bg-purple-400/25 dark:text-purple-100",
+    line: "bg-purple-50 dark:bg-purple-400/10",
+  },
   paused: {
     label: "bg-orange-100 text-orange-800 dark:bg-orange-400/20 dark:text-orange-200",
     line: "bg-orange-50 dark:bg-orange-400/5",
@@ -56,6 +66,11 @@ const STATUS_COLORS: Record<Exclude<HistoryStatus, "completed">, { label: string
     label: "bg-neutral-200 text-neutral-600 dark:bg-white/15 dark:text-neutral-100",
     line: "bg-neutral-50 dark:bg-white/5",
   },
+};
+
+const STATUS_ICONS: Partial<Record<HistoryStatus, typeof Clock>> = {
+  "ready-to-continue": CircleCheck,
+  "waiting-signatures": Clock,
 };
 
 const count = (amount: number, one: string) => `${amount} ${one}${amount === 1 ? "" : "s"}`;
@@ -304,9 +319,15 @@ function StatusLine({ entry, status }: { entry: HistoryEntry; status: Exclude<Hi
       ? "View"
       : !entry.needsAttention
         ? null
-        : entry.kind === "payment"
-          ? "Finish payment"
-          : "Resume";
+        : entry.wait
+          ? status === "ready-to-continue"
+            ? "Continue"
+            : "View"
+          : entry.kind === "payment"
+            ? "Finish payment"
+            : "Resume";
+  const Icon = STATUS_ICONS[status];
+  const signLink = !isActive && entry.wait?.kind === "waiting" ? entry.wait.link : undefined;
   return (
     <div
       className={cn(
@@ -314,12 +335,27 @@ function StatusLine({ entry, status }: { entry: HistoryEntry; status: Exclude<Hi
         STATUS_COLORS[status].line,
       )}
     >
-      <span className={cn("rounded-md px-2.5 py-1 text-xs font-semibold", STATUS_COLORS[status].label)}>
+      <span
+        className={cn(
+          "inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold",
+          STATUS_COLORS[status].label,
+        )}
+      >
+        {Icon && <Icon aria-hidden className="size-3.5" />}
         {STATUS_LABELS[status]}
       </span>
       <p id={lineId} className="min-w-0 flex-1 text-sm wrap-anywhere max-lg:basis-full">
         {entry.statusLine}
       </p>
+      {signLink && (
+        <CopyLinkButton
+          url={signLink}
+          label="Copy link to sign"
+          copiedLabel="Link copied"
+          // The button's shadow is outside its box.
+          className="px-5 max-lg:h-11 max-lg:w-[calc(100%-3px)] lg:mb-[3px]"
+        />
+      )}
       {action && (
         <Button
           asChild
@@ -356,6 +392,8 @@ function DeleteRun({ entry, onDelete, onDeleted }: Pick<HistoryCardProps, "entry
   const [isAsking, setIsAsking] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const activeId = useActiveRun()?.id;
+  const isInSafe =
+    entry.wait !== null && !["executed", "not-in-queue"].includes(entry.wait.kind) && !isOver(entry.wait);
   const isInProgress = activeId === entry.id || entry.status === "running";
 
   const confirm = async () => {
@@ -405,6 +443,7 @@ function DeleteRun({ entry, onDelete, onDeleted }: Pick<HistoryCardProps, "entry
             <DialogDescription>
               This will permanently delete this {entry.kind} from your history. This can't be undone.
               {entry.needsAttention && " You won't be able to finish it."}
+              {isInSafe && " The request stays in the Safe, where the owners can still execute it."}
             </DialogDescription>
           </DialogHeader>
           {message && (

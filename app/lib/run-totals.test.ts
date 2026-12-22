@@ -5,6 +5,7 @@ import { describe, expect, test } from "vitest";
 import { moneyPlace, runOutcome } from "./run-outcome";
 import { priceKey } from "./run-record";
 import { runTotals, type StepWord, stepWords, tokenText, usdValue } from "./run-totals";
+import { approvedHashSignature } from "./safe";
 import { chainNameOf } from "./step-progress";
 import {
   type ConsolidationState,
@@ -565,13 +566,43 @@ describe("moneyPlace", () => {
       batchId: "batch",
     } as const;
     const state = paused([burnRoute({ status: "failed", error: error("USER_REJECTED"), execution })]);
-    const proposal = { status: "executing", threshold: 1 } as never;
-    state.metadata = { safe: { proposals: { batch: proposal } } };
-    expect(moneyPlace(state)).toMatchObject({ kind: "wallet" });
-    const replaced = { status: "executing", threshold: 1, replacedTxHashes: [`0x${"1".repeat(64)}`] } as never;
-    state.metadata = { safe: { proposals: { batch: replaced } } };
-    expect(moneyPlace(state)).toBeNull();
+    const placeWith = (proposal: object) => {
+      const batch = { status: "executing", threshold: 1, confirmations: [], ...proposal } as never;
+      return moneyPlace({ ...state, metadata: { safe: { proposals: { batch } } } });
+    };
+    const replacedTxHashes = [`0x${"1".repeat(64)}`];
+    expect(placeWith({ posted: false })).toMatchObject({ kind: "wallet" });
+    expect(placeWith({ posted: false, replacedTxHashes })).toBeNull();
+    expect(placeWith({ posted: true })).toBeNull();
+    // Saved by an earlier version, which didn't note it. A sentinel only works for its owner, so that wasn't posted.
+    const sentinel = [{ owner: WALLET, signature: approvedHashSignature(WALLET) }];
+    expect(placeWith({ confirmations: sentinel })).toMatchObject({ kind: "wallet" });
+    expect(placeWith({ confirmations: sentinel, replacedTxHashes })).toBeNull();
+    expect(placeWith({ confirmations: [{ owner: WALLET, signature: "0x5170" }] })).toBeNull();
+    expect(placeWith({})).toBeNull();
   });
+
+  test.each([1, 2])(
+    "blocked by the Safe's queue, %s must sign: nothing was sent, unless it was proposed",
+    (threshold) => {
+      const execution = {
+        via: "safe",
+        safeAddress: EXTERNAL,
+        ownerAddress: WALLET,
+        threshold,
+        safeVersion: "1.4.1",
+        batchId: "batch",
+      } as const;
+      const state = paused([burnRoute({ status: "failed", error: error("SAFE_QUEUE_BLOCKED"), execution })]);
+      expect(moneyPlace(state)).toMatchObject({ kind: "wallet" });
+      // With one owner it's the record of a try that the wallet refused; nobody else has it.
+      state.metadata = {
+        safe: { proposals: { batch: { status: "executing", threshold, posted: threshold > 1 } as never } },
+      };
+      if (threshold === 1) expect(moneyPlace(state)).toMatchObject({ kind: "wallet" });
+      else expect(moneyPlace(state)).toBeNull();
+    },
+  );
 
   test("an error that doesn't prove it: only the version that saves every request can tell", () => {
     const state = paused([burnRoute({ status: "failed", error: error("RPC_ERROR") })]);

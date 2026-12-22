@@ -154,7 +154,15 @@ describe("the first click after a reload, before the wallet client is there", ()
     await renderApp();
     const sourceTokens = [makeToken(DAI_ADDRESS, 1000n, 1)];
     const destinationToken = makeToken(USDC_ETHEREUM, 0n, 1);
-    act(() => actions.openDraft({ id: "run-1", kind: "consolidation", sourceTokens, destinationToken }));
+    act(() =>
+      actions.openDraft({
+        id: "run-1",
+        kind: "consolidation",
+        scope: { kind: "accounts" },
+        sourceTokens,
+        destinationToken,
+      }),
+    );
     await waitFor(() => expect(view.phase).toBe("review"));
     await act(() => actions.start());
     expect(view).toMatchObject({ phase: "done", startError: null });
@@ -206,7 +214,15 @@ test("a chain switch while start reads the balances doesn't stop it", async () =
   await renderApp();
   const sourceTokens = [makeToken(DAI_ADDRESS, 1000n, 1)];
   const destinationToken = makeToken(USDC_ETHEREUM, 0n, 1);
-  act(() => actions.openDraft({ id: "run-1", kind: "consolidation", sourceTokens, destinationToken }));
+  act(() =>
+    actions.openDraft({
+      id: "run-1",
+      kind: "consolidation",
+      scope: { kind: "accounts" },
+      sourceTokens,
+      destinationToken,
+    }),
+  );
   await waitFor(() => expect(view.phase).toBe("review"));
   balances.read = async () => {
     await switchChain(config, { chainId: optimism.id });

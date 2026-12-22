@@ -14,9 +14,11 @@ import { RunTotalsList } from "~/components/run/run-summary";
 import { TokenDisplayAmount } from "~/components/token";
 import { useFormatFiat } from "~/context/currency-provider";
 import type { HistoryEntry } from "~/lib/history-entry";
+import { paymentStep } from "~/lib/payment";
 import { withKeptMoney } from "~/lib/payment-topup";
-import { runOutcome } from "~/lib/run-outcome";
-import { receiverTitle, usdValue } from "~/lib/run-totals";
+import { isReplacedInSafe, runOutcome } from "~/lib/run-outcome";
+import { runScope } from "~/lib/run-scope";
+import { keptTitle, receiverTitle, usdValue } from "~/lib/run-totals";
 import { consolidateTokenAmounts, getTokenId } from "~/lib/tokens";
 import type { ConsolidationState, TokenAmount } from "~/lib/types";
 
@@ -29,7 +31,7 @@ export function HistoryDetails({ entry, children }: { entry: HistoryEntry; child
   return (
     <div className="space-y-6 border-t border-border bg-muted/30 p-4 lg:p-5">
       {kind === "payment" ? <PaymentAmounts entry={entry} /> : <ConsolidationAmounts entry={entry} />}
-      <RunSteps state={state} isStopped={status !== "running"} isInCard />
+      <RunSteps state={state} isStopped={status !== "running"} wait={entry.wait} isInCard />
       <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-2">
         <p className="mr-auto flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
           <span className="min-w-0 wrap-anywhere">
@@ -78,7 +80,10 @@ function PaymentAmounts({ entry }: { entry: HistoryEntry }) {
   const tense = entry.resultIsActual ? "did" : "will";
   const isNotSent = status === "not-sent";
   // Known only when the payment is all that is left: before that, money can be on its way.
-  const gathered = status === "paused" ? withKeptMoney(state) : null;
+  // What replaced its request in a Safe may have spent it.
+  const pay = paymentStep(state);
+  const isReplaced = pay !== undefined && isReplacedInSafe(state, pay);
+  const gathered = status === "paused" && !isReplaced ? withKeptMoney(state) : null;
   const usedTense = gathered ? "did" : tense;
   const title = isNotSent
     ? "They were going to receive"
@@ -98,9 +103,13 @@ function PaymentAmounts({ entry }: { entry: HistoryEntry }) {
       </AmountSection>
       {payment && !gathered && <KeptSection state={state} payment={payment} tense={tense} heading="h3" />}
       {gathered && (
-        <InYourWallet title="In your wallet for now" state={state} leftovers={runOutcome(gathered).leftovers} />
+        <InYourWallet
+          title={runScope(state).kind === "safe" ? "In this Safe for now" : "In your wallet for now"}
+          state={state}
+          leftovers={runOutcome(gathered).leftovers}
+        />
       )}
-      {isNotSent && <InYourWallet title="You kept" state={state} leftovers={leftovers} />}
+      {isNotSent && <InYourWallet title={keptTitle(state, "did")} state={state} leftovers={leftovers} />}
       <Totals entry={entry} tense={usedTense} receiver={entry.resultIsActual ? receiverTitle(state, tense) : title} />
     </Columns>
   );
@@ -117,7 +126,9 @@ function InYourWallet({
   leftovers: ReturnType<typeof runOutcome>["leftovers"];
 }) {
   const formatFiat = useFormatFiat();
-  const inWallet = leftovers.filter(({ kind }) => kind === "kept" || kind === "halfway");
+  const inWallet = leftovers.filter(
+    ({ kind, isPlaceUnknown }) => (kind === "kept" || kind === "halfway") && !isPlaceUnknown,
+  );
   const tokensOf = (isUnknown: boolean): TokenAmount[] =>
     consolidateTokenAmounts(
       inWallet.filter(({ isAmountUnknown }) => (isAmountUnknown === true) === isUnknown).map(({ token }) => token),

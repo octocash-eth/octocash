@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { parse, stringify } from "superjson";
+import { hash, safePayment, safeRun, waitingRun, YOU } from "test/safe-records";
 import { DAI_ADDRESS, makeToken, USDC_ETHEREUM, WALLET } from "test/test-helpers";
 import type { Address, Hex } from "viem";
 import { estimateGas, getTransactionCount, waitForTransactionReceipt } from "viem/actions";
@@ -61,7 +62,12 @@ const mockPlan = vi.hoisted(() => vi.fn());
 vi.mock("~/lib/planning", () => ({ planConsolidation: mockPlan }));
 const mockExecute = vi.hoisted(() => vi.fn());
 const mockCheck = vi.hoisted(() => vi.fn());
-vi.mock("~/lib/execution", () => ({ executeConsolidationPlan: mockExecute, checkPayment: mockCheck }));
+const mockProve = vi.hoisted(() => vi.fn());
+vi.mock("~/lib/execution", () => ({
+  executeConsolidationPlan: mockExecute,
+  checkPayment: mockCheck,
+  provenUnpaid: mockProve,
+}));
 vi.mock("viem/actions", () => ({
   estimateGas: vi.fn(),
   getTransactionCount: vi.fn(),
@@ -77,6 +83,8 @@ const chain = vi.hoisted(() => ({
   /** When a balance is answered. */
   answer: async () => {},
   nonce: 5,
+  /** Contract wallets, by lowercase address. */
+  contracts: new Set<string>(),
 }));
 vi.mock("~/lib/public-client", () => ({
   retryOnRateLimit: <T,>(fn: () => Promise<T>) => fn(),
@@ -88,6 +96,8 @@ vi.mock("~/lib/public-client", () => ({
       return balance;
     },
     getBalance: async () => 2n ** 128n,
+    getCode: async ({ address }: { address: string }) =>
+      chain.contracts.has(address.toLowerCase()) ? "0x6080" : undefined,
     getTransactionCount: async () => chain.nonce,
     getTransactionReceipt: async () => {
       throw Object.assign(new Error("not found"), { name: "TransactionReceiptNotFoundError" });
@@ -143,6 +153,7 @@ const failed = (overrides: Partial<TransactionStep> = {}) =>
 const makeRequest = (overrides: Partial<RunRequest> = {}): RunRequest => ({
   id: "run-1",
   kind: "consolidation",
+  scope: { kind: "accounts" },
   sourceTokens: [makeToken(DAI_ADDRESS, 1000n, 1, { symbol: "DAI" })],
   destinationToken: makeToken(USDC_ETHEREUM, 0n, 1),
   ...overrides,
@@ -300,6 +311,7 @@ beforeEach(() => {
   chain.balances.clear();
   chain.answer = async () => {};
   chain.nonce = 5;
+  chain.contracts.clear();
   renders.bystander = 0;
   path.current = "/dashboard";
   path.search = "";
@@ -311,6 +323,112 @@ afterEach(() => {
   forgetTabRuns();
   Storage.prototype.setItem = setItem;
   Object.defineProperty(navigator, "locks", { value: undefined, configurable: true });
+});
+
+describe("a request in a Safe", () => {
+  beforeEach(() => {
+    wallet.connected = [YOU];
+    wallet.client = { account: { address: YOU }, chain: { id: 8453 } };
+  });
+
+  test("askAgain passes on which request it is about; resume and retry never do", async () => {
+    const run = holdExecution();
+    writeRecord(waitingRun());
+    await renderApp();
+    await call(() => actions.askAgain("run-1", hash(70)));
+    expect(run.runs[0].options.askAgain).toBe(hash(70));
+    expect(run.runs[0].state.plan[0]).toMatchObject({ status: "pending", error: undefined });
+    await run.end("paused");
+    writeRecord(waitingRun({}, undefined, { updatedAt: Date.now() + 1 }));
+    await call(() => actions.retry("run-1"));
+    expect(run.runs).toHaveLength(2);
+    expect(run.runs[1].options.askAgain).toBeUndefined();
+    await run.end("paused");
+  });
+
+  test("askAgain also goes on with a run that was interrupted at its request", async () => {
+    const run = holdExecution();
+    const state = waitingRun();
+    const plan = state.plan.map((step) =>
+      step.status === "failed" ? { ...step, status: "executing" as const, error: undefined } : step,
+    );
+    writeRecord({ ...state, plan });
+    await renderApp();
+    await call(() => actions.askAgain("run-1", hash(70)));
+    expect(run.runs[0].options.askAgain).toBe(hash(70));
+    await run.end("paused");
+  });
+
+  test("keepMoney: only with the executor's proof, whatever the page shows", async () => {
+    const state = safePayment({});
+    writeRecord(state);
+    await renderApp();
+    mockProve.mockResolvedValue(null);
+    await act(() => actions.keepMoney("run-1"));
+    expect(readRecords()["run-1"]).toEqual(state);
+    expect(view.startError).toBe(
+      "We couldn't prove on the chain that nothing was sent, so this payment stays open. Try again in a moment.",
+    );
+
+    mockProve.mockResolvedValue(safePayment({ status: "superseded", outcome: "replaced" }));
+    await act(() => actions.keepMoney("run-1"));
+    expect(readRecords()["run-1"]).toMatchObject({ status: "partial", payment: { outcome: "not-sent" } });
+    expect(mockExecute).not.toHaveBeenCalled();
+    expect(view.phase).toBe("done");
+  });
+
+  test.each([
+    ["is all there", 4_008_000_000n, undefined],
+    ["is less, so the owners may have spent it", 8_000_000n, true],
+    ["can't be read", new Error("down"), true],
+  ])("keepMoney: the money %s", async (_, balance, placeUnknown) => {
+    const state = safePayment({ status: "superseded", outcome: "replaced" });
+    writeRecord(state);
+    await renderApp();
+    mockProve.mockResolvedValue(state);
+    chain.balances.set(state.destinationToken.token.toLowerCase(), balance);
+    await act(() => actions.keepMoney("run-1"));
+    const kept = readRecords()["run-1"];
+    expect(kept.payment?.outcome).toBe("not-sent");
+    expect(kept.payment?.placeUnknown).toBe(placeUnknown);
+    expect(/stays in your Safe/.test(kept.results.pay.skipReason ?? "")).toBe(!placeUnknown);
+  });
+
+  test("another run can start while one waits, also from the same Safe", async () => {
+    const run = holdExecution();
+    const waiting = waitingRun();
+    writeRecord(waiting);
+    const { show } = await renderApp();
+    expect(view.phase).toBe("paused");
+    expect(active).toBeNull();
+
+    const { accounts, sourceTokens, destinationToken, plan } = safeRun();
+    mockPlan.mockResolvedValue(plan);
+    const scope = { kind: "safe", safe: sourceTokens[0].walletAddress } as const;
+    act(() =>
+      actions.openDraft(
+        makeRequest({
+          id: "run-2",
+          scope,
+          sourceTokens,
+          destinationToken,
+          accounts: new Map(Object.entries(accounts ?? {})),
+        }),
+      ),
+    );
+    show("run-2");
+    await phase("review");
+    await call(actions.start);
+    expect(view).toMatchObject({ phase: "running", startError: null });
+    expect(run.runs.map(({ state }) => state.id)).toEqual(["run-2"]);
+    await run.end("paused");
+
+    expect(readRecords()["run-1"]).toEqual(waiting);
+    show("run-1");
+    await call(() => actions.resume("run-1"));
+    expect(run.runs.map(({ state }) => state.id)).toEqual(["run-2", "run-1"]);
+    await run.end("paused");
+  });
 });
 
 describe("a draft", () => {
@@ -720,7 +838,7 @@ describe("while it runs", () => {
 describe("leaving the app pages in the same tab", () => {
   const signatures = (stepId: string, confirmed: number) => ({
     kind: "safe" as const,
-    phase: "confirmations" as const,
+    phase: "proposed" as const,
     chainId: 1,
     stepId,
     stepIds: [stepId],
@@ -1336,6 +1454,102 @@ describe("a payment that paused", () => {
     await act(() => actions.addTopUp("run-1", { ...source, walletAddress: OTHER }));
     expect(mockPlan).not.toHaveBeenCalled();
     expect(mockExecute).toHaveBeenCalledTimes(1);
+  });
+
+  test("addTopUp on a Safe's payment takes a token of that Safe and of nothing else", async () => {
+    const run = holdExecution();
+    const OTHER_SAFE = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" as Address;
+    const safeOf = (address: Address) => ({
+      kind: "safe" as const,
+      address,
+      ownerAddress: WALLET,
+      deployments: {
+        1: { chainId: 1, owners: [WALLET], threshold: 1, nonce: 0, version: "1.4.1", controlled: true },
+      },
+      fetchedAt: 0,
+    });
+    const accounts = { [SAFE]: safeOf(SAFE), [OTHER_SAFE]: safeOf(OTHER_SAFE) };
+    const base = short();
+    const inSafe = (provenance?: string) => ({ ...usdc(1990n, SAFE), ...(provenance ? { provenance } : {}) });
+    const record: ConsolidationState = {
+      ...base,
+      accounts,
+      sourceTokens: [makeToken(DAI_ADDRESS, 1000n, 1, { walletAddress: SAFE })],
+      destinationToken: usdc(0n, SAFE),
+      plan: [
+        { ...base.plan[0], outputToken: inSafe("swap") },
+        { ...base.plan[1], inputTokens: [inSafe("swap")] },
+      ],
+      results: { ...base.results, swap: { ...base.results.swap, actualOutput: inSafe("swap") } },
+    };
+    const dai = (walletAddress: Address) => makeToken(DAI_ADDRESS, 20n, 1, { symbol: "DAI", walletAddress });
+    writeRecord(record);
+    await renderApp();
+
+    for (const wallet of [WALLET, OTHER_SAFE]) {
+      await act(() => actions.addTopUp("run-1", dai(wallet)));
+      expect(view.startError).toBe("Money can only be added from the Safe that pays.");
+    }
+    expect(mockPlan).not.toHaveBeenCalled();
+    expect(readRecords()["run-1"]).toEqual(record);
+
+    mockPlan.mockResolvedValue([
+      transfer({
+        id: "step-1",
+        type: "swap",
+        inputTokens: [dai(SAFE)],
+        outputToken: { ...usdc(19n, SAFE), provenance: "step-1" },
+      }),
+    ]);
+    await call(() => actions.addTopUp("run-1", dai(SAFE)));
+    // The Safe is among the wallets, or planning refuses its token.
+    expect(mockPlan.mock.calls[0].slice(0, 3)).toEqual([[dai(SAFE)], usdc(0n, SAFE), [WALLET, SAFE]]);
+    const started = mockExecute.mock.calls[0][0] as ConsolidationState;
+    expect(started.plan.map((step) => step.id)).toEqual(["swap", "topup-1-step-1", "pay"]);
+    await run.end("completed");
+
+    // And an account's payment never takes a Safe's.
+    mockPlan.mockClear();
+    writeRecord(short({ id: "run-2", accounts }));
+    await act(() => actions.addTopUp("run-2", dai(SAFE)));
+    expect(mockPlan).not.toHaveBeenCalled();
+    expect(readRecords()["run-2"]).toEqual(short({ id: "run-2", accounts }));
+  });
+
+  test("addTopUp knows a smart wallet that was connected after the run was planned", async () => {
+    holdExecution();
+    chain.contracts.add(OTHER.toLowerCase());
+    wallet.connected = [WALLET, OTHER];
+    wallet.client = {
+      account: { address: WALLET },
+      chain: { id: 1 },
+      getCapabilities: async () => ({ 1: { atomic: { status: "supported" } } }),
+    };
+    // Kept as it was saved, also when the chain says otherwise now.
+    chain.contracts.add(SAFE);
+    const saved = { kind: "safe" as const, address: SAFE, ownerAddress: WALLET, deployments: {}, fetchedAt: 0 };
+    const source = makeToken(DAI_ADDRESS, 20n, 1, { symbol: "DAI" });
+    mockPlan.mockResolvedValue([
+      transfer({ type: "swap", inputTokens: [source], outputToken: { ...usdc(19n), provenance: "step-1" } }),
+    ]);
+    writeRecord(short({ accounts: { [SAFE]: saved } }));
+    await renderApp();
+
+    await call(() => actions.addTopUp("run-1", source));
+    await waitFor(() => expect(mockExecute).toHaveBeenCalled());
+
+    const accounts = mockPlan.mock.calls[0][4] as AccountsMap;
+    expect(accounts.get(OTHER.toLowerCase())).toMatchObject({
+      kind: "smart",
+      address: OTHER,
+      deployments: { 1: { chainId: 1, atomic: "supported" } },
+    });
+    expect(accounts.get(SAFE)).toEqual(saved);
+    expect(accounts.has(WALLET.toLowerCase())).toBe(false);
+    // The new steps need it too, also after a reload.
+    const { accounts: stored } = readRecords()["run-1"];
+    expect(stored?.[OTHER.toLowerCase()]).toMatchObject({ kind: "smart" });
+    expect(stored?.[SAFE]).toEqual(saved);
   });
 
   test("addTopUp refuses a token that brings too little, before anything is saved or run", async () => {

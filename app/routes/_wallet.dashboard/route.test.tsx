@@ -2,6 +2,7 @@ import { screen } from "@testing-library/react";
 import { renderWithWallet as render } from "test/test-helpers";
 import type { Address } from "viem";
 import { describe, expect, test, vi } from "vitest";
+import * as spendable from "~/hooks/use-spendable-accounts";
 import Dashboard, { meta } from "./route";
 
 // Mock hooks
@@ -52,6 +53,7 @@ vi.mock("~/components/ui/empty", () => ({
 
 // Mock icons
 vi.mock("lucide-react", () => ({
+  TriangleAlert: () => null,
   Wallet: () => <span data-testid="wallet-icon">👛</span>,
 }));
 
@@ -292,5 +294,32 @@ describe("Dashboard component - Edge cases", () => {
 
     expect(screen.getByTestId("wallet-table")).toBeInTheDocument();
     expect(screen.getByText(/50 address\(es\)/)).toBeInTheDocument();
+  });
+});
+
+describe("Dashboard component - a network that doesn't answer for a Safe", () => {
+  const TEXT = "We couldn't check your Safes on every network.";
+  const state = { safeStatus: "ready" as spendable.SafesStatus, hasUncheckedSafes: false, isCheckingSafes: false };
+  const real = spendable.useSpendableAccounts;
+
+  test("shows it, and tells screen readers in a region that was there before", () => {
+    mockUseConnectedAddresses.mockReturnValue(["0x1234567890123456789012345678901234567890"]);
+    const spy = vi.spyOn(spendable, "useSpendableAccounts").mockImplementation(() => ({ ...real(), ...state }));
+    const { rerender } = render(<Dashboard />);
+    const region = screen.getByRole("status");
+    expect(region).toBeEmptyDOMElement();
+
+    // It failed, but the Safe isn't there.
+    state.safeStatus = "error";
+    rerender(<Dashboard />);
+    expect(region).toBeEmptyDOMElement();
+    expect(screen.queryByRole("button", { name: "Try again." })).not.toBeInTheDocument();
+
+    state.hasUncheckedSafes = true;
+    rerender(<Dashboard />);
+    expect(screen.getByRole("status")).toBe(region);
+    expect(region).toHaveTextContent(TEXT);
+    expect(screen.getByRole("button", { name: "Try again." })).toBeInTheDocument();
+    spy.mockRestore();
   });
 });

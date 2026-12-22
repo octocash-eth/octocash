@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { SiteHeader } from "./site-header";
@@ -12,18 +12,9 @@ const mockLink = vi.fn(
     </a>
   ),
 );
-const mockNavLink = vi.fn(
-  ({ to, children, className, ...props }: { to: string; children: React.ReactNode; className?: string }) => (
-    <a href={to} className={className} {...props}>
-      {children}
-    </a>
-  ),
-);
-
 vi.mock("react-router", () => ({
   useLocation: () => mockUseLocation(),
   Link: (props: { to: string; children: React.ReactNode; className?: string }) => mockLink(props),
-  NavLink: (props: { to: string; children: React.ReactNode; className?: string }) => mockNavLink(props),
 }));
 
 // Mock NavAnchor
@@ -114,13 +105,6 @@ vi.mock("~/components/site/gated-connect-button", () => ({
   GatedConnectButton: () => mockGatedConnectButton(),
 }));
 
-// Mock lazy loaded ConnectSafesButton — the real one pulls wagmi + TanStack
-// Query through its dialog, neither of which we exercise here.
-const mockConnectSafesButton = vi.fn(() => <button type="button">Connect Safes</button>);
-vi.mock("~/components/site/connect-safes-button", () => ({
-  ConnectSafesButton: () => mockConnectSafesButton(),
-}));
-
 // Mock lazy loaded CurrencySelector — its real implementation pulls in the
 // CoinGecko fetcher and the modal stack, neither of which we exercise here.
 vi.mock("~/components/site/currency-selector", () => ({
@@ -201,11 +185,6 @@ describe("SiteHeader", () => {
       expect(dashboardButton).toBeInTheDocument();
     });
 
-    test("does not render Connect Safes button on marketing pages", () => {
-      render(<SiteHeader />);
-      expect(screen.queryByText("Connect Safes")).not.toBeInTheDocument();
-    });
-
     test("Go to Dashboard button links to /dashboard", () => {
       render(<SiteHeader />);
       const dashboardLink = screen.getByText("Go to Dashboard").closest("a");
@@ -236,11 +215,6 @@ describe("SiteHeader", () => {
       expect(screen.getByText("History")).toBeInTheDocument();
     });
 
-    test("uses NavLink for app page navigation", () => {
-      render(<SiteHeader />);
-      expect(mockNavLink).toHaveBeenCalled();
-    });
-
     test("does not render home navigation items", () => {
       render(<SiteHeader />);
       expect(screen.queryByText("How it works")).not.toBeInTheDocument();
@@ -262,12 +236,50 @@ describe("SiteHeader", () => {
       const buttons = screen.getAllByText("Connect Wallet");
       expect(buttons.length).toBeGreaterThan(0);
     });
+  });
 
-    test("renders Connect Safes button next to the wallet button", async () => {
+  describe("the app menu", () => {
+    const itemsIn = (name: string) =>
+      within(screen.getByRole("navigation", { name }))
+        .getAllByRole("link")
+        .map((link) => [link.textContent, link.getAttribute("href")]);
+    const current = () =>
+      within(screen.getByRole("navigation", { name: "Main navigation" }))
+        .getAllByRole("link")
+        .filter((link) => link.hasAttribute("aria-current"))
+        .map((link) => link.textContent);
+
+    test("menu: Dashboard, Safes, History, on desktop and mobile; no Connect Safes button", async () => {
+      mockUseLocation.mockReturnValue({ pathname: "/dashboard" });
       render(<SiteHeader />);
-      await waitFor(() => {
-        expect(screen.getAllByText("Connect Safes").length).toBeGreaterThan(0);
-      });
+      await userEvent.setup().click(screen.getByLabelText("Toggle menu"));
+      const items = [
+        ["Dashboard", "/dashboard"],
+        ["Safes", "/safes"],
+        ["History", "/history"],
+      ];
+      expect(itemsIn("Main navigation")).toEqual(items);
+      expect(itemsIn("Mobile navigation")).toEqual(items);
+      expect(screen.queryByRole("button", { name: /Safes/ })).not.toBeInTheDocument();
+    });
+
+    test.each([
+      ["/dashboard", ["Dashboard"]],
+      ["/safes", ["Safes"]],
+      ["/safes/", ["Safes"]],
+      ["/safe", ["Safes"]],
+      ["/history", ["History"]],
+      ["/run", []],
+    ])("on %s the active item is %j", (pathname, active) => {
+      mockUseLocation.mockReturnValue({ pathname });
+      render(<SiteHeader />);
+      expect(current()).toEqual(active);
+    });
+
+    test("on the run page of a Safe's run it is Safes", () => {
+      mockUseLocation.mockReturnValue({ pathname: "/run" });
+      render(<SiteHeader isInSafe />);
+      expect(current()).toEqual(["Safes"]);
     });
   });
 
@@ -523,8 +535,8 @@ describe("SiteHeader", () => {
       mockUseLocation.mockReturnValue({ pathname: "/dashboard" });
       render(<SiteHeader />);
 
-      expect(mockNavLink).toHaveBeenCalledWith(expect.objectContaining({ to: "/dashboard" }));
-      expect(mockNavLink).toHaveBeenCalledWith(expect.objectContaining({ to: "/history" }));
+      expect(mockLink).toHaveBeenCalledWith(expect.objectContaining({ to: "/dashboard" }));
+      expect(mockLink).toHaveBeenCalledWith(expect.objectContaining({ to: "/history" }));
     });
   });
 

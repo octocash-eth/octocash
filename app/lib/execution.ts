@@ -221,7 +221,7 @@ export type StepProgressEvent =
       kind: "safe";
       stepId: string;
       stepIds: string[];
-      phase: "signing" | "proposed" | "confirmations" | "executing";
+      phase: "signing" | "proposed" | "executing";
       confirmed: number;
       threshold: number;
       safeTxHash?: string;
@@ -250,6 +250,11 @@ export interface ExecuteOptions {
    * call) and the plan pauses with RUN_NOT_SAVED. Any other value counts as stored.
    */
   onInterimState?: (state: ConsolidationState) => unknown;
+  /**
+   * The hash of the Safe request that the person saw was over, and wants a new one for. Once the chain proves that this
+   * one did nothing and never can, a new one is made. Without it the run stops there.
+   */
+  askAgain?: Hex;
 }
 
 export async function validateInputBalances(step: TransactionStep, state: ConsolidationState): Promise<void> {
@@ -423,7 +428,7 @@ export async function* executeConsolidationPlan(
     const members = getBatchGroupMembers(workingState, workingState.plan[i]);
     let earlier: EarlierSend;
     try {
-      earlier = await settleEarlierSend(members, sender, workingState, walletClient);
+      earlier = await settleEarlierSend(members, sender, workingState, walletClient, opts?.askAgain);
     } catch (error) {
       earlier = { kind: "failed", error };
     }
@@ -438,6 +443,14 @@ export async function* executeConsolidationPlan(
       continue;
     }
     const submitted = earlier.submitted === true;
+    if (earlier.isOver) {
+      // What was sent before can't do anything any more, so the next try starts without it.
+      const clean = { attempt: undefined, transactionHash: undefined };
+      step = { ...step, ...clean };
+      workingState.plan = workingState.plan.map((planStep) =>
+        members.some((member) => member.id === planStep.id) ? { ...planStep, ...clean } : planStep,
+      );
+    }
 
     // The payment goes out only when what this run gathered for it covers it, and then exactly its amount.
     // `step` is the one from before pruning: what failed counts for nothing either way.
@@ -481,7 +494,8 @@ export async function* executeConsolidationPlan(
     // refresh from the pruned plan entry, and adopt fresh routes even when the
     // output is unchanged so executeStep doesn't search again.
     //
-    // What is already submitted has its price fixed, so it isn't quoted again.
+    // What is already submitted has its price fixed, so it isn't quoted again:
+    // that includes a Safe's request that waits for signatures or for its turn.
     if (
       !submitted &&
       (step.type === "swap" || step.type === "route") &&
@@ -510,8 +524,7 @@ export async function* executeConsolidationPlan(
         workingState.plan = plan;
         workingState.updatedAt = Date.now();
 
-        const driftFloor = plannedAmount - (plannedAmount * QUOTE_DRIFT_TOLERANCE_BPS) / 10_000n;
-        if (freshAmount < driftFloor) {
+        if (freshAmount < driftFloor(plannedAmount)) {
           const txError = createTransactionError(new QuoteDriftError(refreshedStep, plannedAmount, freshAmount));
           const failedStep = { ...workingState.plan[i], status: "failed" as const, error: txError };
           workingState.plan = [...workingState.plan];
@@ -849,7 +862,8 @@ async function applyStepResults(state: ConsolidationState, results: StepResult[]
 type EarlierSend =
   // `submitted`: a proposal or bundle is still waiting, so go on with that one, whatever the balance is now.
   // `viaAccount`: a Safe or smart wallet sends it, and its proposal or bundle was looked up.
-  | { kind: "run"; retryHints?: RetryHints; submitted?: boolean; viaAccount?: boolean }
+  // `isOver`: the chain shows that what was sent for a Safe's earlier request did nothing and never can.
+  | { kind: "run"; retryHints?: RetryHints; submitted?: boolean; viaAccount?: boolean; isOver?: boolean }
   | { kind: "settled"; results: StepResult[] }
   | { kind: "failed"; error: unknown };
 
@@ -863,6 +877,7 @@ async function settleEarlierSend(
   sender: Address,
   state: ConsolidationState,
   walletClient: WalletClient<HttpTransport, Chain, Account>,
+  askAgain?: Hex,
 ): Promise<EarlierSend> {
   const step = members[0];
   const { attempt, retryHints } = step;
@@ -881,15 +896,20 @@ async function settleEarlierSend(
 
   const viaSafe = step.execution?.via === "safe";
   if (viaSafe || isSmartAccount(toAccountsMap(state.accounts), sender)) {
-    const outcome = await settleSubmitted(step, state, walletClient);
+    const outcome = await settleSubmitted(step, state, walletClient, askAgain);
     if (outcome.kind === "settled") return settled(outcome.hash);
     if (outcome.kind === "uncertain") return uncertain;
     // The wallet was asked for the payment and no bundle or proposal is known: it may be out, and a Retry isn't an
     // answer to that.
-    if (isPayment && outcome.kind === "none" && attempt) return uncertain;
-    // The Safe's own nonce keeps a proposal from executing twice, so this only
-    // replaces an execTransaction that is still pending.
-    const hints = viaSafe && attempt ? await unusedNonceHints(step, sender).catch(() => undefined) : retryHints;
+    const isOver = outcome.kind === "none" ? outcome.isProven === true : outcome.isSendOver === true;
+    if (isPayment && outcome.kind === "none" && attempt && !isOver) return uncertain;
+    // With hints in the outcome, what was sent can still land at any number of the Safe: only this nonce prevents that.
+    // Otherwise the Safe's number keeps a proposal from executing twice, and this only replaces an execTransaction that
+    // is still pending. For a payment hints mean that an earlier try may still go through, and one that is over can't.
+    let hints = outcome.retryHints;
+    if (!hints && !(isOver && (isPayment || !attempt))) {
+      hints = viaSafe && attempt ? await unusedNonceHints(step, sender).catch(() => undefined) : retryHints;
+    }
     const batchId = step.execution?.batchId ?? step.id;
     const record = viaSafe ? state.metadata?.safe?.proposals?.[batchId] : state.metadata?.smart?.bundles?.[batchId];
     return {
@@ -897,6 +917,7 @@ async function settleEarlierSend(
       retryHints: hints,
       submitted: outcome.kind === "open",
       viaAccount: record !== undefined || attempt !== undefined,
+      isOver,
     };
   }
 
@@ -959,6 +980,30 @@ async function settleEarlierSend(
   }
 }
 
+/**
+ * The run with its Safe payment cleared of what was sent for it, when the chain shows now that this paid nothing and
+ * never can. Null when that isn't certain. Sends and asks nothing.
+ */
+export async function provenUnpaid(state: ConsolidationState): Promise<ConsolidationState | null> {
+  const step = paymentStep(state);
+  const record = step?.execution?.via === "safe" && state.metadata?.safe?.proposals?.[step.execution.batchId];
+  // One that was sent again can have an earlier try that this request says nothing about.
+  if (!step || !record || state.payment?.earlierTries?.length) return null;
+  const next = structuredClone(state);
+  try {
+    const outcome = await settleSubmitted(step, next, undefined, record.safeTxHash);
+    if (outcome.kind !== "none" || !outcome.isProven) return null;
+  } catch (error) {
+    console.warn(`[execution] can't prove that payment ${step.id} wasn't sent`, error);
+    return null;
+  }
+  const clean = { attempt: undefined, retryHints: undefined, transactionHash: undefined };
+  next.plan = next.plan.map((planStep) => (planStep.id === step.id ? { ...planStep, ...clean } : planStep));
+  const result = next.results[step.id];
+  if (result) next.results = { ...next.results, [step.id]: { ...result, transactionHash: undefined } };
+  return next;
+}
+
 /** How long a payment that the network has pending is waited for before the run pauses. */
 const PENDING_PAYMENT_TIMEOUT_MS = 5 * 60_000;
 
@@ -1006,7 +1051,19 @@ async function finishSubmitted(
   // As executeOmnibridgeDeposit does: the wait step needs the balance from before the deposit lands.
   const { token, walletAddress } = step.outputToken;
   const isDeposit = step.type === "gnosis-bridge" && step.chainId !== gnosis.id;
-  const baseline = isDeposit ? await getTokenBalance(gnosis.id, walletAddress, token) : 0n;
+  if (isDeposit) {
+    const baseline = (await getTokenBalance(gnosis.id, walletAddress, token)).toString();
+    // One saved before counts when somebody else executed it since: by now the money may be there already.
+    step.deliveryBaseline ??= baseline;
+    const { attempt } = hooks;
+    hooks.attempt = {
+      ...attempt,
+      onBeforeSend: (request) => {
+        step.deliveryBaseline = baseline;
+        return attempt?.onBeforeSend?.(request);
+      },
+    };
+  }
   let hash: string | null = null;
   if (step.execution?.via === "safe") {
     hash = await resumeProposal(walletClient, step.type, step, state, hooks);
@@ -1032,9 +1089,6 @@ async function finishSubmitted(
   await waitForTransactionReceipt(getPublicClient(step.chainId), { hash: hash as Hex, timeout: 60_000 });
   const results = await settledResults(members, hash as Hex, state);
   if (!results) throw new SendUncertainError(`Can't read the receipt of step ${step.id}`);
-  for (const delivery of results[0].metadataPatch?.omnibridge?.deliveries ?? []) {
-    if (delivery.txHash === hash) delivery.baselineUnits = baseline.toString();
-  }
   return results;
 }
 
@@ -1418,8 +1472,9 @@ async function tryReconcileFromChain(
       // delivered-token baseline) from executeOmnibridgeDeposit. When the
       // executor died between broadcast and that write, reconcile must
       // reconstruct it or the downstream gnosis-wait fails with "No Omnibridge
-      // deposits found" while the funds are in flight. The true baseline is
-      // unknowable after the fact; assume 0 so the wait completes once the
+      // deposits found" while the funds are in flight. The same goes for a
+      // Safe's deposit that another owner executed. Runs of earlier versions
+      // didn't save the baseline; assume 0 so the wait completes once the
       // receiver's balance covers the deposited amount — for a consolidation
       // intermediate wallet that balance is overwhelmingly bridge-delivered
       // funds.
@@ -1436,7 +1491,7 @@ async function tryReconcileFromChain(
                   txHash: hash,
                   toAddress: step.outputToken.walletAddress,
                   tokenAddress: step.outputToken.token,
-                  baselineUnits: "0",
+                  baselineUnits: step.deliveryBaseline ?? "0",
                   minDeliveredUnits: amount.toString(),
                 },
               ],
@@ -1564,15 +1619,7 @@ async function refreshSwapQuote(step: TransactionStep): Promise<TransactionStep>
   }
 
   try {
-    const freshQuote = await getSwapQuote(step.inputTokens, step.outputToken);
-    return {
-      ...step,
-      outputToken: {
-        ...freshQuote,
-        provenance: step.id,
-      },
-      quotedAt: Date.now(),
-    };
+    return await withSwapQuote(step);
   } catch (error) {
     // Transient re-quote failure: proceed on the planned numbers — the swap's
     // on-chain minOutputAmount floor (from the execution-time quote) still
@@ -1580,6 +1627,44 @@ async function refreshSwapQuote(step: TransactionStep): Promise<TransactionStep>
     console.warn("[execution] swap quote refresh failed; proceeding with planned amounts", error);
     return step;
   }
+}
+
+/** The least a fresh quote may give of the planned amount before the person has to agree. */
+const driftFloor = (planned: bigint): bigint => planned - (planned * QUOTE_DRIFT_TOLERANCE_BPS) / 10_000n;
+
+/** The swap step with what a fresh quote gives for it. Throws when there is none. */
+async function withSwapQuote(step: TransactionStep): Promise<TransactionStep> {
+  const freshQuote = await getSwapQuote(step.inputTokens, step.outputToken);
+  return { ...step, outputToken: { ...freshQuote, provenance: step.id }, quotedAt: Date.now() };
+}
+
+/** Puts a step's new amount in the steps that use it. */
+async function carryOn(step: TransactionStep, state: ConsolidationState): Promise<void> {
+  const index = state.plan.findIndex((planStep) => planStep.id === step.id);
+  if (index >= 0) state.plan = (await recalculatePlan(state, index, step.outputToken)).plan;
+}
+
+/**
+ * Quotes the swaps of a Safe's request again when it has to be made anew,
+ * possibly days later. The plan gets the new amounts either way, in place. One
+ * that fell too far throws before anything is signed, so the person sees it
+ * first; the next retry goes on from the new amounts.
+ */
+async function requoteSwaps(members: TransactionStep[], state: ConsolidationState): Promise<void> {
+  // All of them first: without one of the quotes nothing changes.
+  const swaps = [];
+  for (const step of members) {
+    if (step.type !== "swap") continue;
+    swaps.push({ step, planned: step.outputToken.amount, quoted: await withSwapQuote(step) });
+  }
+  let drift: QuoteDriftError | undefined;
+  for (const { step, planned, quoted } of swaps) {
+    Object.assign(step, { outputToken: quoted.outputToken, quotedAt: quoted.quotedAt });
+    await carryOn(step, state);
+    const { amount } = step.outputToken;
+    if (amount < driftFloor(planned)) drift ??= new QuoteDriftError(step, planned, amount);
+  }
+  if (drift) throw drift;
 }
 
 /**
@@ -1694,8 +1779,7 @@ async function prepareRouteForExecution(step: TransactionStep, data: RouteStepDa
   const quote = await quoteRouteStep(step, step.inputTokens);
   if (!quote) throw new QuoteDriftError(step, planned, 0n, "no-route");
   Object.assign(step, withRouteQuote(step, quote));
-  const floor = planned - (planned * QUOTE_DRIFT_TOLERANCE_BPS) / 10_000n;
-  if (quote.output < floor) throw new QuoteDriftError(step, planned, quote.output);
+  if (quote.output < driftFloor(planned)) throw new QuoteDriftError(step, planned, quote.output);
 }
 
 /**
@@ -2009,6 +2093,8 @@ async function executeAtomicBatchGroup(
   for (const member of members) {
     if (!submitted) await validateInputBalances(member, state);
   }
+  // Made anew although it was submitted: the price wasn't looked at before this.
+  if (submitted && execution.via === "safe") await requoteSwaps(members, state);
 
   const allCalls = await buildBatchCalls(members);
   const hooks = buildBatchSendHooks(members, state, opts);
@@ -2032,9 +2118,15 @@ function buildBatchSendHooks(
 ): StepSendHooks {
   const hooks = buildStepSendHooks(members[0], state, opts);
   if (members.length > 1 && members[0].execution?.via === "safe") {
-    hooks.safe.rebuildCalls = () => buildBatchCalls(members);
+    hooks.safe.rebuildCalls = () => rebuildSwaps(members, state);
   }
   return hooks;
+}
+
+/** New calls for a Safe's request that can't be executed any more, after a look at the price. */
+async function rebuildSwaps(members: TransactionStep[], state: ConsolidationState): Promise<Call[]> {
+  await requoteSwaps(members, state);
+  return buildBatchCalls(members);
 }
 
 /** Builds the calls of every member of a batch, and simulates each swap. */
@@ -2219,17 +2311,7 @@ function buildStepSendHooks(
         stepIds: stepIds.length > 0 ? stepIds : [step.id],
         ...event,
       }),
-    ...(step.type === "swap"
-      ? {
-          rebuildCalls: async () => {
-            const { calls } = await buildDeloraCalls(
-              step.inputTokens.filter((t) => t.amount > 0n),
-              step.outputToken,
-            );
-            return calls;
-          },
-        }
-      : {}),
+    ...(step.type === "swap" ? { rebuildCalls: () => rebuildSwaps([step], state) } : {}),
     // Route steps rebuild from scratch: Settler guard, fresh search (with the
     // drift check), calldata and delivery simulation. `step` is the object the
     // route case mutates, so the rebuild starts from what was last sent.
@@ -2238,7 +2320,11 @@ function buildStepSendHooks(
           rebuildCalls: async () => {
             const data = step.route;
             if (!data) throw new Error(`Route step ${step.id} has no route data`);
-            await prepareRouteForExecution(step, data, true);
+            try {
+              await prepareRouteForExecution(step, data, true);
+            } finally {
+              await carryOn(step, state); // also when the price fell too far
+            }
             const sender = step.inputTokens[0].walletAddress;
             const { calls, minOutput } = await buildRouteCalls(step, sender);
             await simulateRouteDelivery(step, sender, calls, minOutput);
@@ -2301,6 +2387,8 @@ async function executeStep(
       // Preflight: confirm the wallet actually holds what we're about to swap,
       // including the post-adjustment native amount.
       if (!submitted) await validateInputBalances(step, state);
+      // Made anew although it was submitted: the price wasn't looked at before this.
+      else if (step.execution?.via === "safe") await requoteSwaps([step], state);
 
       // Execute swap using Delora with non-zero tokens
       const { amount: actualAmount, transactionHash } = await executeDeloraSwap(
@@ -2862,6 +2950,9 @@ async function executeStep(
         step.outputToken,
         sendCalls,
         step.retryHints,
+        (units) => {
+          step.deliveryBaseline = units.toString();
+        },
       );
       return {
         stepId: step.id,

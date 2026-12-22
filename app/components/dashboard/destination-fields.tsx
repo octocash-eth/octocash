@@ -130,6 +130,10 @@ export function DestinationFields({
       ? [value.chainId]
       : []
     : destinationChainIds(value.walletAddress, accounts, allowedChainIds);
+  // One that is kept although the Safe couldn't be checked there.
+  if (note?.field === "chain" && value.chainId !== undefined && !chainIds.includes(value.chainId)) {
+    chainIds.push(value.chainId);
+  }
   const availableChains = chainIds.map((chainId) => ({
     chainId,
     name: supportedChains.find((chain) => chain.id === chainId)?.name ?? `Chain-${chainId}`,

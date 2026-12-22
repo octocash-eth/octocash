@@ -1,13 +1,22 @@
-import { type Hex, isAddressEqual, zeroAddress } from "viem";
-import { accountFor, deployedOn, toAccountsMap } from "./accounts";
+import { type Address, type Hex, isAddressEqual, zeroAddress } from "viem";
+import { accountFor, controlledOn, type SmartAccount, stepGasPayer, toAccountsMap, toAccountsRecord } from "./accounts";
 import { formatPaymentAmount, gatheredAmount, isHeldLess, paymentNeed, paymentStep } from "./payment";
 import { needs, type PickerTarget, toPickerTokens } from "./payment-picker";
-import type { HeldNative } from "./planning";
+import { type HeldNative, planConsolidation } from "./planning";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 import { involvedTokens, priceKey } from "./run-record";
+import { assertOneScope, holdersForScope, holderWord, runScope } from "./run-scope";
+import { mayBePosted } from "./safe";
 import { bundleKey } from "./send-attempt";
 import type { RetryHints } from "./send-calls";
-import { type ConsolidationState, ERROR_CODES, type StepResult, type TokenAmount, type TransactionStep } from "./types";
+import {
+  type ConsolidationState,
+  ERROR_CODES,
+  type SafeStepExecution,
+  type StepResult,
+  type TokenAmount,
+  type TransactionStep,
+} from "./types";
 
 /**
  * The ways out of a paused payment: add a token when too little arrived, keep the money, send again, or say it was
@@ -51,8 +60,9 @@ const sameHolding = (t: TokenAmount, step: TransactionStep) =>
 /**
  * The cheapest single token that covers what the payment lacks, counted as the picker counts it (1% margin on
  * anything that has to be swapped or bridged), or null when none does. `tokens` are fresh balances. What the run
- * already gathered in the holding wallet isn't offered again, Safes never are, and native coins only above
- * `reserveOf` (without it, not at all).
+ * already gathered in the holding wallet isn't offered again. A Safe's payment only gets that Safe's tokens, an
+ * account's payment never a Safe's. Native coins only count above `reserveOf` (without it, not at all), except in a
+ * Safe, which pays no fees.
  */
 export function suggestTopUp(
   state: ConsolidationState,
@@ -69,11 +79,12 @@ export function suggestTopUp(
   const target: PickerTarget = { raw: missing, decimals, price: unitUsd };
 
   const accounts = toAccountsMap(state.accounts);
+  const scope = runScope(state);
   const gathered = gatheredAmount(step, state.results, state.plan);
   const offered: { original: TokenAmount; spare: TokenAmount }[] = [];
   for (const t of tokens) {
-    const account = accountFor(accounts, t.walletAddress);
-    if (account.kind === "safe" || !deployedOn(account, t.chainId)) continue;
+    if (holdersForScope([t.walletAddress], accounts, scope).length === 0) continue;
+    if (!controlledOn(accountFor(accounts, t.walletAddress), t.chainId)) continue;
     if (isAddressEqual(t.walletAddress, state.payment.recipient)) continue;
     // The holding wallet's own balance holds what was gathered: only what is above that is spare.
     const amount = sameHolding(t, step) ? t.amount - gathered : t.amount;
@@ -84,7 +95,7 @@ export function suggestTopUp(
     offered.map((o) => o.spare),
     { token, chainId },
     usdOf,
-    reserveOf,
+    scope.kind === "safe" ? () => 0n : reserveOf,
   );
   const byId = new Map(
     offered.map((o) => [
@@ -132,7 +143,8 @@ const BRINGS_NOTHING = new Set<TransactionStep["type"]>(["gas-topup", "gas-topup
  * The run with `steps` (planned for `source` alone, into the holding wallet) put right before the payment, and what
  * they bring added to the payment's inputs. The payment keeps its exact amount. A source that is already the
  * payment's token in the holding wallet needs no step: it only becomes another input. The payment is ready to be
- * tried again; what it may have sent before stays on it, so the executor still settles that first.
+ * tried again; what it may have sent before stays on it, so the executor still settles that first. Refuses a source
+ * outside the run's scope.
  */
 export function insertTopUp(
   state: ConsolidationState,
@@ -143,6 +155,7 @@ export function insertTopUp(
   const found = unpaid(state);
   if (!found) throw new Error("This run has no payment left to add to.");
   const { step: payment, index } = found;
+  assertOneScope([source], toAccountsMap(state.accounts), runScope(state));
   const asInput = (t: TokenAmount, provenance?: string): TokenAmount => {
     const { provenance: _, ...rest } = t;
     // The transfer compares these as they are written.
@@ -225,7 +238,10 @@ export function paymentMayBeOut(state: ConsolidationState): boolean {
   const step = paymentStep(state);
   if (!step) return false;
   if (step.status === "success" || step.status === "executing") return true;
-  if (step.retryHints || (state.payment?.earlierTries?.length ?? 0) > 0) return true;
+  if ((state.payment?.earlierTries?.length ?? 0) > 0) return true;
+  const request = state.metadata?.safe?.proposals?.[step.execution?.batchId ?? step.id];
+  if (request?.outcome) return false; // the chain showed that it paid nothing, and never can
+  if (step.retryHints) return true;
   const failed = new Set(step.attempt?.reverted ?? []);
   if (step.transactionHash && !failed.has(step.transactionHash as Hex)) return true;
   const { attempt } = step;
@@ -234,21 +250,21 @@ export function paymentMayBeOut(state: ConsolidationState): boolean {
     if (attempt.sent.length === 0) return true; // asked, and no answer was kept
     if (attempt.sent.some((entry) => !entry.cancelled && !failed.has(entry.hash))) return true;
   }
-  const batchId = step.execution?.batchId ?? step.id;
-  return (
-    state.metadata?.smart?.bundles?.[bundleKey(step)] !== undefined ||
-    state.metadata?.safe?.proposals?.[batchId] !== undefined
-  );
+  return state.metadata?.smart?.bundles?.[bundleKey(step)] !== undefined || request !== undefined;
 }
 
 /**
- * The run ended without paying, after too little arrived: nothing that is left runs, and it can't be resumed. Null
- * otherwise: a run paused before its payment may still have money on its way (a bridge without its claim).
+ * The run ended without paying, after too little arrived, or after its request in a Safe was certainly replaced or
+ * failed: nothing that is left runs, and it can't be resumed. Null otherwise: a run paused before its payment may still
+ * have money on its way (a bridge without its claim). With `isPlaceUnknown` nothing says that the money is still there.
  */
-export function withKeptMoney(state: ConsolidationState): ConsolidationState | null {
+export function withKeptMoney(state: ConsolidationState, isPlaceUnknown = false): ConsolidationState | null {
   const found = unpaid(state);
-  if (paymentPause(state) !== ERROR_CODES.PAYMENT_SHORTFALL || !found || paymentMayBeOut(state)) return null;
-  if (!state.payment) return null;
+  const pause = paymentPause(state);
+  if (!pause || !found || !state.payment || paymentMayBeOut(state)) return null;
+  const { execution } = found.step;
+  const isOver = execution?.via === "safe" && state.metadata?.safe?.proposals?.[execution.batchId]?.outcome;
+  if (pause !== ERROR_CODES.PAYMENT_SHORTFALL && !isOver) return null;
   const results: Record<string, StepResult> = { ...state.results };
   const plan = state.plan.map((step) => {
     if (step.status !== "pending" && step.id !== found.step.id) return step;
@@ -256,7 +272,12 @@ export function withKeptMoney(state: ConsolidationState): ConsolidationState | n
       stepId: step.id,
       chainId: step.chainId,
       status: "skipped",
-      skipReason: step.id === found.step.id ? "Not sent: the money stays in your wallet" : "The run ended",
+      skipReason:
+        step.id !== found.step.id
+          ? "The run ended"
+          : isPlaceUnknown
+            ? "This request sent nothing"
+            : `Not sent: the money stays in your ${holderWord(state, found.step.inputTokens[0].walletAddress)}`,
     };
     return { ...step, status: "skipped" as const };
   });
@@ -266,7 +287,12 @@ export function withKeptMoney(state: ConsolidationState): ConsolidationState | n
     results,
     status: "partial",
     currentStepIndex: state.plan.length,
-    payment: { ...state.payment, outcome: "not-sent", ...(isHeldLess(state) ? { heldLess: true as const } : {}) },
+    payment: {
+      ...state.payment,
+      outcome: "not-sent",
+      ...(isHeldLess(state) ? { heldLess: true as const } : {}),
+      ...(isPlaceUnknown ? { placeUnknown: true as const } : {}),
+    },
     updatedAt: Date.now(),
   };
 }
@@ -387,24 +413,34 @@ export function withSendAgain(state: ConsolidationState, hints: RetryHints | und
   };
 }
 
+/** The wallet that sent a Safe's request, when it is the one that sends now and no other owner can have the request. */
+function onlySender(state: ConsolidationState, execution: SafeStepExecution): Address | undefined {
+  const record = state.metadata?.safe?.proposals?.[execution.batchId];
+  if (!record || mayBePosted(record) || record.threshold > 1) return undefined;
+  const submitter = execution.executorAddress ?? execution.ownerAddress;
+  return isAddressEqual(record.executor, submitter) ? submitter : undefined;
+}
+
 /**
  * Nonce and fees to send the payment again in place of its first try, while that nonce is unused: then only one of
  * the two can be mined. Undefined when it is used or unknown, also for a smart wallet, whose nonce isn't the app's.
+ * For a Safe it is the nonce of the wallet that sent the request, when nobody else can have that.
  */
 export async function firstTryHints(state: ConsolidationState): Promise<RetryHints | undefined> {
   const step = paymentStep(state);
   if (!step) return undefined;
   const holder = step.inputTokens[0].walletAddress;
-  if (accountFor(toAccountsMap(state.accounts), holder).kind !== "eoa") return undefined;
+  const sender = step.execution?.via === "safe" ? onlySender(state, step.execution) : holder;
+  if (!sender || accountFor(toAccountsMap(state.accounts), sender).kind !== "eoa") return undefined;
   const nonce = step.attempt?.nonce ?? step.retryHints?.nonce;
   if (nonce === undefined) return undefined;
   try {
     const latest = await retryOnRateLimit(() =>
-      getPublicClient(step.chainId).getTransactionCount({ address: holder, blockTag: "latest" }),
+      getPublicClient(step.chainId).getTransactionCount({ address: sender, blockTag: "latest" }),
     );
     if (latest > nonce) return undefined;
   } catch (error) {
-    console.warn(`[payment] can't read the nonce of ${holder}`, error);
+    console.warn(`[payment] can't read the nonce of ${sender}`, error);
     return undefined;
   }
   const last = step.attempt?.sent.at(-1);
@@ -417,8 +453,9 @@ export async function firstTryHints(state: ConsolidationState): Promise<RetryHin
 }
 
 /**
- * What the holding wallet holds for the paused payment, which a top-up's plan must not spend: the payment's gas, and
- * for a native payment also what the run gathered for it.
+ * What is held for the paused payment, which a top-up's plan must not spend: the payment's gas, and for a native
+ * payment also what the run gathered for it. Both are in the holding wallet, unless that is a Safe: then an account
+ * pays the gas.
  */
 export function heldForPayment(state: ConsolidationState): HeldNative[] {
   const step = paymentStep(state);
@@ -426,5 +463,47 @@ export function heldForPayment(state: ConsolidationState): HeldNative[] {
   const gas = step.estimatedGas?.gasCostWei ?? 0n;
   const native = isAddressEqual(step.outputToken.token, zeroAddress);
   const gathered = native ? gatheredAmount(step, state.results, state.plan) : 0n;
-  return [{ chainId: step.chainId, walletAddress: step.inputTokens[0].walletAddress, wei: gathered + gas }];
+  const { chainId } = step;
+  const holding = step.inputTokens[0].walletAddress;
+  const gasPayer = stepGasPayer(step, toAccountsMap(state.accounts));
+  if (isAddressEqual(gasPayer, holding)) return [{ chainId, walletAddress: holding, wei: gathered + gas }];
+  return [
+    ...(gathered > 0n ? [{ chainId, walletAddress: holding, wei: gathered }] : []),
+    { chainId, walletAddress: gasPayer, wei: gas },
+  ];
+}
+
+/**
+ * The run with the smart wallets in `detected` that its saved accounts don't have yet, like one connected since it was
+ * planned. Without them they count as plain accounts. What was saved stays.
+ */
+export function withSmartAccounts(state: ConsolidationState, detected: readonly SmartAccount[]): ConsolidationState {
+  const accounts = new Map(toAccountsMap(state.accounts));
+  const added = detected.filter((account) => !accounts.has(account.address.toLowerCase()));
+  if (added.length === 0) return state;
+  for (const account of added) accounts.set(account.address.toLowerCase(), account);
+  return { ...state, accounts: toAccountsRecord(accounts) };
+}
+
+/**
+ * Plans `source` alone into the holding wallet. `connected` are the wallets of now; the run's Safe joins them, because
+ * a Safe is never connected itself.
+ */
+export function planTopUp(
+  state: ConsolidationState,
+  source: TokenAmount,
+  connected: readonly Address[],
+): Promise<TransactionStep[]> {
+  const scope = runScope(state);
+  return planConsolidation(
+    [source],
+    state.destinationToken,
+    scope.kind === "safe" ? [...connected, scope.safe] : connected,
+    undefined,
+    toAccountsMap(state.accounts),
+    undefined,
+    undefined,
+    undefined,
+    heldForPayment(state),
+  );
 }

@@ -1,8 +1,14 @@
 import { USDC_ETHEREUM as USDC_ADDRESS, USDC_OPTIMISM, WALLET, WBTC_ADDRESS } from "test/test-helpers";
-import type { Address } from "viem";
+import { type Address, zeroAddress } from "viem";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type { AccountsMap, SafeAccount } from "./accounts";
-import type { TokenAmount, TransactionStep } from "./types";
+import {
+  type AccountsMap,
+  type SafeAccount,
+  type SmartAccount,
+  toAccountsRecord,
+  type WalletAccount,
+} from "./accounts";
+import type { ConsolidationState, TokenAmount, TransactionStep } from "./types";
 
 // Mock external dependencies BEFORE imports (mirrors planning.test.ts)
 vi.mock("./delora");
@@ -12,8 +18,8 @@ vi.mock("./routing", () => ({ getOwnQuote: vi.fn().mockResolvedValue(null) }));
 vi.mock("./public-client", () => ({
   getPublicClient: vi.fn(() => ({
     getCode: vi.fn(({ address }: { address: string }) =>
-      // The Safe address reports contract code everywhere; EOAs report none.
-      Promise.resolve(address.toLowerCase() === SAFE.toLowerCase() ? "0x608060" : "0x"),
+      // The contract wallets report code everywhere; EOAs report none.
+      Promise.resolve(hasCode(address) ? "0x608060" : "0x"),
     ),
   })),
 }));
@@ -72,19 +78,25 @@ import { getBridgeFee } from "./cctp";
 import { getSwapQuote, getSwapQuoteWithLegs } from "./delora";
 import { getNativeBalance } from "./gas";
 import { getGasRefuelQuote } from "./gas-refuel";
+import { planTopUp } from "./payment-topup";
 import { planConsolidation } from "./planning";
 import { getPublicClient } from "./public-client";
 
 const SAFE = "0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa" as Address;
+const SAFE_B = "0xbBbBBBBbbBBBbbbBbbBbbbbBBbBbbbbBbBbbBBbB" as Address;
 const OWNER = "0x1111111111111111111111111111111111111111" as Address;
 const EXECUTOR2 = "0x4444444444444444444444444444444444444444" as Address;
+const SMART = "0x5555555555555555555555555555555555555555" as Address;
 const TOKEN_A = "0x00000000000000000000000000000000000000aa" as Address;
 const TOKEN_B = "0x00000000000000000000000000000000000000bb" as Address;
 
-function safeAccounts(deployedChains: number[], threshold = 2): AccountsMap {
-  const safe: SafeAccount = {
+const hasCode = (address: string) =>
+  [SAFE, SAFE_B, SMART].some((wallet) => wallet.toLowerCase() === address.toLowerCase());
+
+function safeAccount(address: Address, deployedChains: number[], threshold = 2): SafeAccount {
+  return {
     kind: "safe",
-    address: SAFE,
+    address,
     ownerAddress: OWNER,
     deployments: Object.fromEntries(
       deployedChains.map((chainId) => [
@@ -94,8 +106,12 @@ function safeAccounts(deployedChains: number[], threshold = 2): AccountsMap {
     ),
     fetchedAt: 0,
   };
-  return new Map([[SAFE.toLowerCase(), safe]]);
 }
+
+const mapOf = (...accounts: WalletAccount[]): AccountsMap =>
+  new Map(accounts.map((account) => [account.address.toLowerCase(), account]));
+
+const safeAccounts = (deployedChains: number[]): AccountsMap => mapOf(safeAccount(SAFE, deployedChains));
 
 const erc20 = (
   token: Address,
@@ -119,14 +135,12 @@ beforeEach(() => {
     legs: [],
   }));
   // clearAllMocks doesn't reset implementations — re-establish the default
-  // (Safe has code everywhere, everything else is an EOA) so per-test
+  // (contract wallets have code everywhere, everything else is an EOA) so per-test
   // overrides can't leak forward.
   vi.mocked(getPublicClient).mockImplementation(
     () =>
       ({
-        getCode: vi.fn(({ address }: { address: string }) =>
-          Promise.resolve(address.toLowerCase() === SAFE.toLowerCase() ? "0x608060" : "0x"),
-        ),
+        getCode: vi.fn(({ address }: { address: string }) => Promise.resolve(hasCode(address) ? "0x608060" : "0x")),
       }) as never,
   );
 });
@@ -287,10 +301,10 @@ describe("planConsolidation with a Safe source", () => {
 
     await expect(
       planConsolidation(sourceTokens, destinationToken, [WALLET, OWNER, SAFE], undefined, safeAccounts([10])),
-    ).rejects.toThrow(/None of your Safes is deployed on Base/);
+    ).rejects.toThrow(new RegExp(`Safe ${SAFE} isn't on Base`));
   });
 
-  test("rejects plans mixing Safe-held and EOA-held sources", async () => {
+  test("a Safe and an account together are still refused", async () => {
     const sourceTokens = [
       erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE, "USDC"),
       erc20(USDC_OPTIMISM, 5_000_000n, 10, WALLET, "USDC"),
@@ -299,7 +313,7 @@ describe("planConsolidation with a Safe source", () => {
 
     await expect(
       planConsolidation(sourceTokens, destinationToken, [WALLET, OWNER, SAFE], undefined, safeAccounts([10, 1])),
-    ).rejects.toThrow(/separate runs.*Addresses and Safes tabs/s);
+    ).rejects.toThrow(/A Safe and your wallets can't be used in the same run/);
   });
 
   test("Railgun destinations work with Safe-held sources: the SAFE shields (no EOA custody)", async () => {
@@ -396,6 +410,31 @@ describe("separate executor when the owner lacks gas", () => {
     expect(steps.filter((s) => s.type === "gas-topup")).toHaveLength(0);
   });
 
+  test("a Safe run can still have its fees paid by another connected account, never by a smart wallet", async () => {
+    const smart: SmartAccount = {
+      kind: "smart",
+      address: SMART,
+      deployments: { 10: { chainId: 10, atomic: "supported" } },
+      fetchedAt: 0,
+    };
+    // The smart wallet has the most, but only plain accounts submit for a Safe.
+    mockBalances({
+      [`10:${SMART.toLowerCase()}`]: 50n * 10n ** 18n,
+      [`10:${EXECUTOR2.toLowerCase()}`]: 1n * 10n ** 18n,
+    });
+
+    const steps = await planConsolidation(
+      [erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE, "USDC")],
+      USDC_DEST,
+      [SMART, OWNER, EXECUTOR2, SAFE],
+      undefined,
+      mapOf(safeAccount(SAFE, [10]), smart),
+    );
+
+    expect(steps.map((s) => s.type)).toEqual(["transfer"]);
+    expect(steps[0].execution).toMatchObject({ via: "safe", safeAddress: SAFE, executorAddress: EXECUTOR2 });
+  });
+
   test("a funded owner keeps executing itself — no stamp, no top-up", async () => {
     const sourceTokens = [erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE, "USDC")];
     mockBalances({
@@ -448,6 +487,36 @@ describe("separate executor when the owner lacks gas", () => {
     expect(transfer?.execution?.via === "safe" && transfer.execution.executorAddress).toBeUndefined();
   });
 
+  test("the owner of a receiving Safe doesn't pay for gas while it isn't connected", async () => {
+    // The owner has the most, so it would be picked first.
+    mockBalances({
+      [`10:${OWNER.toLowerCase()}`]: 50n * 10n ** 18n,
+      [`137:${WALLET.toLowerCase()}`]: 10n * 10n ** 18n,
+    });
+    vi.mocked(getGasRefuelQuote).mockResolvedValue({
+      provider: "delora",
+      fromChainId: 137,
+      toChainId: 10,
+      depositWei: 5_500_000_000_000_000n,
+      expectedWei: 2_000_000_000_000_000n,
+      minDeliveredWei: 2_000_000_000_000_000n,
+      tx: { to: EXECUTOR2, data: "0x" as `0x${string}`, value: 5_500_000_000_000_000n },
+    });
+    const payer = async (connected: Address[]) => {
+      const [topUp] = await planConsolidation(
+        [erc20(USDC_OPTIMISM, 5_000_000n, 10, WALLET, "USDC")],
+        { ...USDC_DEST, walletAddress: SAFE },
+        connected,
+        undefined,
+        safeAccounts([10]),
+      );
+      expect(topUp.type).toBe("gas-topup");
+      return topUp.inputTokens[0].walletAddress;
+    };
+    expect(await payer([WALLET, SAFE])).toBe(WALLET);
+    expect(await payer([WALLET, OWNER, SAFE])).toBe(OWNER);
+  });
+
   test("full pipeline: stamps only the chains where the owner is broke", async () => {
     const sourceTokens = [erc20(TOKEN_A, 10n ** 18n, 10, SAFE, "AAA")];
     const destinationToken = { token: USDC_ADDRESS, chainId: 1, walletAddress: WALLET, symbol: "USDC", decimals: 6 };
@@ -490,65 +559,338 @@ describe("separate executor when the owner lacks gas", () => {
   });
 });
 
-describe("planConsolidation with a Safe destination", () => {
-  test("a controlled Safe destination is its own intermediate: bridge mints into it, final swap is a Safe tx", async () => {
-    const sourceTokens = [erc20(USDC_OPTIMISM, 5_000_000n, 10, WALLET, "USDC")];
-    const destinationToken = {
-      token: WBTC_ADDRESS,
-      chainId: 1,
-      walletAddress: SAFE,
-      symbol: "WBTC",
-      decimals: 8,
-    };
+/** Every swap brings `amount` of what was asked for, to the wallet it was asked for. */
+const quoteOf = (amount: bigint) =>
+  vi.mocked(getSwapQuote).mockImplementation(async (_inputs, output) => ({ ...(output as TokenAmount), amount }));
 
-    vi.mocked(getSwapQuote).mockResolvedValue({
-      token: WBTC_ADDRESS,
-      amount: 100000n,
-      chainId: 1,
-      walletAddress: SAFE,
-      symbol: "WBTC",
-      decimals: 8,
-    });
+const on = (chainId: number, walletAddress: Address, token = USDC_ADDRESS, symbol = "USDC", decimals = 6) => ({
+  token,
+  chainId,
+  walletAddress,
+  symbol,
+  decimals,
+});
+
+describe("planConsolidation from accounts to a Safe", () => {
+  beforeEach(() => {
     vi.mocked(getBridgeFee).mockResolvedValue(0n);
+    quoteOf(100_000n);
+  });
 
-    const steps = await planConsolidation(
-      sourceTokens,
-      destinationToken,
+  const bridgedAndSwapped = () =>
+    planConsolidation(
+      [erc20(USDC_OPTIMISM, 5_000_000n, 10, WALLET, "USDC")],
+      on(1, SAFE, WBTC_ADDRESS, "WBTC", 8),
       [WALLET, OWNER, SAFE],
       undefined,
       safeAccounts([1]),
     );
 
-    const claim = steps.find((s) => s.type === "claim");
-    expect(claim?.outputToken.walletAddress).toBe(SAFE);
-    expect(claim?.execution).toBeUndefined();
+  test("accounts to a Safe: no step is signed by the Safe", async () => {
+    const steps = await bridgedAndSwapped();
 
-    const finalSwap = steps.find((s) => s.type === "swap" && s.chainId === 1);
-    expect(finalSwap?.inputTokens[0].walletAddress).toBe(SAFE);
-    expect(finalSwap?.execution?.via).toBe("safe");
-
-    // No trailing transfer: the Safe destination holds the result directly.
-    expect(steps.filter((s) => s.type === "transfer")).toHaveLength(0);
+    expect(steps.map((s) => s.type)).toEqual(["bridge", "attestation", "claim", "swap", "transfer"]);
+    for (const step of steps) {
+      expect(step.execution).toBeUndefined();
+      for (const input of step.inputTokens) expect(input.walletAddress).toBe(WALLET);
+    }
+    // Nothing reaches the Safe before the last step.
+    for (const step of steps.slice(0, -1)) expect(step.outputToken.walletAddress).toBe(WALLET);
   });
 
-  test("rejects a Gnosis route whose mainnet hub would be a Safe not controlled there", async () => {
-    const sourceTokens = [erc20(USDC_OPTIMISM, 50_000_000n, 10, WALLET, "USDC")];
-    const destinationToken = {
-      token: USDC_ADDRESS,
-      chainId: 100,
-      walletAddress: SAFE,
-      symbol: "USDC",
-      decimals: 6,
-    };
+  test("accounts to a Safe: the last step pays the Safe the full amount", async () => {
+    const swapped = (await bridgedAndSwapped()).at(-1);
+    expect(swapped).toMatchObject({ type: "transfer", chainId: 1 });
+    expect(swapped?.outputToken).toMatchObject({ token: WBTC_ADDRESS, amount: 100_000n, walletAddress: SAFE });
 
+    // Two accounts that already hold the token there: one gathers, and the Safe is paid once.
+    const steps = await planConsolidation(
+      [erc20(USDC_ADDRESS, 3_000_000n, 1, WALLET, "USDC"), erc20(USDC_ADDRESS, 2_000_000n, 1, EXECUTOR2, "USDC")],
+      on(1, SAFE),
+      [WALLET, EXECUTOR2, OWNER, SAFE],
+      undefined,
+      safeAccounts([1]),
+    );
+    expect(steps.filter((s) => s.outputToken.walletAddress === SAFE)).toEqual([steps.at(-1)]);
+    expect(steps.at(-1)?.outputToken).toMatchObject({ amount: 5_000_000n, walletAddress: SAFE });
+    expect(steps.some((s) => s.execution)).toBe(false);
+  });
+
+  test("accounts to a Safe on a network where it isn't deployed is refused", async () => {
+    for (const connected of [
+      [WALLET, SAFE],
+      [WALLET], // also when the caller leaves the Safe out
+    ]) {
+      await expect(
+        planConsolidation(
+          [erc20(USDC_OPTIMISM, 5_000_000n, 10, WALLET, "USDC")],
+          on(1, SAFE),
+          connected,
+          undefined,
+          safeAccounts([10]),
+        ),
+      ).rejects.toThrow(/SafeNotDeployedError.*Ethereum/);
+    }
+  });
+
+  test("a payment from accounts to a Safe of one's own is refused where that Safe isn't", async () => {
+    const pay = (chains: number[]) =>
+      planConsolidation(
+        [erc20(USDC_ADDRESS, 5_000_000n, 1, WALLET, "USDC")],
+        on(1, WALLET),
+        [WALLET, SAFE],
+        undefined,
+        safeAccounts(chains),
+        undefined,
+        undefined,
+        { recipient: SAFE, amount: 4_000_000n },
+      );
+    await expect(pay([10])).rejects.toThrow(/SafeNotDeployedError.*Ethereum/);
+    const steps = await pay([1]);
+    expect(steps).toHaveLength(1);
+    expect(steps[0].execution).toBeUndefined();
+    // Known as deployed, but there is no code anymore.
+    vi.mocked(getPublicClient).mockImplementation(() => ({ getCode: vi.fn().mockResolvedValue("0x") }) as never);
+    await expect(pay([1])).rejects.toThrow(/SafeNotDeployedError.*no contract code/);
+  });
+
+  test("a Safe on Gnosis only can receive: the account does the mainnet hop", async () => {
+    const steps = await planConsolidation(
+      [erc20(USDC_OPTIMISM, 50_000_000n, 10, WALLET, "USDC")],
+      on(100, SAFE, TOKEN_B, "BBB", 18),
+      [WALLET, OWNER, SAFE],
+      undefined,
+      safeAccounts([100]),
+    );
+
+    expect(steps.some((s) => s.type === "gnosis-bridge")).toBe(true);
+    expect(steps.some((s) => s.execution)).toBe(false);
+    expect(steps.filter((s) => s.outputToken.walletAddress === SAFE)).toEqual([steps.at(-1)]);
+  });
+});
+
+describe("one Safe per run", () => {
+  beforeEach(() => {
+    vi.mocked(getBridgeFee).mockResolvedValue(0n);
+    quoteOf(100_000n);
+  });
+  const CONNECTED = [WALLET, OWNER, SAFE, SAFE_B];
+
+  test("sources from two Safes are refused", async () => {
     await expect(
       planConsolidation(
-        sourceTokens,
-        destinationToken,
-        [WALLET, OWNER, SAFE],
+        [erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE, "USDC"), erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE_B, "USDC")],
+        on(1, WALLET),
+        CONNECTED,
         undefined,
-        safeAccounts([100]), // controlled on Gnosis only, not on mainnet
+        mapOf(safeAccount(SAFE, [1, 10]), safeAccount(SAFE_B, [1, 10])),
       ),
-    ).rejects.toThrow(/mainnet hop.*isn't\s+deployed|PlanningError: This route needs an Ethereum mainnet hop/s);
+    ).rejects.toThrow(/one Safe at a time/i);
+  });
+
+  test("Safe A to Safe B: A does all the work, B only receives", async () => {
+    const steps = await planConsolidation(
+      [
+        erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE, "USDC"),
+        erc20(TOKEN_A, 10n ** 18n, 10, SAFE, "AAA"),
+        erc20(WBTC_ADDRESS, 7n, 1, SAFE, "WBTC"),
+      ],
+      on(1, SAFE_B, WBTC_ADDRESS, "WBTC", 8),
+      CONNECTED,
+      undefined,
+      mapOf(safeAccount(SAFE, [1, 10]), safeAccount(SAFE_B, [1, 10])),
+    );
+
+    const signed = steps.filter((s) => s.execution);
+    expect(signed.map((s) => s.type)).toEqual(["swap", "bridge", "swap", "transfer"]);
+    for (const step of signed) expect(step.execution).toMatchObject({ via: "safe", safeAddress: SAFE });
+    for (const step of steps) {
+      for (const input of step.inputTokens) expect(input.walletAddress).toBe(SAFE);
+    }
+    const toB = steps.filter((s) => s.outputToken.walletAddress !== SAFE);
+    expect(toB.map((s) => [s.type, s.outputToken.walletAddress])).toEqual([
+      ["swap", SAFE_B],
+      ["transfer", SAFE_B],
+    ]);
+  });
+
+  test("the Safe is written as in its tokens, so what arrives joins what is there in one swap", async () => {
+    const steps = await planConsolidation(
+      [erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE, "USDC"), erc20(USDC_ADDRESS, 1_000_000n, 1, SAFE, "USDC")],
+      on(1, WALLET, WBTC_ADDRESS, "WBTC", 8),
+      CONNECTED,
+      undefined,
+      mapOf(safeAccount(SAFE.toLowerCase() as Address, [1, 10])),
+    );
+    expect(steps.filter((s) => s.type === "swap")).toHaveLength(1);
+  });
+
+  test("Safe A to a network where only B exists is refused and says A isn't on that network", async () => {
+    await expect(
+      planConsolidation(
+        [erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE, "USDC")],
+        on(1, SAFE_B),
+        CONNECTED,
+        undefined,
+        mapOf(safeAccount(SAFE, [10]), safeAccount(SAFE_B, [1, 10])),
+      ),
+    ).rejects.toThrow(new RegExp(`PlanningError: Safe ${SAFE} isn't on Ethereum`));
+  });
+
+  test("the Safe's code on the destination network is read again before money is sent there", async () => {
+    vi.mocked(getPublicClient).mockImplementation(
+      (chainId) =>
+        ({
+          getCode: vi.fn(({ address }: { address: string }) =>
+            Promise.resolve(hasCode(address) && chainId !== 1 ? "0x608060" : "0x"),
+          ),
+        }) as never,
+    );
+    await expect(
+      planConsolidation(
+        [erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE, "USDC")],
+        on(1, WALLET),
+        CONNECTED,
+        undefined,
+        safeAccounts([1, 10]),
+      ),
+    ).rejects.toThrow(/SafeNotDeployedError.*no contract code on Ethereum/);
+  });
+
+  test("a token of a Safe on a network it doesn't control is refused", async () => {
+    const safe = safeAccount(SAFE, [1, 10]);
+    safe.deployments[10].controlled = false;
+    for (const destination of [on(1, SAFE), on(1, WALLET), on(10, WALLET, USDC_OPTIMISM)]) {
+      await expect(
+        planConsolidation(
+          [erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE, "USDC")],
+          destination,
+          CONNECTED,
+          undefined,
+          mapOf(safe),
+        ),
+      ).rejects.toThrow(/SafeNotDeployedError/);
+    }
+  });
+
+  test("a Gnosis route from a Safe that isn't on mainnet is refused", async () => {
+    await expect(
+      planConsolidation(
+        [erc20(USDC_OPTIMISM, 50_000_000n, 10, SAFE, "USDC")],
+        on(100, WALLET),
+        CONNECTED,
+        undefined,
+        safeAccounts([10, 100]),
+      ),
+    ).rejects.toThrow(/mainnet hop.*isn't\s+deployed/s);
+  });
+
+  test("a swap that would bring a Safe's money to another wallet on the way is refused", async () => {
+    vi.mocked(getSwapQuote).mockImplementation(async (_inputs, output) => ({
+      ...(output as TokenAmount),
+      amount: 100_000n,
+      walletAddress: OWNER,
+    }));
+    await expect(
+      planConsolidation(
+        [erc20(TOKEN_A, 10n ** 18n, 10, SAFE, "AAA")],
+        on(1, WALLET),
+        CONNECTED,
+        undefined,
+        safeAccounts([1, 10]),
+      ),
+    ).rejects.toThrow(new RegExp(`money from Safe ${SAFE} can't go through another wallet`));
+  });
+});
+
+describe("a payment from a Safe", () => {
+  const ETH = 10n ** 18n;
+  const RECIPIENT = "0x9e2100000000000000000000000000000000b7d4" as Address;
+  const accounts = mapOf(safeAccount(SAFE, [1, 10]), safeAccount(SAFE_B, [1, 10]));
+  const pay = (sources: TokenAmount[], holding: ReturnType<typeof on>, amount: bigint, recipient = RECIPIENT) =>
+    planConsolidation(sources, holding, [WALLET, OWNER, SAFE, SAFE_B], undefined, accounts, undefined, undefined, {
+      recipient,
+      amount,
+    });
+
+  beforeEach(() => {
+    vi.mocked(getBridgeFee).mockResolvedValue(0n);
+    quoteOf(3_000_000n);
+  });
+
+  test("a payment from a Safe gathers in that Safe and pays last, in its own batch", async () => {
+    const steps = await pay(
+      [
+        erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE, "USDC"),
+        erc20(TOKEN_A, ETH, 1, SAFE, "AAA"),
+        erc20(USDC_ADDRESS, 1_000_000n, 1, SAFE, "USDC"),
+      ],
+      on(1, SAFE),
+      8_500_000n,
+    );
+
+    expect(steps.map((s) => s.type)).toEqual(["bridge", "attestation", "claim", "swap", "transfer"]);
+    const payment = steps[4];
+    expect(payment).toMatchObject({ exactAmount: 8_500_000n, execution: { via: "safe", safeAddress: SAFE } });
+    expect(payment.outputToken).toMatchObject({ amount: 8_500_000n, walletAddress: RECIPIENT });
+    for (const step of steps) for (const input of step.inputTokens) expect(input.walletAddress).toBe(SAFE);
+    for (const step of steps.slice(0, -1)) {
+      expect(step.outputToken.walletAddress).toBe(SAFE);
+      expect(step.execution?.batchId).not.toBe(payment.execution?.batchId);
+    }
+  });
+
+  test("a Safe pays its whole ETH balance: its owner pays the fee", async () => {
+    vi.mocked(getNativeBalance).mockImplementation(async (_chain, wallet) => (wallet === SAFE ? ETH : 10n * ETH));
+    const eth = on(1, SAFE, zeroAddress, "ETH", 18);
+    const steps = await pay([erc20(zeroAddress, ETH, 1, SAFE, "ETH")], eth, ETH);
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toMatchObject({ exactAmount: ETH, execution: { via: "safe", safeAddress: SAFE } });
+
+    // Short by the amount alone, never by a fee.
+    await expect(pay([erc20(zeroAddress, ETH, 1, SAFE, "ETH")], eth, ETH + 5n)).rejects.toMatchObject({ missing: 5n });
+    vi.mocked(getNativeBalance)
+      .mockReset()
+      .mockResolvedValue(10n * ETH);
+  });
+
+  test("a top-up from that same Safe plans, as the run page asks for it", async () => {
+    const payment = (await pay([erc20(USDC_ADDRESS, 5_000_000n, 1, SAFE, "USDC")], on(1, SAFE), 4_000_000n))[0];
+    const paused: ConsolidationState = {
+      id: "run-1",
+      kind: "payment",
+      plan: [payment],
+      currentStepIndex: 0,
+      status: "paused",
+      results: {},
+      sourceTokens: payment.inputTokens,
+      destinationToken: on(1, SAFE),
+      accounts: toAccountsRecord(accounts),
+      payment: { recipient: RECIPIENT, amount: 4_000_000n },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    // Only the owner is connected: a Safe never is.
+    const steps = await planTopUp(paused, erc20(TOKEN_A, ETH, 10, SAFE, "AAA"), [OWNER]);
+
+    expect(steps.map((s) => s.type)).toEqual(["swap", "bridge", "attestation", "claim"]);
+    for (const step of steps) {
+      for (const input of step.inputTokens) expect(input.walletAddress).toBe(SAFE);
+      expect(step.outputToken.walletAddress).toBe(SAFE);
+      if (step.execution) expect(step.execution).toMatchObject({ via: "safe", safeAddress: SAFE });
+    }
+  });
+
+  test("it is refused when it would gather anywhere else, or use other money", async () => {
+    const inA = erc20(USDC_ADDRESS, 5_000_000n, 1, SAFE, "USDC");
+    const inB = { ...inA, walletAddress: SAFE_B };
+    const inWallet = { ...inA, walletAddress: WALLET };
+    await expect(pay([inA], on(1, WALLET), 1_000_000n)).rejects.toThrow(/PlanningError.*gather/);
+    await expect(pay([inA], on(1, SAFE_B), 1_000_000n)).rejects.toThrow(/PlanningError.*gather/);
+    await expect(pay([inWallet], on(1, SAFE), 1_000_000n)).rejects.toThrow(/PlanningError.*gather/);
+    await expect(pay([inA, inB], on(1, SAFE), 1_000_000n)).rejects.toThrow(/one Safe at a time/i);
+    await expect(pay([inA, inWallet], on(1, SAFE), 1_000_000n)).rejects.toThrow(/same run/);
+    await expect(pay([inA], on(1, SAFE), 1_000_000n, SAFE)).rejects.toThrow(/Choose a different recipient/);
+    await expect(pay([inA], on(8453, SAFE), 1_000_000n)).rejects.toThrow(/Safe.*Base/);
   });
 });

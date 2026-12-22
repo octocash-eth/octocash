@@ -1,11 +1,15 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { stringify } from "superjson";
 import { consolidation, dai, finishedRuns, paidWithSkip, payment, toBase, usdt, WALLET_A } from "test/history-records";
+import { ANA, hash, inService, onChain, safePayment, waitingRun, YOU } from "test/safe-records";
 import { afterAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { getPendingSafeTxs, getSafeTx } from "~/lib/api/safe-transaction-service";
 import { forgetUnsavedConsolidations, getSnapshot } from "~/lib/consolidation-store";
 import { ACTIVE_RUN_KEY, acquireRunLock } from "~/lib/run-lock";
+import { readSafeInfo } from "~/lib/safe";
 import type { ConsolidationState } from "~/lib/types";
 import History, { meta } from "./route";
 
@@ -30,6 +34,11 @@ vi.mock("~/components/run/run-summary", async (importOriginal) => {
     },
   };
 });
+vi.mock("~/lib/api/safe-transaction-service", () => ({ getSafeTx: vi.fn(), getPendingSafeTxs: vi.fn() }));
+vi.mock("~/lib/safe", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/lib/safe")>()),
+  readSafeInfo: vi.fn(),
+}));
 vi.mock("~/hooks/use-token", () => ({ useToken: () => ({ data: undefined }) }));
 vi.mock("~/components/site", () => ({ SiteHeader: () => <header /> }));
 vi.mock("~/utils/meta", () => ({
@@ -51,10 +60,13 @@ function setViewport(kind: "desktop" | "mobile") {
   });
 }
 
+let client = new QueryClient();
 const page = () => (
-  <MemoryRouter>
-    <History />
-  </MemoryRouter>
+  <QueryClientProvider client={client}>
+    <MemoryRouter>
+      <History />
+    </MemoryRouter>
+  </QueryClientProvider>
 );
 function show(...records: ConsolidationState[]) {
   localStorage.setItem(KEY, stringify(Object.fromEntries(records.map((record) => [record.id, record]))));
@@ -76,6 +88,7 @@ async function askToClear(user: ReturnType<typeof userEvent.setup>) {
 
 beforeEach(() => {
   localStorage.clear();
+  client = new QueryClient();
   forgetUnsavedConsolidations();
   active.run = null;
   setViewport("desktop");
@@ -565,5 +578,48 @@ describe("search and filters", () => {
       window.dispatchEvent(new StorageEvent("storage", { key: KEY }));
     });
     expect(cards()).toHaveLength(2);
+  });
+});
+
+describe("runs that wait in a Safe", () => {
+  const signed = (...hashes: string[]) =>
+    vi
+      .mocked(getSafeTx)
+      .mockImplementation(async (_, txHash) => inService(hashes.includes(txHash) ? [YOU, ANA] : [YOU]));
+  beforeEach(() => {
+    vi.mocked(readSafeInfo).mockReset().mockResolvedValue(onChain());
+    vi.mocked(getPendingSafeTxs).mockReset().mockResolvedValue([]);
+    vi.mocked(getSafeTx).mockReset();
+  });
+
+  test("looked up, shown under Needs attention, and found by their status", async () => {
+    signed(hash(70));
+    const { user } = show(
+      { ...waitingRun(), id: "ready" },
+      { ...safePayment({ safeTxHash: hash(80) }), id: "waiting" },
+      consolidation(),
+    );
+    const attention = screen.getByRole("region", { name: "Needs attention" });
+    expect(within(attention).getAllByText("Waiting for signatures")).toHaveLength(2);
+    expect(await within(attention).findByText("Ready to continue")).toBeInTheDocument();
+    expect(within(attention).getAllByText("Waiting for signatures")).toHaveLength(1);
+    expect(within(attention).getByRole("link", { name: "Continue" })).toHaveAttribute("href", "/run?id=ready");
+    expect(getSafeTx).toHaveBeenCalledTimes(2);
+
+    await user.type(search(), "ready to continue");
+    expect(cards()).toHaveLength(1);
+    await user.clear(search());
+    await user.click(screen.getByRole("button", { name: "Status" }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: "Waiting for signatures" }));
+    await user.keyboard("{Escape}");
+    expect(cards()).toHaveLength(1);
+  });
+
+  test("nothing is asked for runs that don't wait, or that go on now", async () => {
+    active.run = { id: "running", kind: "consolidation" };
+    show(consolidation(), paused("paused"), { ...waitingRun({}, undefined, { status: "executing" }), id: "running" });
+    await act(async () => {});
+    expect(readSafeInfo).not.toHaveBeenCalled();
+    expect(getSafeTx).not.toHaveBeenCalled();
   });
 });

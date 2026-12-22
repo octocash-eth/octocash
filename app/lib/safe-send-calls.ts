@@ -1,20 +1,26 @@
 import type { Account, Address, Call, Chain, Hex, HttpTransport, WalletClient } from "viem";
 import { isAddressEqual } from "viem";
 import { accountFor, atomicOn, toAccountsMap } from "./accounts";
-import { getSafeTx, proposeSafeTx, type SafeServiceTx } from "./api/safe-transaction-service";
-import { abortableSleep } from "./cctp";
-import { RunNotSavedError, SendUncertainError } from "./errors";
+import { getPendingSafeTxs, getSafeTx, proposeSafeTx, type SafeServiceTx } from "./api/safe-transaction-service";
+import { simulateCallLogs } from "./delora";
+import { isUserRejection, RunNotSavedError, SendUncertainError } from "./errors";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 import {
   approvedHashSignature,
   buildSafeTx,
+  callsInSafeTx,
   encodeExecTransaction,
   hashSafeTx,
   isOwnerOf,
+  isValidAtAnyNumber,
+  mayBePosted,
   readSafeInfo,
   SafeConfirmationTimeoutError,
   type SafeExecution,
   SafeNotOwnerError,
+  type SafeOnChainInfo,
+  SafeQueueBlockedError,
+  SafeSignatureRefusedError,
   type SafeTxData,
   SafeTxSupersededError,
   signSafeTx,
@@ -30,19 +36,20 @@ import type {
   TransactionStep,
 } from "./types";
 
-/** How often the confirmation wait polls the Transaction Service. */
-const CONFIRMATION_POLL_INTERVAL_MS = 15_000;
-/**
- * In-step wait budget before pausing with a recoverable timeout (mirrors the
- * CCTP attestation window). Multi-day co-signer waits work through the pause:
- * the proposal record persists in the plan state, the signatures live in the
- * Safe queue, and retry/resume re-enters the wait with everything intact.
- */
-const CONFIRMATION_WAIT_TIMEOUT_MS = 20 * 60 * 1000;
+/** How long a Safe with one signer waits for the queue, which it can do without. */
+const QUEUE_CHECK_TIMEOUT_MS = 10_000;
 
-/** Progress signal for the "awaiting co-signers" UI. */
+/** The Safe refused the signatures (GS020 to GS026), which says nothing about the calls. */
+const SIGNATURES_REFUSED = /\bGS02\d\b/;
+/** The wallet's transaction was never sent, or it was mined and did nothing. */
+const isSurelyNothing = (error: unknown) =>
+  isUserRejection(error) || (error instanceof SendCallsError && /would revert|reverted/i.test(error.message));
+/** The calls inside failed, so the signatures were accepted. */
+const CALLS_FAILED = /\bGS013\b/;
+
+/** Progress of a Safe transaction while its step runs. */
 export interface SafeStepProgress {
-  phase: "signing" | "proposed" | "confirmations" | "executing";
+  phase: "signing" | "proposed" | "executing";
   confirmed: number;
   threshold: number;
   safeTxHash?: Hex;
@@ -67,7 +74,8 @@ export interface SafeStepHooks {
    * can no longer be met — the multisig executed hours after quoting), the
    * proposal is superseded by a freshly-quoted replacement at the same Safe
    * nonce. 1/1 Safes execute the replacement immediately; multisigs pause so
-   * co-signers can re-confirm.
+   * co-signers can re-confirm. Throws when the price fell too far, before
+   * anything is signed: the person first sees the new amount.
    */
   rebuildCalls?: () => Promise<Call[]>;
   /**
@@ -152,9 +160,9 @@ export const prepareStepSendCalls = (
 };
 
 /**
- * Goes on with the Safe proposal a step already has: waits for co-signers,
- * executes it, or settles it. Needs no calls, so nothing is quoted or simulated
- * unless the proposal went stale. Null when a new one has to be built.
+ * Goes on with the Safe proposal a step already has: executes or settles it, or
+ * pauses again while signatures are missing. Needs no calls, so nothing is quoted
+ * or simulated unless the proposal went stale. Null when a new one has to be built.
  */
 export async function resumeProposal(
   client: WalletClient<HttpTransport, Chain, Account>,
@@ -258,9 +266,80 @@ function isForeignApprovedHash(confirmation: { owner: Address; signature: Hex },
   );
 }
 
-async function readSafeNonce(chainId: number, safe: Address): Promise<number> {
-  const info = await readSafeInfo(chainId, safe);
-  return info.nonce;
+/** The signatures the Safe accepts now: one of a former owner makes it refuse all of them. */
+function ownerSignatures(record: SafeProposalRecord, info: SafeOnChainInfo): SafeProposalRecord["confirmations"] {
+  return record.confirmations.filter(({ owner }) => isOwnerOf(info, owner));
+}
+
+/** Saves signatures collected since the last save, for a stop before sending. Never saves a request that wasn't yet. */
+function keepSignatures(hooks: SafeStepHooks, record: SafeProposalRecord): void {
+  const saved = hooks.getProposal();
+  if (saved?.safeTxHash !== record.safeTxHash) return;
+  const isNew = record.confirmations.length > saved.confirmations.length || record.threshold !== saved.threshold;
+  if (isNew) hooks.persistProposal(record);
+}
+
+/** Whether the request's own calls fail when the Safe makes them now. False when that can't be tried. */
+async function callsFail({ chainId, safeAddress, tx }: SafeProposalRecord): Promise<boolean> {
+  try {
+    const calls = callsInSafeTx({ ...tx, value: BigInt(tx.value) });
+    return "revertReason" in (await simulateCallLogs(chainId, safeAddress, calls));
+  } catch (error) {
+    console.warn(`[safe] can't try the calls of Safe ${safeAddress}`, error);
+    return false;
+  }
+}
+
+/** Stops until more owners have signed, which can take days. The request and its signatures stay saved. */
+function pauseForSignatures(hooks: SafeStepHooks, record: SafeProposalRecord, confirmed: number): never {
+  if (hooks.getProposal()?.safeTxHash !== record.safeTxHash || !mayBePosted(record)) {
+    // The others can't have it, so there is nothing to wait for: a retry signs and posts it.
+    throw new Error(`ExternalAPIError: Safe ${record.safeAddress} needs more signatures now, nothing was sent`);
+  }
+  hooks.persistProposal({ ...record, status: "proposed" });
+  throw new SafeConfirmationTimeoutError(record.safeTxHash, confirmed, record.threshold);
+}
+
+/** The number for a new request: after everything that waits in the Safe. Throws when the queue can't be read. */
+export async function nextSafeNonce(chainId: number, safe: Address, onChainNonce: number): Promise<number> {
+  let pending: SafeServiceTx[];
+  try {
+    pending = await getPendingSafeTxs(chainId, safe, onChainNonce);
+  } catch (cause) {
+    throw new Error(`ExternalAPIError: Can't read what is waiting in Safe ${safe}`, { cause });
+  }
+  return pending.reduce((next, { nonce }) => Math.max(next, nonce + 1), onChainNonce);
+}
+
+/**
+ * Whether a Safe that needs one signature has another transaction waiting at
+ * this request's number; its own earlier versions don't count. When the queue
+ * can't be read it goes on, because sending doesn't need the service.
+ */
+async function isAnotherWaiting(record: SafeProposalRecord): Promise<boolean> {
+  if (record.threshold !== 1) return false;
+  const { chainId, safeAddress, safeNonce } = record;
+  const own = [record.safeTxHash, ...(record.replacedTxHashes ?? [])].map((hash) => hash.toLowerCase());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const noAnswer = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("no answer")), QUEUE_CHECK_TIMEOUT_MS);
+  });
+  try {
+    const pending = await Promise.race([getPendingSafeTxs(chainId, safeAddress, safeNonce), noAnswer]);
+    return pending.some((tx) => tx.nonce === safeNonce && !own.includes(tx.safeTxHash.toLowerCase()));
+  } catch (error) {
+    console.warn(`[safe] can't read what is waiting in Safe ${safeAddress}`, error);
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** With one signature needed: stops before asking for it when the request couldn't be sent now. */
+async function assertTurnBeforeSigning(record: SafeProposalRecord, onChainNonce: number): Promise<void> {
+  if (onChainNonce < record.safeNonce || (await isAnotherWaiting(record))) {
+    throw new SafeQueueBlockedError(record.chainId, record.safeAddress);
+  }
 }
 
 interface SafeSendContext {
@@ -283,17 +362,25 @@ interface SafeSendContext {
  *
  * RESUME  — a persisted non-terminal proposal reconciles against the service
  *           (executed elsewhere → done; nonce consumed → superseded) or
- *           re-enters AWAIT/EXEC with its stored signatures.
- * BUILD   — on-chain owners/threshold/nonce are the source of truth.
+ *           goes on to CHECK with its stored signatures.
+ * BUILD   — on-chain owners/threshold/nonce are the source of truth. A request
+ *           that replaces an earlier one keeps its number until the Safe used
+ *           it: at two numbers both could be executed, and pay twice. A new
+ *           one goes after what is waiting, or with one signature needed at
+ *           the on-chain number, unless another transaction waits there.
  * SIGN    — 1/1 with the owner submitting: approved-hash sentinel, no popup,
- *           no service round-trip. Otherwise: EIP-712 signTypedData from the
+ *           and no need for the service. Otherwise: EIP-712 signTypedData from the
  *           owner — required when a separate executor submits, since the
- *           sentinel only validates for msg.sender.
+ *           sentinel only validates for msg.sender, and when it replaces one
+ *           that can still be executed, since the sentinel fits every number.
  * PROPOSE — POST to the Transaction Service; the record persists BEFORE the
  *           POST so a tab close never loses a proposal co-signers can see.
- * AWAIT   — poll confirmations; executed-by-someone-else and nonce
- *           supersession are detected here; 20 min → recoverable pause.
- * EXEC    — optional revalidate (quote staleness), then execTransaction goes
+ * CHECK   — one look at the service for signatures, or an execution by someone
+ *           else. The chain decides whether they are enough: its owners and
+ *           threshold, not the service's. Too few → the run pauses, and the
+ *           person continues it later. Nothing waits inside the run.
+ * EXEC    — only when the fresh on-chain nonce is ours: higher means it was
+ *           used, lower that others go first. Then execTransaction goes
  *           out as ONE plain EOA call through the existing hardened
  *           send-calls machinery (nonce mgmt, fee bump, watchdog), sent from
  *           the plan-stamped executor (owner by default; execTransaction
@@ -328,15 +415,24 @@ async function sendCallsViaSafe(
     if (executed) return executed;
   }
 
-  const safeTx = buildSafeTx(context.calls, info.nonce, info.version);
+  if (existing?.outcome && info.nonce <= existing.safeNonce) {
+    // Its number is known to be used, so this node is behind.
+    throw new Error(`ExternalAPIError: The nonce of Safe ${safe} was out of date, nothing was sent`);
+  }
+
+  let safeNonce: number;
+  if (existing && info.nonce <= existing.safeNonce) safeNonce = existing.safeNonce;
+  else safeNonce = info.threshold === 1 ? info.nonce : await nextSafeNonce(chainId, safe, info.nonce);
+
+  const safeTx = buildSafeTx(context.calls, safeNonce, info.version);
   const safeTxHash = hashSafeTx(chainId, safe, safeTx);
   const record: SafeProposalRecord = {
     chainId,
     safeAddress: safe,
     stepIds: context.stepIds,
     safeTxHash,
-    safeNonce: info.nonce,
-    ...replacing(existing, info.nonce),
+    safeNonce,
+    ...replacing(existing, safeNonce),
     tx: { to: safeTx.to, value: safeTx.value.toString(), data: safeTx.data, operation: safeTx.operation },
     threshold: info.threshold,
     confirmations: [],
@@ -347,14 +443,15 @@ async function sendCallsViaSafe(
   };
 
   if (info.threshold === 1) {
-    if (isAddressEqual(submitter, owner)) {
+    if (canUseSentinel(existing, record, owner)) {
       // 1/1 fast path: msg.sender == owner validates the approved-hash
-      // sentinel, so no signature popup and no Transaction Service dependency.
+      // sentinel, so no signature popup.
       record.confirmations = [{ owner, signature: approvedHashSignature(owner) }];
       return executeSafeTx(context, record);
     }
-    // A separate executor submits, so the sentinel can't validate — one
-    // EIP-712 signature from the owner, still no service dependency.
+    // A separate executor submits, so the sentinel can't validate, or an
+    // earlier one can still be executed — one EIP-712 signature from the owner.
+    await assertTurnBeforeSigning(record, info.nonce);
     hooks.onProgress?.({ phase: "signing", confirmed: 0, threshold: info.threshold, chainId });
     record.confirmations = [{ owner, signature: await signSafeTx(client, chainId, safe, safeTx, owner) }];
     return executeSafeTx(context, record);
@@ -364,19 +461,56 @@ async function sendCallsViaSafe(
   hooks.onProgress?.({ phase: "signing", confirmed: 0, threshold: info.threshold, chainId });
   const signature = await signSafeTx(client, chainId, safe, safeTx, owner);
   record.confirmations = [{ owner, signature }];
-  await saveAndPropose(context, record);
+  const posted = await saveAndPropose(context, record);
   hooks.onProgress?.({ phase: "proposed", confirmed: 1, threshold: info.threshold, safeTxHash, chainId });
 
-  return awaitConfirmationsAndExecute(context, record);
+  return checkAndExecute(context, posted);
 }
 
-/** Keeps the hashes a new transaction replaces at the same Safe nonce: any one of them may win that nonce. */
+/**
+ * Keeps the hashes a new transaction replaces at the same Safe nonce, and whether they may be posted: any one of them
+ * may win that nonce.
+ */
 function replacing(
   earlier: SafeProposalRecord | undefined,
   safeNonce: number,
-): Pick<SafeProposalRecord, "replacedTxHashes"> {
-  if (earlier?.safeNonce !== safeNonce) return { replacedTxHashes: undefined };
-  return { replacedTxHashes: [...(earlier.replacedTxHashes ?? []), earlier.safeTxHash] };
+): Pick<SafeProposalRecord, "replacedTxHashes" | "posted"> {
+  if (earlier?.safeNonce !== safeNonce) return { replacedTxHashes: undefined, posted: false };
+  return {
+    replacedTxHashes: [...(earlier.replacedTxHashes ?? []), earlier.safeTxHash],
+    posted: mayBePosted(earlier),
+  };
+}
+
+/**
+ * What our wallet was asked to send before `tx` and can still go through. The hints say that something can: the new one
+ * then takes the same nonce of the wallet. Without them it starts at a nonce of its own.
+ */
+function sentBefore(context: SafeSendContext, tx: SafeProposalRecord["tx"]): SafeProposalRecord["sentBefore"] {
+  if (!context.retryHints) return { txs: [] };
+  const saved = context.hooks.getProposal();
+  if (!saved) return { txs: [], hasUnknown: true };
+  const isSame = (one: SafeProposalRecord["tx"], other: SafeProposalRecord["tx"]) =>
+    one.to === other.to && one.value === other.value && one.data === other.data && one.operation === other.operation;
+  const earlier = saved.sentBefore;
+  const txs = [...(earlier?.txs ?? []), saved.tx].filter(
+    (one, index, all) => !isSame(one, tx) && all.findIndex((other) => isSame(one, other)) === index,
+  );
+  return {
+    txs,
+    ...(!earlier || earlier.hasUnknown ? { hasUnknown: true as const } : {}),
+    ...(isValidAtAnyNumber(saved) ? { isAnyNumber: true as const } : {}),
+  };
+}
+
+/**
+ * Whether the owner who sends can leave out a real signature. The Safe then accepts the transaction at any number, so
+ * not when the one it replaces at this number can still be executed: both would go through, one after the other.
+ */
+function canUseSentinel(earlier: SafeProposalRecord | undefined, record: SafeProposalRecord, owner: Address): boolean {
+  if (!isAddressEqual(record.executor, owner)) return false;
+  if (earlier?.safeNonce !== record.safeNonce) return true;
+  return !mayBePosted(earlier) && isValidAtAnyNumber(earlier);
 }
 
 /**
@@ -394,14 +528,22 @@ function saveBeforeSending(hooks: SafeStepHooks, record: SafeProposalRecord): vo
 /**
  * Saves the proposal, then posts it: a co-signer may execute it from the moment
  * the service has it. One the service refuses is superseded, so a retry signs a
- * new one; after any other error a resume posts the same one again.
+ * new one; after any other error a resume posts the same one again. Returns
+ * the record marked as posted, to go on with: later saves keep the mark.
  */
-async function saveAndPropose(context: SafeSendContext, record: SafeProposalRecord): Promise<void> {
+async function saveAndPropose(context: SafeSendContext, unposted: SafeProposalRecord): Promise<SafeProposalRecord> {
   const { hooks, execution } = context;
+  const saved = hooks.getProposal();
+  if (context.retryHints && saved && isValidAtAnyNumber(saved)) {
+    // Ours is pending and valid at any number, so the others must not get one to execute besides it.
+    throw new SendUncertainError(`What was sent for Safe transaction ${saved.safeTxHash} can still land`);
+  }
+  // Before the post, since one that fails or times out may have arrived.
+  const record: SafeProposalRecord = { ...unposted, posted: true, status: "proposed" };
   const sender = execution.ownerAddress;
   const own = record.confirmations.find((confirmation) => isAddressEqual(confirmation.owner, sender));
   if (!own) throw new SafeNotOwnerError(sender, record.safeAddress, record.chainId);
-  saveBeforeSending(hooks, { ...record });
+  saveBeforeSending(hooks, record);
   try {
     await proposeSafeTx(record.chainId, record.safeAddress, {
       ...record.tx,
@@ -421,6 +563,37 @@ async function saveAndPropose(context: SafeSendContext, record: SafeProposalReco
     if (refused) hooks.persistProposal({ ...record, status: "superseded" });
     throw error;
   }
+  return record;
+}
+
+/**
+ * Posts a saved request that the service doesn't have, so the other owners
+ * can't see it. One made when a single signature was enough has no real one
+ * yet: that is asked for now, for the same transaction.
+ */
+async function postSaved(
+  context: SafeSendContext,
+  record: SafeProposalRecord,
+  info: SafeOnChainInfo | undefined,
+): Promise<SafeProposalRecord> {
+  const { client, chainId, execution, hooks } = context;
+  const { safeAddress: safe, ownerAddress: owner } = execution;
+  const isOwn = (confirmation: { owner: Address }) => isAddressEqual(confirmation.owner, owner);
+  const own = record.confirmations.find(isOwn);
+  if (own && own.signature.toLowerCase() !== approvedHashSignature(owner).toLowerCase()) {
+    return saveAndPropose(context, record);
+  }
+  if (!info) return record;
+  if (!isOwnerOf(info, owner)) throw new SafeNotOwnerError(owner, safe, chainId);
+  const others = record.confirmations.filter((confirmation) => !isOwn(confirmation));
+  await switchChain(client, chainId);
+  hooks.onProgress?.({ phase: "signing", confirmed: others.length, threshold: info.threshold, chainId });
+  const signature = await signSafeTx(client, chainId, safe, txFromRecord(record), owner);
+  return saveAndPropose(context, {
+    ...record,
+    threshold: info.threshold,
+    confirmations: [...others, { owner, signature }],
+  });
 }
 
 /**
@@ -449,16 +622,21 @@ async function settleIfExecuted(
 /**
  * As {@link settleIfExecuted}, but otherwise marks the proposal superseded and
  * throws. A superseded proposal is built again on retry, so when the chain
- * can't tell, the record stays as it is.
+ * can't tell, the record stays as it is. So it does when something we sent may
+ * still land at a later number; the retry settles that first.
  */
 async function settleUsedNonce(
   context: SafeSendContext,
   record: SafeProposalRecord,
   reason: string,
+  mayBeSent = context.retryHints !== undefined,
 ): Promise<[string, { address: Address; data: Hex; topics: Hex[] }[][]]> {
   const { hooks } = context;
   const executed = await settleIfExecuted(context, record);
   if (executed) return executed;
+  if (mayBeSent && isValidAtAnyNumber(record)) {
+    throw new SendUncertainError(`Safe transaction ${record.safeTxHash} lost its number, but can still land`);
+  }
   hooks.persistProposal({ ...record, status: "superseded" });
   throw new SafeTxSupersededError(record.safeTxHash, reason);
 }
@@ -466,8 +644,7 @@ async function settleUsedNonce(
 /**
  * Reconciles a persisted proposal against the service + chain. Returns the
  * final result when the transaction was already executed, null when the
- * record was superseded (caller rebuilds fresh), or continues into
- * AWAIT/EXEC.
+ * record was superseded (caller rebuilds fresh), or goes on to CHECK.
  */
 async function reconcileProposal(
   context: SafeSendContext,
@@ -489,15 +666,9 @@ async function reconcileProposal(
     return settleExecutedElsewhere(context, record, service);
   }
 
-  let onChainNonce: number;
-  try {
-    onChainNonce = await readSafeNonce(chainId, execution.safeAddress);
-  } catch {
-    // Can't read the chain — keep waiting on the existing record; the next
-    // poll (or resume) probes again.
-    onChainNonce = record.safeNonce;
-  }
-  if (onChainNonce > record.safeNonce) {
+  // Without an answer nothing is replaced here, and nothing is sent: EXEC needs one.
+  const info = await readSafeInfo(chainId, execution.safeAddress).catch(() => undefined);
+  if (info && info.nonce > record.safeNonce) {
     // Either ours was executed and the service doesn't know yet, or an
     // on-chain rejection or a competing queued transaction won the slot.
     return settleUsedNonce(context, record, "its Safe nonce was consumed by another transaction");
@@ -512,13 +683,11 @@ async function reconcileProposal(
     return null;
   }
 
-  // Saved but never posted (the tab closed or the POST failed): co-signers can't see it yet.
-  const signedByOwner = usable.some((confirmation) => isAddressEqual(confirmation.owner, execution.ownerAddress));
-  if (unknownToService && record.status === "proposed" && usable.length < record.threshold && signedByOwner) {
-    await saveAndPropose(context, record);
-  }
-
-  return awaitConfirmationsAndExecute(context, { ...record, confirmations: usable, executor: submitter });
+  // Saved but never posted (the tab closed, the POST failed, or one signature was enough then).
+  const current: SafeProposalRecord = { ...record, confirmations: usable, executor: submitter };
+  const isEnough = info ? ownerSignatures(current, info).length >= info.threshold : usable.length >= record.threshold;
+  if (unknownToService && !isEnough) return checkAndExecute(context, await postSaved(context, current, info));
+  return checkAndExecute(context, current, service);
 }
 
 /** Fetches the receipt of a proposal someone else executed and settles from it. */
@@ -536,9 +705,18 @@ async function settleExecutedElsewhere(
     });
   }
   if (!executedHash) {
-    // Executed per the service but no hash yet (indexing lag) — treat as
-    // still pending; the AWAIT loop will pick it up.
-    return awaitConfirmationsAndExecute(context, record);
+    // The service is still indexing it, so the chain may already show it.
+    if (hooks.findExecution) {
+      try {
+        return await settleUsedNonce(context, record, "its Safe nonce was used by another transaction");
+      } catch (error) {
+        if (error instanceof SafeTxSupersededError) throw error;
+        console.warn(`[safe] can't read yet how Safe transaction ${record.safeTxHash} was executed`, error);
+      }
+    }
+    // Continue settles it later. Sending it now could only fail.
+    keepSignatures(hooks, { ...record, confirmations: mergeConfirmations(record.confirmations, service) });
+    throw new Error(`ExternalAPIError: Can't read yet how Safe transaction ${record.safeTxHash} was executed`);
   }
   const receipt = await retryOnRateLimit(() => getPublicClient(chainId).getTransactionReceipt({ hash: executedHash }));
   if (receipt.status !== "success") {
@@ -552,80 +730,63 @@ async function settleExecutedElsewhere(
   return [executedHash, [logs]];
 }
 
-/** AWAIT: poll the service until threshold is met, then EXEC. */
-async function awaitConfirmationsAndExecute(
+/** CHECK: adds the signatures the service has (`seen`, when it was just read), then EXEC, which needs enough of them. */
+async function checkAndExecute(
   context: SafeSendContext,
   record: SafeProposalRecord,
+  seen?: SafeServiceTx | null,
 ): Promise<[string, { address: Address; data: Hex; topics: Hex[] }[][]]> {
-  const { chainId, execution, hooks } = context;
-  let confirmations = record.confirmations;
-  let threshold = record.threshold;
-  const deadline = Date.now() + CONFIRMATION_WAIT_TIMEOUT_MS;
-
-  while (confirmations.length < threshold) {
-    let service: SafeServiceTx | null = null;
-    try {
-      service = await getSafeTx(chainId, record.safeTxHash);
-    } catch {
-      // Poll errors are swallowed (like the attestation poll) — keep waiting.
-    }
-
-    if (service?.isExecuted) {
-      return settleExecutedElsewhere(context, { ...record, confirmations }, service);
-    }
-    if (service?.confirmationsRequired) threshold = service.confirmationsRequired;
-
-    confirmations = mergeConfirmations(confirmations, service);
-    hooks.onProgress?.({
-      phase: "confirmations",
-      confirmed: confirmations.length,
-      threshold,
-      safeTxHash: record.safeTxHash,
-      chainId,
-    });
-    if (confirmations.length >= threshold) break;
-
-    try {
-      const onChainNonce = await readSafeNonce(chainId, execution.safeAddress);
-      if (onChainNonce > record.safeNonce) {
-        return await settleUsedNonce(
-          context,
-          { ...record, confirmations },
-          "a co-signer rejected or replaced it in the Safe",
-        );
-      }
-    } catch (error) {
-      if (error instanceof SafeTxSupersededError) throw error;
-      // Chain probe failed — keep waiting.
-    }
-
-    if (Date.now() >= deadline) {
-      hooks.persistProposal({ ...record, confirmations });
-      throw new SafeConfirmationTimeoutError(record.safeTxHash, confirmations.length, threshold);
-    }
-    await abortableSleep(CONFIRMATION_POLL_INTERVAL_MS);
-  }
-
-  return executeSafeTx(context, { ...record, confirmations, threshold });
+  // Without the service the signatures we have may be enough.
+  const service = seen ?? (await getSafeTx(context.chainId, record.safeTxHash).catch(() => null));
+  if (service?.isExecuted) return settleExecutedElsewhere(context, record, service);
+  return executeSafeTx(context, { ...record, confirmations: mergeConfirmations(record.confirmations, service) });
 }
 
-/** EXEC: submit execTransaction from the plan-stamped executor (owner by default). */
+/**
+ * EXEC: submit execTransaction from the plan-stamped executor (owner by default).
+ * One fresh read of the chain decides first whether that can be done now.
+ */
 async function executeSafeTx(
   context: SafeSendContext,
-  record: SafeProposalRecord,
+  unchecked: SafeProposalRecord,
 ): Promise<[string, { address: Address; data: Hex; topics: Hex[] }[][]]> {
   const { eoaSend, txId, chainId, execution, hooks } = context;
   const executor = execution.executorAddress ?? execution.ownerAddress;
 
+  const info = await readSafeInfo(chainId, execution.safeAddress).catch((cause) => {
+    const { confirmations, threshold } = unchecked;
+    if (confirmations.length < threshold) pauseForSignatures(hooks, unchecked, confirmations.length);
+    keepSignatures(hooks, unchecked);
+    throw new Error(`ExternalAPIError: Can't read Safe ${execution.safeAddress}, nothing was sent`, { cause });
+  });
+  const record: SafeProposalRecord = {
+    ...unchecked,
+    threshold: info.threshold,
+    sentBefore: sentBefore(context, unchecked.tx),
+  };
+  if (info.nonce > record.safeNonce) {
+    // Built from a node that was behind. Never saved and replacing nothing, so there is nothing to look for.
+    if (hooks.getProposal()?.safeTxHash !== record.safeTxHash && !record.replacedTxHashes?.length) {
+      throw new Error(`ExternalAPIError: The nonce of Safe ${execution.safeAddress} was out of date, nothing was sent`);
+    }
+    return settleUsedNonce(context, record, "its Safe nonce was used before our execution");
+  }
+  const signatures = ownerSignatures(record, info);
+  if (signatures.length < info.threshold) pauseForSignatures(hooks, record, signatures.length);
+  if (info.nonce < record.safeNonce || (await isAnotherWaiting(record))) {
+    keepSignatures(hooks, record);
+    throw new SafeQueueBlockedError(chainId, execution.safeAddress);
+  }
+
   const execCall: Call = {
     to: execution.safeAddress,
-    data: encodeExecTransaction(txFromRecord(record), record.confirmations),
+    data: encodeExecTransaction(txFromRecord(record), signatures),
   };
 
   saveBeforeSending(hooks, { ...record, status: "executing", executor });
   hooks.onProgress?.({
     phase: "executing",
-    confirmed: record.confirmations.length,
+    confirmed: signatures.length,
     threshold: record.threshold,
     safeTxHash: record.safeTxHash,
     chainId,
@@ -642,18 +803,39 @@ async function executeSafeTx(
     // slot, or this one landed after all. Otherwise, for quote-bearing steps,
     // the usual culprit is a stale `minOutputAmount` floor after a long
     // co-signer wait — refresh the proposal with fresh quotes at the same nonce.
+    let now: SafeOnChainInfo | undefined;
     try {
-      const onChainNonce = await readSafeNonce(chainId, execution.safeAddress);
-      if (onChainNonce > record.safeNonce) {
-        return await settleUsedNonce(context, record, "its Safe nonce advanced before our execution landed");
+      now = await readSafeInfo(chainId, execution.safeAddress);
+      if (now.nonce > record.safeNonce) {
+        const mayBeSent = context.retryHints !== undefined || !isSurelyNothing(error);
+        const reason = "its Safe nonce advanced before our execution landed";
+        return await settleUsedNonce(context, { ...record, executor }, reason, mayBeSent);
       }
     } catch (probeError) {
       if (probeError instanceof SafeTxSupersededError || probeError instanceof SendUncertainError) throw probeError;
     }
 
     const isEstimateRevert = error instanceof SendCallsError && /would revert/i.test(error.message);
-    if (isEstimateRevert && hooks.rebuildCalls && !context.isRefreshAttempt) {
-      return refreshProposal(context, record);
+    if (isEstimateRevert) {
+      // The owners, threshold or nonce we read were out of date. The request itself is fine, so it isn't replaced.
+      const valid = now ? ownerSignatures(record, now).length : 0;
+      if (now && valid < now.threshold) {
+        pauseForSignatures(hooks, { ...record, threshold: now.threshold }, valid);
+      }
+      if (now && now.nonce < record.safeNonce) throw new SafeQueueBlockedError(chainId, execution.safeAddress);
+      const kept = (why: string) =>
+        new Error(`ExternalAPIError: Safe ${execution.safeAddress} ${why}, nothing was sent`, { cause: error });
+      if (SIGNATURES_REFUSED.test(error.message)) {
+        // Without the request in Safe, there is nothing the owners can do there.
+        if (!mayBePosted(record)) throw kept("refused the signature");
+        throw new SafeSignatureRefusedError(record.safeTxHash, execution.safeAddress, { cause: error });
+      }
+      if (hooks.rebuildCalls && !context.isRefreshAttempt) {
+        // Only its own calls failing is a reason to ask everyone again.
+        const isStale = CALLS_FAILED.test(error.message) || (now !== undefined && (await callsFail(record)));
+        if (!isStale) throw kept("would revert for a reason we don't know");
+        return refreshProposal(context, record);
+      }
     }
     throw error;
   }
@@ -661,11 +843,13 @@ async function executeSafeTx(
 
 /**
  * Supersedes a proposal whose execTransaction would revert (stale quote
- * floor, invalidated signatures) with a freshly-built replacement at the same
- * Safe nonce — proposing at the same nonce IS the cancellation mechanism.
- * 1/1 Safes execute the replacement immediately (the step's pre-execution
- * quote refresh already got user consent for the new baseline); multisigs
- * persist the replacement and pause so co-signers re-confirm.
+ * floor) with a freshly-built replacement at the same Safe nonce, also when the
+ * node that answers is behind — proposing at the same nonce IS the cancellation
+ * mechanism.
+ * The rebuild checks the price first, and throws when it fell too far. The
+ * request then stays, and only the next retry replaces it.
+ * 1/1 Safes execute the replacement immediately; multisigs post it and pause
+ * so co-signers re-confirm.
  */
 async function refreshProposal(
   context: SafeSendContext,
@@ -683,13 +867,13 @@ async function refreshProposal(
     // Executed or replaced since: a rebuild would go out next to it, not instead of it.
     return settleUsedNonce(context, staleRecord, "its Safe nonce advanced before it could be refreshed");
   }
-  const safeTx = buildSafeTx(calls, info.nonce, info.version);
+  const { safeNonce } = staleRecord;
+  const safeTx = buildSafeTx(calls, safeNonce, info.version);
   const safeTxHash = hashSafeTx(chainId, safe, safeTx);
   const record: SafeProposalRecord = {
     ...staleRecord,
     safeTxHash,
-    safeNonce: info.nonce,
-    ...replacing(staleRecord, info.nonce),
+    ...replacing(staleRecord, safeNonce),
     tx: { to: safeTx.to, value: safeTx.value.toString(), data: safeTx.data, operation: safeTx.operation },
     threshold: info.threshold,
     executor: submitter,
@@ -699,19 +883,19 @@ async function refreshProposal(
   };
 
   if (info.threshold === 1) {
-    record.confirmations = isAddressEqual(submitter, owner)
-      ? [{ owner, signature: approvedHashSignature(owner) }]
-      : [{ owner, signature: await signSafeTx(client, chainId, safe, safeTx, owner) }];
+    if (canUseSentinel(staleRecord, record, owner)) {
+      record.confirmations = [{ owner, signature: approvedHashSignature(owner) }];
+    } else {
+      await assertTurnBeforeSigning(record, info.nonce);
+      record.confirmations = [{ owner, signature: await signSafeTx(client, chainId, safe, safeTx, owner) }];
+    }
     return executeSafeTx({ ...context, isRefreshAttempt: true }, record);
   }
 
   const signature = await signSafeTx(client, chainId, safe, safeTx, owner);
   record.confirmations = [{ owner, signature }];
-  await saveAndPropose(context, record);
-  throw new SafeTxSupersededError(
-    staleRecord.safeTxHash,
-    "it went stale while waiting for co-signers and was replaced with freshly-quoted calldata at the same nonce — co-signers must confirm the replacement; retry to continue waiting",
-  );
+  const posted = await saveAndPropose(context, { ...record, refreshed: true });
+  return pauseForSignatures(hooks, posted, 1);
 }
 
 /** True when `wallet` is a Safe in the plan's account snapshot. */

@@ -8,13 +8,15 @@ import {
   toBase,
   usdt,
 } from "test/history-records";
+import { neverPosted, safePayment, safeRun, waitingRun } from "test/safe-records";
 import { makeState, makeStep, makeToken, USDC_ETHEREUM, WALLET } from "test/test-helpers";
 import { type Address, zeroAddress as ZERO } from "viem";
 import { describe, expect, test, vi } from "vitest";
-import { STATUS_LABELS, toHistoryEntry } from "./history-entry";
+import { type HistoryStatus, STATUS_LABELS, toHistoryEntry } from "./history-entry";
 import { withPaid } from "./payment-topup";
 import { runOutcome } from "./run-outcome";
 import { priceKey } from "./run-record";
+import type { SafeWait } from "./safe-wait";
 import {
   type ConsolidationState,
   ERROR_CODES,
@@ -788,5 +790,74 @@ describe("damaged fields", () => {
       expect.stringContaining("another"),
     ]);
     warn.mockRestore();
+  });
+});
+
+describe("a run that waits in a Safe", () => {
+  const withWait = (wait: SafeWait, state = waitingRun()) =>
+    toHistoryEntry(state, { ...ctx(), waits: new Map([[state.id, wait]]) });
+
+  test.each<[SafeWait, HistoryStatus, string]>([
+    [{ kind: "checking" }, "waiting-signatures", "checking who has signed"],
+    [{ kind: "waiting", missing: 1, owners: [] }, "waiting-signatures", "waiting for 1 more signature"],
+    [{ kind: "not-owner" }, "waiting-signatures", "you can no longer sign for this Safe"],
+    [{ kind: "unreachable", signed: [] }, "waiting-signatures", "we can't check the signatures right now"],
+    [{ kind: "ready" }, "ready-to-continue", "enough owners have signed"],
+    [{ kind: "executed" }, "ready-to-continue", "this request was executed in the Safe"],
+    [{ kind: "ready", isRefused: true }, "paused", "the Safe didn't accept a signature"],
+    [{ kind: "blocked", by: "earlier" }, "paused", "waiting for an earlier transaction"],
+    [{ kind: "replaced" }, "paused", "this request was replaced in the Safe"],
+    [{ kind: "unsure" }, "paused", "we can't tell what happened to this request"],
+  ])("%o: %s", (wait, status, line) => {
+    expect(withWait(wait)).toMatchObject({
+      status,
+      needsAttention: true,
+      wait,
+      statusLine: `Swap of USDT on Base: ${line}.`,
+    });
+  });
+
+  test("the labels", () => {
+    expect(STATUS_LABELS["waiting-signatures"]).toBe("Waiting for signatures");
+    expect(STATUS_LABELS["ready-to-continue"]).toBe("Ready to continue");
+  });
+
+  test("until there is an answer it waits for signatures", () => {
+    expect(toHistoryEntry(waitingRun(), ctx())).toMatchObject({ status: "waiting-signatures" });
+  });
+
+  test("nothing in the Safe to wait for: paused, as before", () => {
+    const refused = waitingRun({ status: "superseded" }, ERROR_CODES.SAFE_SERVICE_ERROR);
+    expect(toHistoryEntry(refused, { ...ctx(), waits: new Map() })).toMatchObject({ status: "paused", wait: null });
+    const own = waitingRun(neverPosted(), ERROR_CODES.USER_REJECTED);
+    expect(toHistoryEntry(own, ctx())).toMatchObject({ status: "paused", wait: null });
+  });
+
+  test("while it runs, it runs", () => {
+    const state = waitingRun({}, undefined, { status: "executing" });
+    expect(toHistoryEntry(state, ctx({ running: true }))).toMatchObject({ status: "running", wait: null });
+  });
+
+  test("a payment", () => {
+    const state = safePayment();
+    expect(withWait({ kind: "ready" }, state)).toMatchObject({
+      status: "ready-to-continue",
+      statusLine: "Payment on Base: enough owners have signed.",
+    });
+  });
+
+  test("money that stayed is in your Safe, not in your wallet", () => {
+    const state = safeRun({ status: "partial" });
+    const plan = state.plan.map((step) => ({ ...step, status: "skipped" as const }));
+    const [first] = state.sourceTokens;
+    expect(toHistoryEntry({ ...state, plan, sourceTokens: [first] }, ctx())?.statusLine).toBe(
+      "900 USDT wasn't moved. It stayed in your Safe on Base.",
+    );
+    expect(toHistoryEntry({ ...state, plan }, ctx())?.statusLine).toMatch(/They stayed in your Safe\.$/);
+    const short = safePayment(null, ERROR_CODES.PAYMENT_SHORTFALL);
+    const [pay] = short.plan;
+    const inputTokens = [{ ...pay.inputTokens[0], amount: 3_000_000_000n }] as TransactionStep["inputTokens"];
+    const line = toHistoryEntry({ ...short, plan: [{ ...pay, inputTokens }] }, ctx())?.statusLine;
+    expect(line).toContain("your 3,000 USDC is in your Safe on Base.");
   });
 });

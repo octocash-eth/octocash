@@ -1,20 +1,25 @@
 import { Loader2 } from "lucide-react";
 import { type ReactNode, useState } from "react";
+import type { Hex } from "viem";
 import { ExecutionStatusAlert } from "~/components/transaction-plan/execution-status-alert";
 import { Button } from "~/components/ui/button";
+import { safeAppQueueUrl } from "~/data/safe-contracts";
 import type { LiveProgress } from "~/hooks/use-consolidation-execution";
 import { canReadRecords } from "~/lib/consolidation-store";
 import { getErrorMessage, RUNS_UNREADABLE } from "~/lib/errors";
 import { paymentStep } from "~/lib/payment";
 import { paymentMayBeOut } from "~/lib/payment-topup";
-import { moneyPlace, runOutcome, unsureAbout } from "~/lib/run-outcome";
+import { isReplacedInSafe, moneyPlace, runOutcome, unsureAbout } from "~/lib/run-outcome";
+import { holderWord } from "~/lib/run-scope";
 import { currentPhase, tokenText } from "~/lib/run-totals";
+import { lastTryText, type SafeWait, safeRequestOf } from "~/lib/safe-wait";
 import { getChainName } from "~/lib/tokens";
 import { type ConsolidationState, ERROR_CODES, type TransactionError } from "~/lib/types";
 import { formatAddress } from "~/lib/utils";
 import { RunAmounts } from "./run-amounts";
 import { InfoCard, Obstacles, RunLayout, withHistoryLink } from "./run-layout";
 import { type PaymentActions, paymentPauseOf, paymentPauseText, ShortChoices, UnsureChoices } from "./run-payment";
+import { CHECK_PAID_ELSEWHERE, RunSignatures, SafeLink, WaitPhase, waitInfo } from "./run-signatures";
 import { RunSteps } from "./run-steps";
 import { RunSummary } from "./run-summary";
 
@@ -91,7 +96,14 @@ function notSavedHere(mayBeSent: boolean): string {
   return mayBeSent ? message.replace(", so nothing was sent", "") : message;
 }
 
-function errorHere(error: TransactionError, mayBeSent: boolean): { title: string; message: ReactNode } {
+function errorHere(
+  error: TransactionError,
+  mayBeSent: boolean,
+  isShared = false,
+): { title: string; message: ReactNode } {
+  if (isShared && error.code === ERROR_CODES.SEND_UNCERTAIN) {
+    return { title: error.title, message: "A request may have gone to the other owners. Sign or reject it in Safe." };
+  }
   if (error.code === ERROR_CODES.RUN_NOT_SAVED) {
     return { title: error.title, message: withHistoryLink(notSavedHere(mayBeSent)) };
   }
@@ -120,9 +132,8 @@ function placeText(state: ConsolidationState): string | null {
   }
   const [first] = place.tokens;
   if (!first) return null;
-  const isSafe = state.plan.some((step) => step.status === "failed" && step.execution?.via === "safe");
   const amounts = new Intl.ListFormat("en").format(place.tokens.map((token) => tokenText(token)));
-  return `The money is in your ${isSafe ? "Safe" : "wallet"}: ${amounts} on ${getChainName(first.chainId)} in ${formatAddress(first.walletAddress)}.`;
+  return `The money is in your ${holderWord(state, first.walletAddress)}: ${amounts} on ${getChainName(first.chainId)} in ${formatAddress(first.walletAddress)}.`;
 }
 
 interface RunPausedProps {
@@ -139,9 +150,13 @@ interface RunPausedProps {
   otherRun: { id: string } | null;
   onResume: () => void;
   onRetry: () => void;
+  /** Makes a new request for the one with this hash, which was replaced or failed in its Safe. */
+  onAskAgain?: (safeTxHash: Hex) => void;
   onSkip: () => void;
   /** The ways out of a payment that paused: without them only Retry is offered. */
   payment?: PaymentActions;
+  /** Where its request stands in a Safe, when it stopped at one that others may have. */
+  wait?: SafeWait | null;
 }
 
 const NO_PAYMENT_ACTIONS: PaymentActions = {
@@ -163,8 +178,10 @@ export function RunPaused({
   otherRun,
   onResume,
   onRetry,
+  onAskAgain = () => {},
   onSkip,
   payment = NO_PAYMENT_ACTIONS,
+  wait = null,
 }: RunPausedProps) {
   const [isConfirmed, setIsConfirmed] = useState(false);
   const mustConfirm = mayRunInOlderTab && !isConfirmed;
@@ -176,22 +193,82 @@ export function RunPaused({
   const failed = state.plan.find(({ status }) => status === "failed");
   const isUncertain = failed?.error?.code === ERROR_CODES.SEND_UNCERTAIN;
   const mayBeSent = failed !== undefined && runOutcome(state).steps.get(failed.id)?.mayBeSent === true;
+  const request = safeRequestOf(state);
+  if (wait && request) {
+    const { error } = failed ?? {};
+    const said = lastTryText(wait, error?.code);
+    const own = error && said === "own-text" ? errorHere(error, true) : null;
+    return (
+      <RunLayout
+        aside={
+          <>
+            <RunSummary state={state} tense="will" heading={<WaitPhase wait={wait} />} />
+            <InfoCard>{waitInfo(state, wait)}</InfoCard>
+          </>
+        }
+      >
+        <RunSignatures
+          state={state}
+          request={request}
+          wait={wait}
+          lastTry={
+            own ? (
+              <>
+                {own.title}. {own.message}
+              </>
+            ) : (
+              said
+            )
+          }
+          missingSigners={missingSigners}
+          canSkip={canSkip}
+          startError={startError}
+          isStarting={isStarting}
+          isConnecting={isConnecting}
+          otherRun={otherRun}
+          onContinue={failed ? onRetry : onResume}
+          onAskAgain={() => onAskAgain(request.record.safeTxHash)}
+          onSkip={onSkip}
+          payment={payment}
+        />
+        <RunAmounts state={state} tense="will" />
+        <RunSteps state={state} isStopped wait={wait} />
+      </RunLayout>
+    );
+  }
+
   const place = placeText(state);
+  const safeStep = failed?.execution?.via === "safe" ? failed.execution : null;
+  // With one signature nothing is shared: the owner's own wallet sends it, so that is the place to look.
+  const isShared = safeStep !== null && safeStep.threshold > 1;
+  const queueUrl = failed && safeStep ? safeAppQueueUrl(failed.chainId, safeStep.safeAddress) : undefined;
+  const isBlocked = failed?.error?.code === ERROR_CODES.SAFE_QUEUE_BLOCKED;
   const missing = isConnecting ? [] : missingSigners;
-  const isSkipShown = failed !== undefined && (canSkip || isConnecting);
+  // The others can still execute a request that is in the Safe, so leaving it out could pay twice.
+  const isInQueue = request !== null && request.record.status !== "superseded";
+  const isSkipShown = failed !== undefined && (canSkip || isConnecting) && !isInQueue;
   const isDisabled = isConnecting || otherRun !== null;
   // The payment itself never goes on by Retry alone: it is short, it may be out, or Retry only looks for it.
-  const pause = paymentPauseOf(state, failed);
+  // "Check again" isn't for a request to other owners: with a saved one Retry looks it up, without one it can't.
+  const paymentPause = paymentPauseOf(state, failed);
+  const pause = isShared && paymentPause === "maybe-out" ? null : paymentPause;
   const isPaymentAnswer = pause === "short" || pause === "unsure";
   // A payment that stopped on its own after a try that may have gone out: its money may be with the recipient.
   const pay = paymentStep(state);
-  const isEarlierPaymentOut = !pause && failed !== undefined && failed.id === pay?.id && paymentMayBeOut(state);
+  // A saved request has one number in the Safe, so it can't be paid twice.
+  const hasRequest = isShared && state.metadata?.safe?.proposals?.[safeStep.batchId] !== undefined;
+  const isEarlierPaymentOut =
+    !pause &&
+    failed !== undefined &&
+    failed.id === pay?.id &&
+    paymentMayBeOut(state) &&
+    (!hasRequest || (state.payment?.earlierTries?.length ?? 0) > 0);
   // A newer question (another try, or one from another tab) gets fresh answers.
   const unsureKey = `${state.payment?.earlierTries?.length ?? 0}:${pay?.attempt?.nonce ?? ""}:${pay?.attempt?.startedAt ?? ""}`;
   const error = pause
     ? paymentPauseText(state, pause)
     : failed
-      ? failed.error && errorHere(failed.error, mayBeSent)
+      ? failed.error && errorHere(failed.error, mayBeSent, isShared)
       : INTERRUPTED;
   const choices = {
     state,
@@ -217,18 +294,31 @@ export function RunPaused({
           </p>
         )}
         {place && !pause && !isEarlierPaymentOut && <p>{place}</p>}
+        {failed?.exactAmount !== undefined && isReplacedInSafe(state, failed) && <p>{CHECK_PAID_ELSEWHERE}</p>}
         {isEarlierPaymentOut && (
-          <p>An earlier try of this payment may have gone out, so check your wallet's activity first.</p>
+          <p>
+            An earlier try of this payment may have gone out, so check{" "}
+            {isShared ? "the queue and history of this Safe" : "your wallet's activity"} first.
+          </p>
         )}
-        {mayBeSent && !pause && !SAYS_MAYBE_SENT.has(failed.error?.code ?? "") && (
+        {mayBeSent && !pause && isShared && !isEarlierPaymentOut && (
+          <p>Look in this Safe's queue first: the request may be waiting there.</p>
+        )}
+        {((mayBeSent && isShared) || isBlocked) && pause !== "short" && queueUrl && (
+          <p>
+            <SafeLink url={queueUrl}>View it in Safe</SafeLink>
+          </p>
+        )}
+        {mayBeSent && !pause && !isShared && !SAYS_MAYBE_SENT.has(failed.error?.code ?? "") && (
           <p>We can't tell if {UNSURE_ABOUT[unsureAbout(failed)]} was sent, so check your wallet's activity first.</p>
         )}
         {pause === "short" && <ShortChoices {...choices} />}
         {pause === "unsure" && <UnsureChoices key={unsureKey} {...choices} />}
         {isPaymentAnswer ? null : isUncertain && missing.length === 0 ? (
           <p>
-            Retry sends this step again. If it keeps pausing here, choose Skip and continue, which leaves out this step
-            and every step that needs it.
+            {isShared
+              ? "Retry makes a new request, next to one that may be there already. Skip and continue leaves this step out, and every step that needs it, but the owners can still execute a request that is there."
+              : "Retry sends this step again. If it keeps pausing here, choose Skip and continue, which leaves out this step and every step that needs it."}
           </p>
         ) : (
           isSkipShown && <p>Skip and continue leaves this step out, and every step that needs it.</p>

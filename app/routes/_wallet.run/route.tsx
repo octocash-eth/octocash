@@ -2,12 +2,13 @@ import { ChevronLeft, Loader2 } from "lucide-react";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { Link, useSearchParams } from "react-router";
 import { useAccount } from "wagmi";
-import { usedText, useOtherRun } from "~/components/run/run-layout";
+import { homeOf, usedText, useOtherRun } from "~/components/run/run-layout";
 import { RunMissing } from "~/components/run/run-missing";
 import { type PaymentActions, paymentText } from "~/components/run/run-payment";
 import { RunPaused, RunProgress } from "~/components/run/run-progress";
 import { RunResult, resultTitle } from "~/components/run/run-result";
 import { RunReview } from "~/components/run/run-review";
+import { RunSafeBar } from "~/components/run/safe-bar";
 import { SiteHeader } from "~/components/site";
 import { useFormatFiat } from "~/context/currency-provider";
 import { type RunView, useRun, useRunActions } from "~/context/run-provider";
@@ -15,8 +16,11 @@ import { ownDestination } from "~/context/tab-runs";
 import { usePriceMap } from "~/context/token-price-provider";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { withPaymentRaised } from "~/hooks/use-payment-form";
+import { useSafeWait } from "~/hooks/use-safe-wait";
 import { snapshotPrices } from "~/lib/run-record";
+import { runScope } from "~/lib/run-scope";
 import { currentPhase, runTotals } from "~/lib/run-totals";
+import { isOver, type SafeWait, safeRequestOf, waitTitle } from "~/lib/safe-wait";
 import type { ConsolidationState } from "~/lib/types";
 import { generateMeta } from "~/utils/meta";
 
@@ -68,16 +72,27 @@ function useShownState({ state, request }: RunView): ConsolidationState | null {
     : state;
 }
 
+/** A draft that is still being planned has no accounts yet, but its request says whose money it is. */
+const isOfSafe = ({ request }: RunView, state: ConsolidationState | null) =>
+  (request?.scope ?? (state && runScope(state)))?.kind === "safe";
+
 export default function RunPage() {
   const [searchParams] = useSearchParams();
   const isHydrated = useIsHydrated();
   const id = isHydrated ? searchParams.get("id") : null;
   const view = useRun(id);
   const isLoading = !isHydrated || view.isChecking;
+  const state = useShownState(view);
+  // A tab of an older version may still be busy with it: then the page asks for that first.
+  const stopped = !isLoading && view.phase === "paused" && !view.mayRunInOlderTab ? state : null;
+  const wait = useSafeWait(stopped);
 
   return (
     <div className="flex min-h-svh flex-col bg-linear-to-br from-background to-accent/10">
-      <SiteHeader />
+      <SiteHeader isInSafe={!isLoading && isOfSafe(view, state)} />
+      {!isLoading && view.phase !== "missing" && (
+        <RunSafeBar state={state} wait={wait} request={safeRequestOf(stopped)} />
+      )}
       <main className="flex-1 px-4 pt-6 pb-24 max-md:pb-48 md:pt-8">
         <div className="mx-auto w-full max-w-7xl">
           {isLoading ? (
@@ -87,7 +102,7 @@ export default function RunPage() {
             </p>
           ) : (
             // A new page for every run, so that focus goes to its heading.
-            <Run key={id} id={id ?? ""} view={view} />
+            <Run key={id} id={id ?? ""} view={view} state={state} wait={wait} />
           )}
         </div>
       </main>
@@ -95,13 +110,44 @@ export default function RunPage() {
   );
 }
 
-function Run({ id, view }: { id: string; view: RunView }) {
+/** What had focus last, also when it was removed from the page since. Null once the person left it. */
+function useLastFocused() {
+  const last = useRef<Element | null>(null);
+  useEffect(() => {
+    const onFocus = ({ target }: FocusEvent) => {
+      last.current = target as Element;
+    };
+    const onBlur = ({ target }: FocusEvent) =>
+      // Some browsers also say this for an element that is being removed, so look right after that.
+      queueMicrotask(() => {
+        if (last.current === target && last.current?.isConnected && document.activeElement !== target)
+          last.current = null;
+      });
+    document.addEventListener("focusin", onFocus);
+    document.addEventListener("focusout", onBlur);
+    return () => {
+      document.removeEventListener("focusin", onFocus);
+      document.removeEventListener("focusout", onBlur);
+    };
+  }, []);
+  return last;
+}
+
+interface RunProps {
+  id: string;
+  view: RunView;
+  /** As {@link useShownState} gives it. */
+  state: ConsolidationState | null;
+  wait: SafeWait | null;
+}
+
+function Run({ id, view, state, wait }: RunProps) {
   const actions = useRunActions();
-  const { start, resume, retry, skip, replan } = actions;
+  const { start, resume, retry, askAgain, skip, replan } = actions;
   const { status: walletStatus } = useAccount();
   const otherRun = useOtherRun(id);
   const formatFiat = useFormatFiat();
-  const state = useShownState(view);
+  const home = homeOf(state);
   const { phase } = view;
   const isPayment = state?.payment !== undefined;
   const payment: PaymentActions = {
@@ -119,6 +165,14 @@ function Run({ id, view }: { id: string; view: RunView }) {
     if (document.activeElement === null || document.activeElement === document.body) heading.current?.focus();
   }, [phase]);
   useEffect(() => heading.current?.focus(), []);
+  const hadFocus = useLastFocused();
+  const waitKind = wait?.kind;
+  // While a request waits the page changes by itself, so focus only moves when it was on something that went away.
+  useEffect(() => {
+    if (hadFocus.current?.isConnected === false && document.activeElement === document.body) {
+      heading.current?.focus({ preventScroll: true });
+    }
+  }, [waitKind]);
 
   const titled = (title: string, content: React.ReactNode, now?: string) => (
     <>
@@ -126,11 +180,11 @@ function Run({ id, view }: { id: string; view: RunView }) {
         {now ? `${title}. ${now}.` : title}
       </p>
       <Link
-        to="/dashboard"
+        to={home.to}
         className="inline-flex items-center gap-1 text-sm font-medium text-pink-700 hover:underline dark:text-pink-400"
       >
         <ChevronLeft aria-hidden className="-ml-1 size-4" />
-        Dashboard
+        {home.name}
       </Link>
       <h1
         ref={heading}
@@ -144,6 +198,10 @@ function Run({ id, view }: { id: string; view: RunView }) {
   );
 
   if (!state || phase === "missing") return titled("This plan is no longer open", <RunMissing />);
+
+  const goingOn = isPayment
+    ? `Sending ${paymentText(state)}`
+    : `Consolidating ${usedText(state, runTotals(state).usedUsd, formatFiat)}`;
 
   switch (phase) {
     case "planning":
@@ -164,15 +222,13 @@ function Run({ id, view }: { id: string; view: RunView }) {
     case "running":
     case "running-elsewhere":
       return titled(
-        isPayment
-          ? `Sending ${paymentText(state)}`
-          : `Consolidating ${usedText(state, runTotals(state).usedUsd, formatFiat)}`,
+        goingOn,
         <RunProgress state={state} liveProgress={view.liveProgress} isElsewhere={phase === "running-elsewhere"} />,
         currentPhase(state),
       );
     case "paused":
       return titled(
-        isPayment ? "Payment paused" : "Consolidation paused",
+        wait && !isOver(wait) ? goingOn : isPayment ? "Payment paused" : "Consolidation paused",
         <RunPaused
           state={state}
           missingSigners={view.missingSigners}
@@ -184,9 +240,12 @@ function Run({ id, view }: { id: string; view: RunView }) {
           otherRun={otherRun}
           onResume={() => void resume(id)}
           onRetry={() => void retry(id)}
+          onAskAgain={(safeTxHash) => void askAgain(id, safeTxHash)}
           onSkip={() => void skip(id)}
           payment={payment}
+          wait={wait}
         />,
+        wait ? waitTitle(wait) : undefined,
       );
     case "done":
       return titled(resultTitle(state), <RunResult state={state} />);

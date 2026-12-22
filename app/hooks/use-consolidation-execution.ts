@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Account, Address, Chain, HttpTransport, WalletClient } from "viem";
+import type { Account, Address, Chain, Hex, HttpTransport, WalletClient } from "viem";
 import { mainnet } from "viem/chains";
 import { useWalletClient } from "wagmi";
 import { chains } from "~/data/supported-chains";
@@ -207,8 +207,8 @@ export function useConsolidationExecution({
       const activeWaits = new Map(
         s.plan.filter((st) => WAIT_STEPS.has(st.type) && st.status === "executing").map((st) => [st.id, st] as const),
       );
-      // The Safe co-signer wait lives INSIDE regular tx steps (swap/bridge/
-      // transfer), not in WAIT_STEPS — retain any executing step's live
+      // Signing and sending for a Safe happens INSIDE regular tx steps (swap/
+      // bridge/transfer), not in WAIT_STEPS — retain any executing step's live
       // entry so "1 of 2 owners have signed" isn't wiped between events.
       const stillExecuting = new Set(s.plan.filter((st) => st.status === "executing").map((st) => st.id));
       let changed = false;
@@ -265,7 +265,7 @@ export function useConsolidationExecution({
 
   // Core execution helper
   const runExecution = useCallback(
-    async (nextState: ConsolidationState) => {
+    async (nextState: ConsolidationState, askAgain?: Hex) => {
       // The ref also stops a second call that comes before the next render.
       if (!walletClient || executingRef.current) return;
 
@@ -278,6 +278,7 @@ export function useConsolidationExecution({
           walletClient as WalletClient<HttpTransport, Chain, Account>,
           {
             onStepProgress: handleStepProgress,
+            askAgain,
             // Mid-step persistence: a freshly-POSTed Safe proposal must
             // survive a tab close even though the generator only yields
             // between steps.
@@ -322,16 +323,21 @@ export function useConsolidationExecution({
   }, [runExecution]);
 
   const runChanged = useCallback(
-    async (change: (state: ConsolidationState) => ConsolidationState | null) => {
+    async (change: (state: ConsolidationState) => ConsolidationState | null, askAgain?: Hex) => {
       const next = stateRef.current && !executingRef.current ? change(stateRef.current) : null;
       if (!next) return;
       updateState(next);
       saveRef.current(next);
-      await runExecution(next);
+      await runExecution(next, askAgain);
     },
     [runExecution, updateState],
   );
   const retryFailedStep = useCallback(() => runChanged(withRetry), [runChanged]);
+  /** Goes on with a new request for the one in a Safe with this hash, once the chain shows that it is over. */
+  const askAgain = useCallback(
+    (safeTxHash: Hex) => runChanged((state) => withRetry(state) ?? state, safeTxHash),
+    [runChanged],
+  );
   const skipFailedStep = useCallback(() => runChanged(withSkip), [runChanged]);
 
   // Independent on-chain "gas arrived" note: while a gas-topup-wait step is
@@ -406,6 +412,7 @@ export function useConsolidationExecution({
     load,
     executeOrResume,
     retryFailedStep,
+    askAgain,
     skipFailedStep,
     liveProgress,
   };

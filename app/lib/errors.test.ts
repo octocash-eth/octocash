@@ -7,6 +7,7 @@ import {
   SendUncertainError,
 } from "./errors";
 import { RouteLegConflictError } from "./routing/route-calls";
+import { SafeConfirmationTimeoutError, SafeQueueBlockedError, SafeSignatureRefusedError } from "./safe";
 import { ERROR_CODES, type ErrorCode } from "./types";
 
 describe("errors", () => {
@@ -108,6 +109,37 @@ describe("errors", () => {
 
   describe("createTransactionError", () => {
     describe("error code detection", () => {
+      it("maps a blocked Safe queue by its name, whatever the message says, and it can be retried", () => {
+        const error = new SafeQueueBlockedError(10, "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        error.message += " user rejected, network, timed out";
+        expect(createTransactionError(error)).toMatchObject({
+          code: "SAFE_QUEUE_BLOCKED",
+          title: "Waiting for an earlier transaction",
+          // Also true when the transactions before it were deleted, and nothing is waiting.
+          message:
+            "It isn't this transaction's turn yet. The Safe has to use the numbers before it first. Retry after that.",
+          recoverable: true,
+        });
+      });
+
+      it("waiting for the other owners of a Safe is described as a normal state, not as a failure", () => {
+        expect(createTransactionError(new SafeConfirmationTimeoutError("0xaa", 1, 2))).toMatchObject({
+          code: "SAFE_CONFIRMATION_TIMEOUT",
+          title: "Waiting for signatures",
+          message: "Other owners still have to sign this in Safe.",
+          recoverable: true,
+        });
+      });
+
+      it("says that a Safe refused a signature, and what the owners can do", () => {
+        expect(createTransactionError(new SafeSignatureRefusedError("0xaa", "0xbb"))).toMatchObject({
+          code: "SAFE_SIGNATURE_REFUSED",
+          title: "The Safe didn't accept a signature",
+          message: "The owners can execute or reject this request in Safe. Continue here after that.",
+          recoverable: true,
+        });
+      });
+
       it("should detect USER_REJECTED from message", () => {
         const error = new Error("user rejected the transaction");
         const result = createTransactionError(error);

@@ -132,6 +132,12 @@ export function controlledOn(account: WalletAccount, chainId: number): boolean {
   return account.deployments[chainId] !== undefined;
 }
 
+/** The networks where the person can sign for a Safe. */
+export const controlledChainIds = (safe: SafeAccount): number[] =>
+  Object.keys(safe.deployments)
+    .map(Number)
+    .filter((chainId) => controlledOn(safe, chainId));
+
 /** True when the wallet reports EIP-5792 atomic batching on `chainId`. */
 export function atomicOn(account: WalletAccount, chainId: number): boolean {
   if (account.kind !== "smart") return false;

@@ -46,6 +46,7 @@ import { decodeRailgunAddress, getShieldedAmountAfterFee, isRailgunAddress } fro
 import { routeShapeDestinationGas, routeShapeGasBudget } from "./route-shape-gas";
 import { getOwnQuote, type OwnQuote } from "./routing";
 import { orderRouteLegs, RouteLegConflictError } from "./routing/route-calls";
+import { assertOneScope, holdersForScope, type RunScope } from "./run-scope";
 import {
   chooseGroupShape,
   decisionFor,
@@ -511,8 +512,9 @@ async function assertOmnibridgeMinPerTx(
  * (ERC-4337 wallet connected as itself) only where its contract code was
  * verified. Unregistered contract addresses are rejected — bridging to them
  * risks stranded funds. The destination wallet only needs this check when
- * it's itself a connected wallet (intermediate-wallet candidate); an
- * arbitrary destination address can be a contract and just receive ERC20.
+ * it's itself a connected wallet (intermediate-wallet candidate) or a Safe of
+ * the person's, also as the `recipient` of a payment; an arbitrary address can
+ * be a contract and just receive ERC20.
  *
  * EIP-7702-delegated EOAs report non-empty bytecode but are still EOAs (same
  * address on every chain, signable by the original key), so we recognize the
@@ -523,17 +525,20 @@ async function assertAccountsUsable(
   destinationToken: DestinationToken,
   connectedWallets: readonly Address[],
   accounts: AccountsMap | undefined,
+  recipient?: Address,
 ): Promise<void> {
   const pairs = new Map<string, { address: Address; chainId: number }>();
   for (const t of sourceTokens) {
     pairs.set(`${t.chainId}:${t.walletAddress.toLowerCase()}`, { address: t.walletAddress, chainId: t.chainId });
   }
-  const destinationIsConnected = connectedWallets.some((w) => isAddressEqual(w, destinationToken.walletAddress));
-  if (destinationIsConnected) {
-    pairs.set(`${destinationToken.chainId}:${destinationToken.walletAddress.toLowerCase()}`, {
-      address: destinationToken.walletAddress,
-      chainId: destinationToken.chainId,
-    });
+  const { chainId: destChainId, walletAddress: destination } = destinationToken;
+  const receivers = [destination, ...(recipient ? [recipient] : [])].filter(
+    (address) =>
+      isSafeAccount(accounts, address) ||
+      (address === destination && connectedWallets.some((w) => isAddressEqual(w, address))),
+  );
+  for (const address of receivers) {
+    pairs.set(`${destChainId}:${address.toLowerCase()}`, { address, chainId: destChainId });
   }
 
   await Promise.all(
@@ -665,8 +670,8 @@ async function resolveIntermediateWallet(
   gasCtx: GasContext,
   balances: NativeBalances,
   isRailgun = false,
-  accounts?: AccountsMap,
-  safeMode = false,
+  accounts: AccountsMap | undefined,
+  scope: RunScope,
   needsMainnetHub = false,
 ): Promise<Address> {
   const destinationWallet = destinationToken.walletAddress;
@@ -674,62 +679,54 @@ async function resolveIntermediateWallet(
   const chain = chains[destChainId as keyof typeof chains];
   const chainName = chain?.name ?? `chain ${destChainId}`;
 
-  // Safe mode (every source is Safe-held): funds must never be custodied by
-  // an EOA, not even transiently — the intermediate can ONLY be a Safe. The
-  // owner EOA still signs and submits (execTransaction, permissionless
-  // claims), but mint recipients, hub balances, and final swaps all live on a
-  // Safe; an EOA destination receives exactly one final transfer at the end.
-  if (safeMode) {
-    const destinationAccount = accountFor(accounts, destinationWallet);
-    if (!isRailgun && destinationAccount.kind === "safe" && controlledOn(destinationAccount, destChainId)) {
-      await getCachedNativeBalance(balances, destChainId, destinationWallet);
-      return destinationWallet;
+  // A run from a Safe: its funds must never be custodied by another wallet,
+  // not even transiently — the intermediate can ONLY be that Safe. The owner
+  // EOA still signs and submits (execTransaction, permissionless claims), but
+  // mint recipients, hub balances, and final swaps all live on the Safe. The
+  // receiver, another Safe included, only gets the final swap or transfer.
+  if (scope.kind === "safe") {
+    if (!controlledOn(accountFor(accounts, scope.safe), destChainId)) {
+      throw new Error(
+        `PlanningError: Safe ${scope.safe} isn't on ${chainName}, or you can't sign for it there. ` +
+          `Its money never goes through another wallet, so choose a network where you can use this Safe.`,
+      );
     }
-    const sourceSafe = [...new Set(sourceTokens.map((token) => token.walletAddress))].find((wallet) =>
-      controlledOn(accountFor(accounts, wallet), destChainId),
-    );
-    if (sourceSafe) {
-      await getCachedNativeBalance(balances, destChainId, sourceSafe);
-      return sourceSafe;
-    }
-    throw new Error(
-      `PlanningError: None of your Safes is deployed on ${chainName}, so Safe-held funds cannot be safely ` +
-        `received there. Pick a destination chain where a source Safe (or a Safe destination) is deployed.`,
-    );
+    await assertAccountUsableOnChain(scope.safe, destChainId, accounts);
+    await getCachedNativeBalance(balances, destChainId, scope.safe);
+    // Written as in its tokens (all of them are in this Safe), because grouping compares it as written.
+    return sourceTokens[0].walletAddress;
   }
+
+  // Source wallets first, then the other connected ones. Never a Safe, also
+  // when it is the destination: it would have to sign. Then an account gathers
+  // and the Safe receives one final transfer.
+  const holders = holdersForScope(
+    [...new Set([...sourceTokens.map((token) => token.walletAddress), ...connectedWallets])],
+    accounts,
+    scope,
+  );
 
   // A Railgun destination has no public destination wallet (the UI passes a
   // zero-address placeholder), so a connected wallet is always chosen below.
-  const isDestinationConnected =
-    !isRailgun && connectedWallets.some((wallet) => isAddressEqual(wallet, destinationWallet));
+  const isDestinationConnected = !isRailgun && holders.some((wallet) => isAddressEqual(wallet, destinationWallet));
 
   if (isDestinationConnected) {
     // Even if the destination wallet can't cover its own dest-chain gas it is
     // still the intermediate; `reconcileGasGaps` sizes the top-up afterwards
-    // from the drafted steps' measured estimates. A controlled Safe
-    // destination qualifies too (assertAccountsUsable verified its deployment
-    // on the destination chain): the bridge mints straight into it and the
-    // final swap becomes one batched Safe transaction.
+    // from the drafted steps' measured estimates.
     await getCachedNativeBalance(balances, destChainId, destinationWallet);
     return destinationWallet;
   }
 
-  // EOA mode candidate pool:
-  // - Safes are never candidates — an intermediate exists precisely to be a
-  //   cheap same-address relay, and a Safe would cost an N-of-M round per hop.
-  // - ERC-4337 smart wallets ARE candidates (they sign synchronously and are
-  //   often the user's only wallet — including for Railgun shields, which use
-  //   a random ephemeral note key), but only where their code is verified —
-  //   on the destination chain, and on mainnet when the plan routes through
-  //   the Gnosis hub (the hop's claim/deposit steps execute there).
-  const searchOrder = [...new Set([...sourceTokens.map((token) => token.walletAddress), ...connectedWallets])].filter(
-    (wallet) => {
-      const account = accountFor(accounts, wallet);
-      if (account.kind === "eoa") return true;
-      if (account.kind === "safe") return false;
-      return deployedOn(account, destChainId) && (!needsMainnetHub || deployedOn(account, mainnet.id));
-    },
-  );
+  // ERC-4337 smart wallets ARE candidates (they sign synchronously and are
+  // often the user's only wallet — including for Railgun shields, which use
+  // a random ephemeral note key), but only where their code is verified —
+  // on the destination chain, and on mainnet when the plan routes through
+  // the Gnosis hub (the hop's claim/deposit steps execute there).
+  const searchOrder = holders.filter((wallet) => {
+    const account = accountFor(accounts, wallet);
+    return deployedOn(account, destChainId) && (!needsMainnetHub || deployedOn(account, mainnet.id));
+  });
 
   // Find first wallet whose destination-chain balance covers its predicted ops
   // (each candidate may need a different op shape — e.g. one holds extra
@@ -2511,11 +2508,11 @@ async function createFinalTransfer(
 export type PaymentRequest = { recipient: Address; amount: bigint };
 
 /**
- * Refuses a payment that can't be planned safely: it gathers into a connected wallet of the person's own (never a
- * Safe, never the recipient) and pays a public address.
+ * Refuses a payment that can't be planned safely: it gathers where its money comes from (the same Safe, or a connected
+ * wallet that isn't one), never at the recipient, and pays a public address.
  */
 function assertPaymentUsable(
-  sourceTokens: TokenAmount[],
+  scope: RunScope,
   destinationToken: DestinationToken,
   connectedWallets: readonly Address[],
   accounts: AccountsMap | undefined,
@@ -2532,11 +2529,17 @@ function assertPaymentUsable(
   if (isAddressEqual(payment.recipient, holding)) {
     throw new Error("PlanningError: Choose a different recipient. This is already your wallet.");
   }
+  if (scope.kind === "safe") {
+    if (!isAddressEqual(holding, scope.safe)) {
+      throw new Error(`PlanningError: A payment from Safe ${scope.safe} can only gather in that Safe.`);
+    }
+    return;
+  }
+  if (isSafeAccount(accounts, holding)) {
+    throw new Error("PlanningError: A payment from your wallets can't gather in a Safe.");
+  }
   if (!connectedWallets.some((w) => isAddressEqual(w, holding))) {
     throw new Error(`PlanningError: The wallet that gathers the payment (${holding}) is not connected.`);
-  }
-  if (isSafeAccount(accounts, holding) || sourceTokens.some((t) => isSafeAccount(accounts, t.walletAddress))) {
-    throw new Error("PlanningError: Payments can't be made from a Safe. Use the Addresses tab.");
   }
 }
 
@@ -2662,7 +2665,8 @@ function createShieldStep(
  * couldn't cover their own gas during pipeline construction.
  *
  * Funding source preference:
- *   1. Destination wallet on the destination chain (if it has enough native beyond its own needs).
+ *   1. Destination wallet on the destination chain (if it has enough native beyond its own needs). Left out when it
+ *      isn't connected: it can't sign.
  *   2. Otherwise the richest source across ALL supported chains × executor wallets.
  *   A candidate only spends what `firm` leaves over: its gas in a consolidation (native it moves is shrunk by the
  *   executor at run time), all it needs on that chain in a payment plan (reconcileGasGaps' requirements).
@@ -2676,7 +2680,7 @@ function createShieldStep(
 async function createGasTopUpSteps(
   gaps: GasGaps,
   firm: Map<string, bigint>,
-  intermediateWallet: Address,
+  intermediateWallet: Address | undefined,
   destinationToken: DestinationToken,
   executorAddresses: Set<Address>,
   log: (...args: unknown[]) => void,
@@ -2695,7 +2699,7 @@ async function createGasTopUpSteps(
 
   // A Safe can't fund top-ups: the gas-topup step sends native via a plain
   // EOA transaction, and routing it through an N-of-M round isn't worth it.
-  if (destChain && !isSafeAccount(accounts, intermediateWallet)) {
+  if (destChain && intermediateWallet && !isSafeAccount(accounts, intermediateWallet)) {
     const destBalance = await getNativeBalance(
       destChain,
       intermediateWallet,
@@ -3133,9 +3137,37 @@ function assertAccountChainConsistency(steps: TransactionStep[], accounts: Accou
 }
 
 /**
+ * Final invariant over the drafted plan: every step spends from a wallet of the run's scope, and what it brings stays
+ * in one or goes to the `receiver`. So a Safe's money never rests in another wallet, and a Safe never works for
+ * accounts. Gas top-ups are left out: they move an account's own coin to pay fees.
+ */
+function assertStaysInScope(
+  steps: TransactionStep[],
+  accounts: AccountsMap | undefined,
+  scope: RunScope,
+  receiver: Address,
+): void {
+  const isHolder = (wallet: Address) => holdersForScope([wallet], accounts, scope).length > 0;
+  for (const step of steps) {
+    if (step.type === "gas-topup" || step.type === "gas-topup-wait") continue;
+    const { walletAddress: to } = step.outputToken;
+    const outside =
+      step.inputTokens.find((t) => !isHolder(t.walletAddress))?.walletAddress ??
+      (isHolder(to) || isAddressEqual(to, receiver) ? undefined : to);
+    if (outside) {
+      throw new Error(
+        scope.kind === "safe"
+          ? `PlanningError: Plan step ${step.id} would use ${outside}, but money from Safe ${scope.safe} can't go through another wallet.`
+          : `PlanningError: Plan step ${step.id} would use Safe ${outside}, which can only receive in this run.`,
+      );
+    }
+  }
+}
+
+/**
  * Fast path for plans whose every source token is already the destination token
  * on the destination chain — used only when there's a single source wallet or
- * the destination wallet is connected (multi-source non-connected destinations
+ * the destination wallet is connected and not a Safe (other multi-source plans
  * still need the intermediate-wallet aggregation handled by the general
  * pipeline).
  *
@@ -3149,7 +3181,8 @@ async function planTransferOnly(
   destinationToken: DestinationToken,
   connectedWallets: readonly Address[],
   log: (...args: unknown[]) => void,
-  accounts?: AccountsMap,
+  accounts: AccountsMap | undefined,
+  scope: RunScope,
   onProgress?: OnPlanningProgress,
   held?: readonly HeldNative[],
 ): Promise<TransactionStep[]> {
@@ -3248,7 +3281,10 @@ async function planTransferOnly(
   if (gaps.size > 0) {
     onProgress?.("gas-topups");
     const executorAddresses = new Set<Address>();
-    executorAddresses.add(getAddress(executorFor(accounts, destinationToken.walletAddress)) as Address);
+    // The receiver can be anyone. It only pays for gas when it, or the owner of a Safe, is connected.
+    const destinationExecutor = executorFor(accounts, destinationToken.walletAddress);
+    const canDestinationPay = connectedWallets.some((wallet) => isAddressEqual(wallet, destinationExecutor));
+    if (canDestinationPay) executorAddresses.add(getAddress(destinationExecutor) as Address);
     for (const step of steps) {
       if (step.inputTokens[0]?.walletAddress) {
         executorAddresses.add(getAddress(stepGasPayer(step, accounts)) as Address);
@@ -3257,7 +3293,7 @@ async function planTransferOnly(
     const gasTopUpSteps = await createGasTopUpSteps(
       gaps,
       withHeld(gasOnly, held),
-      destinationToken.walletAddress,
+      canDestinationPay ? destinationToken.walletAddress : undefined,
       destinationToken,
       executorAddresses,
       log,
@@ -3268,6 +3304,7 @@ async function planTransferOnly(
   }
 
   assertAccountChainConsistency(finalSteps, accounts);
+  assertStaysInScope(finalSteps, accounts, scope, destinationToken.walletAddress);
   return finalSteps;
 }
 
@@ -3330,25 +3367,17 @@ export async function planConsolidation(
 ): Promise<TransactionStep[]> {
   onProgress?.("gas-data");
 
-  // Validate inputs
-  if (payment) assertPaymentUsable(sourceTokens, destinationToken, connectedWallets, accounts, payment);
-  validateInputs(sourceTokens, destinationToken, connectedWallets, log);
-  await assertAccountsUsable(sourceTokens, destinationToken, connectedWallets, accounts);
+  // One Safe per run, or accounts only. Screens keep them apart too, but
+  // planning doesn't count on it. ERC-4337 smart wallets mix freely with EOAs:
+  // they're the same user's connected, synchronously-signing wallets; their
+  // only hard rule is deployed-chains-only, enforced per address.
+  const scope = assertOneScope(sourceTokens, accounts);
+  const safeMode = scope.kind === "safe";
 
-  // Source-kind exclusivity applies to SAFES only: their custody rules
-  // (funds never transit an EOA) and asynchronous co-signing make mixed plans
-  // incoherent — the Addresses / Safes tabs enforce this in the UI, planning
-  // re-checks as defense in depth. ERC-4337 smart wallets mix freely with
-  // EOAs: they're the same user's connected, synchronously-signing wallets;
-  // their only hard rule is deployed-chains-only, enforced per address.
-  const sourceKinds = new Set(sourceTokens.map((t) => accountFor(accounts, t.walletAddress).kind));
-  if (sourceKinds.has("safe") && sourceKinds.size > 1) {
-    throw new Error(
-      "PlanningError: Safe-held and address-held tokens must be consolidated in separate runs. " +
-        "Use the Addresses and Safes tabs to select one kind at a time.",
-    );
-  }
-  const safeMode = sourceKinds.has("safe");
+  // Validate inputs
+  if (payment) assertPaymentUsable(scope, destinationToken, connectedWallets, accounts, payment);
+  validateInputs(sourceTokens, destinationToken, connectedWallets, log);
+  await assertAccountsUsable(sourceTokens, destinationToken, connectedWallets, accounts, payment?.recipient);
 
   // Railgun (0zk) destination: everything consolidates to an intermediate
   // connected wallet first, then a final `shield` step deposits the token into
@@ -3367,7 +3396,7 @@ export async function planConsolidation(
   // wallet on the destination chain.
   //
   // We still defer to the general pipeline when destination is not connected
-  // AND there are multiple source wallets: in that case the intermediate-wallet
+  // (or a Safe, which only receives) AND there are multiple source wallets: in that case the intermediate-wallet
   // step is what aggregates funds to a single final transfer, which is the
   // existing UX. Railgun destinations always need the general pipeline (the
   // plan must end with a shield step, never plain transfers).
@@ -3380,9 +3409,11 @@ export async function planConsolidation(
     );
   if (isTransferOnly) {
     const sourceWalletSet = new Set(sourceTokens.map((t) => getAddress(t.walletAddress)));
-    const destConnected = connectedWallets.some((w) => isAddressEqual(w, destinationToken.walletAddress));
+    const destConnected = holdersForScope(connectedWallets, accounts, scope).some((w) =>
+      isAddressEqual(w, destinationToken.walletAddress),
+    );
     if (sourceWalletSet.size === 1 || destConnected) {
-      return planTransferOnly(sourceTokens, destinationToken, connectedWallets, log, accounts, onProgress, held);
+      return planTransferOnly(sourceTokens, destinationToken, connectedWallets, log, accounts, scope, onProgress, held);
     }
   }
 
@@ -3482,7 +3513,7 @@ export async function planConsolidation(
     balances,
     isRailgun,
     accounts,
-    safeMode,
+    scope,
     needsMainnetHub,
   );
 
@@ -3493,9 +3524,8 @@ export async function planConsolidation(
 
   // The Omnibridge hop's mainnet steps (claim/deposit/burn) are signed by the
   // intermediate wallet on mainnet — a chain assertAccountsUsable may not
-  // cover. A Safe intermediate (i.e. a Safe destination acting as its own
-  // intermediate) must therefore be controlled on mainnet too, or the route
-  // is rejected with an actionable error.
+  // cover. A Safe whose money this is must therefore be controlled on mainnet
+  // too, or the route is rejected with an actionable error.
   if (needsMainnetHub) {
     await assertAccountUsableOnChain(intermediateWallet, mainnet.id, accounts).catch((error) => {
       const kind = accountFor(accounts, intermediateWallet).kind;
@@ -3503,7 +3533,10 @@ export async function planConsolidation(
         const label = kind === "safe" ? "Safe" : "smart wallet";
         throw new Error(
           `PlanningError: This route needs an Ethereum mainnet hop, but ${label} ${intermediateWallet} isn't ` +
-            `deployed (or controlled by your connected owner) there. Pick an EOA destination or a non-Gnosis route.`,
+            `deployed (or controlled by your connected owner) there. ` +
+            (kind === "safe"
+              ? "Keep this Safe's tokens on Gnosis and those on other networks apart."
+              : "Pick an EOA destination or a non-Gnosis route."),
         );
       }
       throw error;
@@ -3597,7 +3630,8 @@ export async function planConsolidation(
   // transfer steps `createSwapsAndTransfers` emits toward the same target.
   // Both step kinds batch into the Safe's final MultiSend, and no trailing
   // `createFinalTransfer` (with its floor/dust trade-offs) is needed at all.
-  const deliversDirectly = safeMode && needsFinalTransfer;
+  // Not for a payment: everything is gathered first, then the exact amount goes.
+  const deliversDirectly = safeMode && needsFinalTransfer && payment === undefined;
   const finalTarget = deliversDirectly ? { ...publicDestination } : intermediateToken;
   onProgress?.("final-swaps");
   ({ steps, tokens } = await createFinalSwaps(
@@ -3644,15 +3678,17 @@ export async function planConsolidation(
   const shortfallOrSkipped = (error: unknown): unknown =>
     error instanceof PaymentShortfallError ? (skippedError() ?? error) : error;
 
-  // Paying in the native coin also costs the fee for sending it.
+  // Paying in the native coin also costs the fee for sending it, except from a Safe: an account pays its fees.
   const nativeFee = async () =>
-    (
-      await estimateChainGasCosts(
-        destinationToken.chainId,
-        ["transfer-native"],
-        gasCtx.maxFeePerGas[destinationToken.chainId],
-      )
-    ).totalGasCost;
+    safeMode
+      ? 0n
+      : (
+          await estimateChainGasCosts(
+            destinationToken.chainId,
+            ["transfer-native"],
+            gasCtx.maxFeePerGas[destinationToken.chainId],
+          )
+        ).totalGasCost;
 
   // The payment comes last, after everything is gathered; nothing after this may change its amount.
   let paymentDraft: TransactionStep | undefined;
@@ -3691,9 +3727,10 @@ export async function planConsolidation(
   await attachGasEstimates(steps, gasCtx, artifacts);
   addExecutionGasOverhead(steps);
 
-  // Paying in the native coin: what's gathered must also pay for sending it.
+  // Paying in the native coin: what's gathered must also pay for sending it, except from a Safe.
   if (paymentDraft && payment && isAddressEqual(paymentDraft.outputToken.token, zeroAddress)) {
-    const fee = paymentDraft.estimatedGas?.gasCostWei ?? (await nativeFee());
+    const measured = safeMode ? undefined : paymentDraft.estimatedGas?.gasCostWei;
+    const fee = measured ?? (await nativeFee());
     const need = payment.amount + fee;
     const have = gatheredAmount(paymentDraft, plannedResults(steps), steps);
     if (have < need) {
@@ -3745,6 +3782,7 @@ export async function planConsolidation(
   }
 
   assertAccountChainConsistency(steps, accounts);
+  assertStaysInScope(steps, accounts, scope, payment?.recipient ?? destinationToken.walletAddress);
 
   // Validate plan constraints
   const attestationSteps = steps.filter((s) => s.type === "attestation");

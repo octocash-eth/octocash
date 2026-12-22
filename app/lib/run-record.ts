@@ -2,6 +2,7 @@ import { type Address, getAddress, zeroAddress } from "viem";
 import { chains } from "~/data/supported-chains";
 import { type AccountsMap, stepGasPayer, toAccountsMap } from "./accounts";
 import { deloraPriceKey } from "./api/delora";
+import type { RunScope } from "./run-scope";
 import type {
   ConsolidationState,
   DestinationToken,
@@ -85,8 +86,11 @@ export const EMPTY_FORM: DashboardForm = {
 export interface RunRequest {
   id: string;
   kind: "consolidation" | "payment";
+  /** Whose money it uses. Planning refuses sources outside it. */
+  scope: RunScope;
   sourceTokens: SourceToken[];
   destinationToken: DestinationToken;
+  /** Every connected account and Safe, also those outside the scope: they sign, pay fees or receive. */
   accounts?: AccountsMap;
   form?: DashboardForm;
   // Only for a payment: `destinationToken.walletAddress` is then the holding wallet.

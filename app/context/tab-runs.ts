@@ -2,7 +2,7 @@ import { flushSync } from "react-dom";
 import { type Address, type Hex, isAddressEqual } from "viem";
 import type { usePriceMap } from "~/context/token-price-provider";
 import type { useConsolidationExecution } from "~/hooks/use-consolidation-execution";
-import { accountFor, toAccountsMap } from "~/lib/accounts";
+import { accountFor, type SmartAccount, toAccountsMap } from "~/lib/accounts";
 import {
   canReadRecords,
   findRecord,
@@ -11,21 +11,21 @@ import {
   storeConsolidation,
 } from "~/lib/consolidation-store";
 import { getErrorMessage, RUNS_UNREADABLE } from "~/lib/errors";
-import { checkPayment } from "~/lib/execution";
+import { checkPayment, provenUnpaid } from "~/lib/execution";
 import { formatPaymentAmount, gatheredAmount, paymentNeed, paymentStep } from "~/lib/payment";
 import {
   firstTryHints,
-  heldForPayment,
   insertTopUp,
   missingAfterTopUp,
   paymentPause,
+  planTopUp,
   withKeptMoney,
   withoutOutcome,
   withPaid,
   withSendAgain,
+  withSmartAccounts,
 } from "~/lib/payment-topup";
-import { planConsolidation } from "~/lib/planning";
-import { balanceShortfall } from "~/lib/run-balances";
+import { balanceShortfall, isStillThere } from "~/lib/run-balances";
 import { acquireRunLock, currentRunLock } from "~/lib/run-lock";
 import {
   type DashboardForm,
@@ -35,6 +35,7 @@ import {
   type RunRequest,
   snapshotPrices,
 } from "~/lib/run-record";
+import { holdersForScope, runScope } from "~/lib/run-scope";
 import {
   type ConsolidationState,
   ERROR_CODES,
@@ -59,7 +60,10 @@ const NOT_UNSURE = "This payment isn't waiting for an answer about whether it wa
 const NOT_PAUSED_AT_PAYMENT = "This run isn't paused at its payment.";
 const MAYBE_SENT =
   "This payment may already have gone out. Check your wallet's activity, then say whether it was sent.";
+const NOT_PROVEN =
+  "We couldn't prove on the chain that nothing was sent, so this payment stays open. Try again in a moment.";
 const NOT_CONNECTED = "Money can only be added from a connected wallet, not from a Safe.";
+const NOT_THIS_SAFE = "Money can only be added from the Safe that pays.";
 
 /** How long a connected wallet gets to answer. */
 const WALLET_TIMEOUT_MS = 10_000;
@@ -72,16 +76,25 @@ export interface RunActions {
   /** Goes on with a stored run. With a failed step it is the same as `retry`, never a silent skip of that step. */
   resume(id: string): Promise<void>;
   retry(id: string): Promise<void>;
+  /**
+   * Makes a new request for the one in a Safe with this hash, which the person saw was replaced or failed. The executor
+   * first proves that from the chain. `resume` and `retry` never make a second request, they stop there.
+   */
+  askAgain(id: string, safeTxHash: Hex): Promise<void>;
   /** Leaves the last failed step out and goes on. */
   skip(id: string): Promise<void>;
   /** Makes the draft's plan again. */
   replan(): void;
   /**
    * For a payment that paused because too little arrived: plans `source` (fresh from the balances) into the holding
-   * wallet, puts those steps before the payment, saves the run and goes on with it.
+   * wallet, puts those steps before the payment, saves the run and goes on with it. A Safe's payment only takes money
+   * from that Safe, an account's payment only from a connected wallet.
    */
   addTopUp(id: string, source: TokenAmount): Promise<void>;
-  /** Ends a payment that hasn't gone out without paying: the money stays, and the run can't be resumed. Sends nothing. */
+  /**
+   * Ends a payment that hasn't gone out without paying: the money stays, and the run can't be resumed. Sends nothing.
+   * When it has a request in a Safe, the executor first proves from the chain that this can't pay any more.
+   */
   keepMoney(id: string): Promise<void>;
   /**
    * For a payment that may or may not have been sent: sends it again at its first try's nonce while that is unused,
@@ -118,6 +131,8 @@ interface Engine {
   wallet: WalletStatus;
   priceFor: ReturnType<typeof usePriceMap>["priceFor"];
   execution: ReturnType<typeof useConsolidationExecution>;
+  /** Which of these wallets are smart wallets, read from the chain now. */
+  detectSmart: (addresses: readonly Address[]) => Promise<SmartAccount[]>;
 }
 
 /** How far wagmi is with the wallet client, which it asks the connector for after mounting and after every switch. */
@@ -308,7 +323,11 @@ function createTabRuns(): TabRuns {
   };
 
   /** The run to go on with, as it is stored now; null when it can't go on. */
-  const prepareContinue = async (id: string, action: "continue" | "skip"): Promise<PreparedRun | null> => {
+  const prepareContinue = async (
+    id: string,
+    action: "continue" | "skip",
+    askAgain?: Hex,
+  ): Promise<PreparedRun | null> => {
     await waitForWallet();
     // Reads storage again, with what this tab couldn't store yet on top: that may have a hash that isn't stored.
     const state = findRecord(getRecords(), id);
@@ -319,7 +338,8 @@ function createTabRuns(): TabRuns {
     if (!hasWallet(id)) return null;
     const { executeOrResume, retryFailedStep, skipFailedStep } = execution;
     const hasFailed = state.plan.some((step) => step.status === "failed");
-    const execute = action === "skip" ? skipFailedStep : hasFailed ? retryFailedStep : executeOrResume;
+    const goOn = hasFailed ? retryFailedStep : executeOrResume;
+    const execute = action === "skip" ? skipFailedStep : askAgain ? () => execution.askAgain(askAgain) : goOn;
     return { isNew: false, run: { state, ...ownOf(id) }, execution, execute };
   };
 
@@ -346,12 +366,14 @@ function createTabRuns(): TabRuns {
       fail(id, NOT_SHORT);
       return null;
     }
-    const { connected, priceFor } = engine.current;
+    const { connected, priceFor, detectSmart } = engine.current;
     const accounts = toAccountsMap(state.accounts);
-    // A Safe is never connected itself, only its owners are.
-    const isConnected = connected.some((address) => isAddressEqual(address, source.walletAddress));
-    if (!isConnected || accountFor(accounts, source.walletAddress).kind === "safe") {
-      fail(id, NOT_CONNECTED);
+    const scope = runScope(state);
+    // A Safe is never connected itself, only its owners are: who has to sign is checked below, with the new steps.
+    const isConnected =
+      scope.kind === "safe" || connected.some((address) => isAddressEqual(address, source.walletAddress));
+    if (!isConnected || holdersForScope([source.walletAddress], accounts, scope).length === 0) {
+      fail(id, scope.kind === "safe" ? NOT_THIS_SAFE : NOT_CONNECTED);
       return null;
     }
     if (!hasWallet(id)) return null;
@@ -371,20 +393,15 @@ function createTabRuns(): TabRuns {
 
     let next: ConsolidationState;
     try {
-      const steps: TransactionStep[] = inPlace
-        ? []
-        : await planConsolidation(
-            [source],
-            state.destinationToken,
-            connected,
-            undefined,
-            accounts,
-            undefined,
-            undefined,
-            undefined,
-            heldForPayment(state),
-          );
-      next = insertTopUp(state, steps, source, priceFor);
+      let known = state;
+      let steps: TransactionStep[] = [];
+      if (!inPlace) {
+        // A wallet connected since the run was planned isn't in its accounts, and would count as a plain one.
+        const unknown = connected.filter((address) => !accounts.has(address.toLowerCase()));
+        known = withSmartAccounts(state, await detectSmart(unknown));
+        steps = await planTopUp(known, source, connected);
+      }
+      next = insertTopUp(known, steps, source, priceFor);
       if (missingAfterTopUp(next) > 0n) {
         // Nothing was added: what is missing is still all of it.
         const need = paymentNeed(payment);
@@ -496,6 +513,7 @@ function createTabRuns(): TabRuns {
     },
     resume: goOn,
     retry: goOn,
+    askAgain: (id, safeTxHash) => perform(id, () => prepareContinue(id, "continue", safeTxHash)),
     skip: (id) => perform(id, () => prepareContinue(id, "skip")),
     replan: () => {
       store.set({ startError: null });
@@ -506,9 +524,24 @@ function createTabRuns(): TabRuns {
       perform(id, async () => {
         const state = findRecord(getRecords(), id);
         if (!state) return null;
-        const kept = withKeptMoney(state);
+        const step = paymentStep(state);
+        const execution = step?.execution;
+        const hasRequest =
+          execution?.via === "safe" && state.metadata?.safe?.proposals?.[execution.batchId] !== undefined;
+        // Not from the page, nor from what an earlier try saved.
+        const unpaid = paymentPause(state) && hasRequest ? await provenUnpaid(state) : state;
+        // What replaced the request may have spent the money, as when the owners paid by hand.
+        const isPlaceUnknown =
+          step !== undefined &&
+          unpaid !== null &&
+          hasRequest &&
+          !(await isStillThere({
+            ...step.inputTokens[0],
+            amount: gatheredAmount(step, unpaid.results, unpaid.plan),
+          }));
+        const kept = unpaid && withKeptMoney(unpaid, isPlaceUnknown);
         if (!kept) {
-          fail(id, paymentPause(state) ? MAYBE_SENT : NOT_PAUSED_AT_PAYMENT);
+          fail(id, !paymentPause(state) ? NOT_PAUSED_AT_PAYMENT : hasRequest ? NOT_PROVEN : MAYBE_SENT);
           return null;
         }
         return changed(id, kept, async () => {});

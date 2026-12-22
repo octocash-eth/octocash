@@ -141,6 +141,10 @@ export interface TransactionStep {
   // no attempt means nothing was sent. Missing when an earlier version tried it.
   tracked?: boolean;
 
+  // Only on a deposit into the Omnibridge: what the receiver held of the delivered token right before it was asked for
+  // or sent, in units. The wait for its delivery counts from there, also when somebody else executes it.
+  deliveryBaseline?: string;
+
   // Gas top-up specific (only for gas-topup and gas-topup-wait steps)
   gasTopUpDestinations?: { chainId: number; address: Address; amountWei: string }[];
 
@@ -267,8 +271,8 @@ export interface SendCallsBundleRecord {
 
 /**
  * Persisted record of one Safe proposal (one per batch group), enough to
- * resume after a tab close: reconcile against the Transaction Service, keep
- * awaiting confirmations, or execute with the stored payload and signatures.
+ * resume after a tab close: reconcile against the Transaction Service, pause
+ * again for confirmations, or execute with the stored payload and signatures.
  */
 export interface SafeProposalRecord {
   chainId: number;
@@ -279,10 +283,33 @@ export interface SafeProposalRecord {
   safeNonce: number;
   /** Earlier versions of this transaction at the same Safe nonce; one of those may still be executed instead. */
   replacedTxHashes?: Hex[];
+  /**
+   * Whether this one, or one it replaces at the same nonce, may be in the Safe's queue, where others can execute it.
+   * Set before it is posted. Absent on records of earlier versions: read it with `mayBePosted`.
+   */
+  posted?: boolean;
+  /**
+   * This one replaced a request that would have failed, mostly because its price no longer held. That is why the
+   * owners have to sign again.
+   */
+  refreshed?: true;
   /** Full SafeTx payload (bigints as strings for persistence). */
   tx: { to: Address; value: string; data: Hex; operation: 0 | 1 };
+  /**
+   * What our wallet was asked to send for this step before `tx`, at the same nonce of that wallet. Unlike
+   * `replacedTxHashes` it stays when the Safe's number changes: any of these can still take the wallet's nonce.
+   * Absent on records of earlier versions, which says nothing about whether there was something.
+   */
+  sentBefore?: {
+    txs: SafeProposalRecord["tx"][];
+    /** There may have been more, sent by an earlier version that didn't keep them. */
+    hasUnknown?: true;
+    /** One of them is valid at every number of the Safe. */
+    isAnyNumber?: true;
+  };
+  /** What the Safe needed when it was last read. The chain decides again before sending. */
   threshold: number;
-  /** Collected owner signatures (ours at minimum; merged from the service while polling). */
+  /** Every signature collected so far, also of who may no longer be an owner: those aren't counted or sent. */
   confirmations: { owner: Address; signature: Hex }[];
   /** EOA that submits (and pays gas for) execTransaction — may differ from the signing owner. */
   executor: Address;
@@ -290,6 +317,11 @@ export interface SafeProposalRecord {
   /** When the underlying swap calldata was quoted (staleness gate before exec). */
   quotedAt?: number;
   status: "proposed" | "executing" | "executed" | "superseded";
+  /**
+   * Read from the chain: its number was used by another transaction, or it was executed and did nothing. Neither it nor
+   * a version in `replacedTxHashes` can do anything any more.
+   */
+  outcome?: "replaced" | "failed";
   executedTxHash?: Hex;
 }
 
@@ -339,6 +371,9 @@ export interface PaymentRecord {
   outcome?: "paid" | "not-sent";
   // The holding wallet held less than the run gathered (it spent some elsewhere): what stays there isn't known.
   heldLess?: true;
+  // The money was kept after another transaction replaced the request in the Safe, and less was left there than was
+  // gathered, or that couldn't be read: the owners may have spent it, so nothing says where it is.
+  placeUnknown?: true;
   // Each time the person chose "Send again": what the try before had sent, and whether it went out at that nonce.
   earlierTries?: { at: number; hashes: Hex[]; sameNonce: boolean }[];
 }
@@ -437,6 +472,8 @@ export const ERROR_CODES = {
   BUNDLE_NOT_CONFIRMED: "BUNDLE_NOT_CONFIRMED",
   SAFE_CONFIRMATION_TIMEOUT: "SAFE_CONFIRMATION_TIMEOUT",
   SAFE_TX_SUPERSEDED: "SAFE_TX_SUPERSEDED",
+  SAFE_QUEUE_BLOCKED: "SAFE_QUEUE_BLOCKED",
+  SAFE_SIGNATURE_REFUSED: "SAFE_SIGNATURE_REFUSED",
   SAFE_NOT_OWNER: "SAFE_NOT_OWNER",
   SAFE_SERVICE_ERROR: "SAFE_SERVICE_ERROR",
   PLANNING_ERROR: "PLANNING_ERROR",

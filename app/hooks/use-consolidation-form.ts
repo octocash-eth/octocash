@@ -11,10 +11,12 @@ import { getRailgunTokenOptions } from "~/data/railgun";
 import { supportedChains } from "~/data/supported-chains";
 import { USDC } from "~/data/token-contracts";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
+import type { SafeCheck } from "~/hooks/use-enabled-safe-accounts";
 import { useEnabledSafes } from "~/hooks/use-enabled-safes";
-import { type AccountsMap, accountFor, type WalletAccount } from "~/lib/accounts";
+import { type AccountsMap, accountFor, controlledOn, type WalletAccount } from "~/lib/accounts";
 import { isRailgunAddress } from "~/lib/railgun";
 import type { DashboardForm, RunRequest } from "~/lib/run-record";
+import { scopeOfSources } from "~/lib/run-scope";
 import { capToBalance, getTokenId } from "~/lib/tokens";
 import type { DestinationToken, SourceToken, TokenAmount } from "~/lib/types";
 
@@ -54,17 +56,14 @@ export interface ConsolidationForm {
   amountReason: string | null;
 }
 
-/** Where the enabled Safes are: still being loaded, failed to load, or loaded (also when there are none). */
-export type SafesStatus = "loading" | "failed" | "loaded";
-
 interface Options {
   /** The tokens on the dashboard. */
   tokens: TokenAmount[];
   /** Which of them are selected. */
   rowSelection: RowSelectionState;
   accounts?: AccountsMap;
-  /** Of the enabled Safes in `accounts`; "loaded" when not given. */
-  safesStatus?: SafesStatus;
+  /** How far each enabled Safe in `accounts` got, by lowercase address. One that isn't in it counts as read. */
+  safeChecks?: ReadonlyMap<string, SafeCheck>;
   usdOf: (token: TokenAmount) => number | undefined;
 }
 
@@ -115,7 +114,7 @@ export function useConsolidationForm({
   tokens,
   rowSelection,
   accounts,
-  safesStatus = "loaded",
+  safeChecks,
   usdOf,
 }: Options): ConsolidationForm {
   const [form, updateForm] = useDashboardForm();
@@ -136,8 +135,8 @@ export function useConsolidationForm({
   );
 
   // Safe mode: every selected token is in a Safe (the Addresses / Safes tabs never mix them). Planning then only
-  // accepts a Safe in between, so the chain must be one where a source Safe, or the destination Safe, is deployed and
-  // controlled.
+  // accepts the source Safe in between. This still offers the chains of the destination Safe too; planning refuses one
+  // where the source Safe isn't.
   const safeMode = selected.length > 0 && selected.every((token) => isSafe(accounts, token.walletAddress));
 
   const [enabledSafes] = useEnabledSafes();
@@ -149,17 +148,25 @@ export function useConsolidationForm({
   const isShown = form.isDestinationShown === true && !isDefaultFor.current(form);
   const chosen = form.destination;
 
+  // Tokens of a Safe also show where it couldn't be checked again, but nothing is planned with them there.
+  const uncheckedToken = selected.find(
+    ({ walletAddress, chainId }) =>
+      safeChecks?.get(walletAddress.toLowerCase())?.failedChainIds.includes(chainId) &&
+      !controlledOn(accountFor(accounts, walletAddress), chainId),
+  );
+
   // Until the panel has shown a destination, the defaults; after that, what is stored, emptied where not allowed.
   let walletAddress = isShown ? chosen.walletAddress : connected[0] ? getAddress(connected[0]) : undefined;
   let note = isShown ? (form.destinationNote ?? null) : null;
   // A destination chosen as a Safe is never sent to as a plain address: it waits for the Safe, or empties.
   let isSafeLoading = false;
   if (isShown && walletAddress && isChosenSafe(form, enabledSafes, walletAddress) && !isSafe(accounts, walletAddress)) {
+    const check = safeChecks?.get(walletAddress.toLowerCase());
     const reason = !enabledSafes.includes(walletAddress.toLowerCase())
       ? SAFE_TURNED_OFF
-      : safesStatus === "loading"
+      : check?.status === "loading"
         ? null
-        : safesStatus === "failed"
+        : check?.status === "unread" || check?.failedChainIds.length
           ? SAFE_NOT_LOADED
           : SAFE_NOT_CONTROLLED;
     if (reason) {
@@ -169,6 +176,17 @@ export function useConsolidationForm({
       isSafeLoading = true;
     }
   }
+
+  /** Whether `chainId` would be allowed if every network that didn't answer for the Safes of this run had. */
+  const isUnchecked = (chainId: number): boolean => {
+    const didFail = (address: string | undefined) =>
+      !!address && !!safeChecks?.get(address.toLowerCase())?.failedChainIds.includes(chainId);
+    const isToSafe = isSafe(accounts, walletAddress);
+    if (isToSafe && !didFail(walletAddress) && !controlledOn(accountFor(accounts, walletAddress as Address), chainId)) {
+      return false;
+    }
+    return (isToSafe && didFail(walletAddress)) || (safeMode && selected.some((t) => didFail(t.walletAddress)));
+  };
 
   const allowedChainIds = React.useMemo(() => {
     if (!safeMode) return undefined;
@@ -185,6 +203,8 @@ export function useConsolidationForm({
   }, [safeMode, selected, accounts, walletAddress]);
 
   const chainIds = destinationChainIds(walletAddress, accounts, allowedChainIds);
+  // Not stored with the destination: it passes when the Safe is checked again.
+  let uncheckedNote: string | null = null;
   let chainId: number | undefined;
   let tokenInfo: DestinationSelection["tokenInfo"];
   if (!isShown) {
@@ -194,6 +214,10 @@ export function useConsolidationForm({
     // Nothing is known yet of where that Safe is; and without a wallet, where it was is kept.
     chainId = chosen.chainId;
     tokenInfo = chosen.tokenInfo;
+  } else if (chosen.chainId !== undefined && !chainIds.includes(chosen.chainId) && isUnchecked(chosen.chainId)) {
+    chainId = chosen.chainId;
+    tokenInfo = chosen.tokenInfo;
+    uncheckedNote = `We couldn't check your Safe on ${chainName(chosen.chainId)}. Try again, or choose another chain.`;
   } else if (chosen.chainId !== undefined && !chainIds.includes(chosen.chainId)) {
     note = `${chainName(chosen.chainId)} can't receive these tokens any more. Choose another chain.`;
   } else {
@@ -243,13 +267,14 @@ export function useConsolidationForm({
   );
   const selectedUsd = sources.reduce((sum, { token, amount }) => sum + (usdOf({ ...token, amount }) ?? 0), 0);
 
+  const isBlocked = uncheckedNote !== null || uncheckedToken !== undefined;
   const request = React.useMemo<RunRequest | null>(() => {
     const { walletAddress: wallet = "", chainId, tokenInfo } = destination;
     const isRailgun = isRailgunAddress(wallet);
     if (hasAmountError || sources.length === 0 || !chainId || !tokenInfo) return null;
     if (!isRailgun && !isAddress(wallet)) return null;
     if (isRailgun && !betaAccepted) return null;
-    if (isSafeLoading) return null;
+    if (isSafeLoading || isBlocked) return null;
     if (!isRailgun && isChosenSafe(form, enabledSafes, wallet) && !isSafe(accounts, wallet)) return null;
 
     const sourceTokens: SourceToken[] = sources.map(({ token, amount }) => ({
@@ -274,12 +299,24 @@ export function useConsolidationForm({
     return {
       id: `consolidation-${Date.now()}`,
       kind: "consolidation",
+      scope: scopeOfSources(sourceTokens, accounts),
       sourceTokens,
       destinationToken,
       accounts,
       form: { ...form, isFromSafes: safeMode, isToSafe: !isRailgun && isSafe(accounts, wallet) },
     };
-  }, [destination, hasAmountError, sources, betaAccepted, accounts, form, safeMode, isSafeLoading, enabledSafes]);
+  }, [
+    destination,
+    hasAmountError,
+    sources,
+    betaAccepted,
+    accounts,
+    form,
+    safeMode,
+    isSafeLoading,
+    isBlocked,
+    enabledSafes,
+  ]);
 
   const setAmount = React.useCallback(
     (tokenId: string, value: string) => updateForm((f) => ({ ...f, amounts: { ...f.amounts, [tokenId]: value } })),
@@ -324,8 +361,13 @@ export function useConsolidationForm({
       : null;
   const blockedReason = request
     ? null
-    : (amountReason ?? (isSafeLoading ? SAFE_LOADING : destinationReason(destination, betaAccepted, note)));
-  const destinationNote = useStableNote(note, walletAddress === undefined ? "wallet" : "chain");
+    : (amountReason ??
+      (uncheckedToken
+        ? `We couldn't check your Safe on ${chainName(uncheckedToken.chainId)}. Try again, or leave out its tokens there.`
+        : isSafeLoading
+          ? SAFE_LOADING
+          : (uncheckedNote ?? destinationReason(destination, betaAccepted, note))));
+  const destinationNote = useStableNote(uncheckedNote ?? note, walletAddress === undefined ? "wallet" : "chain");
 
   return {
     blockedReason,

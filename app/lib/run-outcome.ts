@@ -3,6 +3,7 @@ import { gnosis } from "viem/chains";
 import { isSmartAccount, toAccountsMap } from "./accounts";
 import { isHeldLess } from "./payment";
 import { priceKey, WAIT_STEPS } from "./run-record";
+import { mayBePosted } from "./safe";
 import { attemptSender, bundleKey, depositOrder, maySendPartly, surelyNothingPaid } from "./send-attempt";
 import { consolidateTokenAmounts, isSameToken } from "./tokens";
 import {
@@ -79,6 +80,8 @@ export interface SourceOutcome {
   feeChainIds: number[];
   unsure: bigint;
   short: bigint;
+  /** It isn't known whether what is kept is still in the wallet. */
+  isPlaceUnknown?: true;
 }
 
 /**
@@ -94,6 +97,8 @@ export type Leftover = {
   token: TokenAmount;
   /** The amount isn't known. */
   isAmountUnknown?: true;
+  /** Nor whether any of it is still in the wallet. */
+  isPlaceUnknown?: true;
 } & (
   | { /** Never left the wallet. */ kind: "kept" }
   | { /** Moved or swapped, but the step after that was skipped. */ kind: "halfway" }
@@ -122,6 +127,7 @@ const NOTHING_SENT = new Set<string>([
   ERROR_CODES.EXTERNAL_API_ERROR,
   ERROR_CODES.SAFE_NOT_DEPLOYED,
   ERROR_CODES.SAFE_NOT_OWNER,
+  ERROR_CODES.SAFE_QUEUE_BLOCKED,
   ERROR_CODES.SMART_ACCOUNT_NOT_DEPLOYED,
 ]);
 /** These are about something that was sent or proposed. */
@@ -133,6 +139,7 @@ const MAYBE_SENT = new Set<string>([
   ERROR_CODES.BUNDLE_NOT_CONFIRMED,
   ERROR_CODES.SAFE_CONFIRMATION_TIMEOUT,
   ERROR_CODES.SAFE_TX_SUPERSEDED,
+  ERROR_CODES.SAFE_SIGNATURE_REFUSED,
   ERROR_CODES.SAFE_SERVICE_ERROR,
 ]);
 
@@ -145,6 +152,12 @@ function hashOf(state: ConsolidationState, step: TransactionStep): string | unde
   return sentHash(state, step) ?? (sent.filter((entry) => entry.isFinalCall).at(-1) ?? sent.at(-1))?.hash;
 }
 
+/** Whether it is certain that another transaction used the number of the step's request in its Safe. */
+export function isReplacedInSafe(state: ConsolidationState, step: TransactionStep): boolean {
+  const { execution } = step;
+  return execution?.via === "safe" && state.metadata?.safe?.proposals?.[execution.batchId]?.outcome === "replaced";
+}
+
 /** Whether it is certain that nothing of a step that isn't done was sent. When in doubt it isn't. */
 function isSurelyUnsent(state: ConsolidationState, step: TransactionStep): boolean {
   if (WAIT_STEPS.has(step.type) || step.status === "pending") return true;
@@ -152,6 +165,10 @@ function isSurelyUnsent(state: ConsolidationState, step: TransactionStep): boole
 
   // Any trace of a request. One that the wallet refused is taken off the step again.
   const { safe, smart } = state.metadata ?? {};
+  // The chain showed that its request did nothing, and never can. A payment sent again has tries from before it.
+  const wasSentAgain = step.exactAmount !== undefined && (state.payment?.earlierTries?.length ?? 0) > 0;
+  if (step.execution?.via === "safe" && safe?.proposals?.[step.execution.batchId]?.outcome && !wasSentAgain)
+    return true;
   const items = step.type === "gas-topup" ? [...depositOrder(step).keys()] : [0];
   const isSubmitted =
     safe?.proposals?.[step.execution?.batchId ?? step.id] !== undefined ||
@@ -165,12 +182,14 @@ function isSurelyUnsent(state: ConsolidationState, step: TransactionStep): boole
 
   if (step.attempt) return isNormalWallet && isAttemptUnpaid(state, step, step.attempt);
   if (step.retryHints || hashOf(state, step)) return false;
-  if (step.execution?.via === "safe" && step.execution.threshold === 1 && code === ERROR_CODES.USER_REJECTED) {
-    // Without co-signers the proposal is never posted, so only the request that was refused could have executed it.
+  const isNotAsked = code === ERROR_CODES.USER_REJECTED || code === ERROR_CODES.SAFE_QUEUE_BLOCKED;
+  if (step.execution?.via === "safe" && isNotAsked) {
+    // Only a request to the wallet can have executed a proposal that was never posted. The last one was refused, or
+    // never made because it wasn't the proposal's turn.
     const proposal = safe?.proposals?.[step.execution.batchId];
     // One posted earlier for this nonce, with our signature, anybody can execute now.
     const isOnlyOne = !proposal?.replacedTxHashes?.length;
-    if (proposal?.threshold === 1 && isOnlyOne && savesRequests) return true;
+    if (proposal && !mayBePosted(proposal) && isOnlyOne && savesRequests) return true;
   }
   if (isSubmitted) return false;
 
@@ -405,12 +424,14 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
       token.chainId === pay.chainId &&
       token.token.toLowerCase() === pay.outputToken.token.toLowerCase() &&
       token.walletAddress.toLowerCase() === holding.toLowerCase();
-    if (heldLess) {
+    const placeUnknown = state.payment?.placeUnknown ? ({ isPlaceUnknown: true } as const) : {};
+    if (heldLess || state.payment?.placeUnknown) {
       for (const [index, leftover] of leftovers.entries()) {
         if ((leftover.kind === "kept" || leftover.kind === "halfway") && isInHolding(leftover.token)) {
-          leftovers[index] = { ...leftover, isAmountUnknown: true };
+          leftovers[index] = { ...leftover, isAmountUnknown: true, ...placeUnknown };
         }
       }
+      for (const source of sources) if (isInHolding(source.token)) Object.assign(source, placeUnknown);
     }
     const { fate } = payment;
     const isLivePayment = fate === "done" || fate === "open";
@@ -460,7 +481,7 @@ function divideSources(
   isAtDestination: (token: TokenAmount) => boolean,
 ): SourceOutcome[] {
   const { sourceTokens, plan } = state;
-  type Part = Exclude<keyof SourceOutcome, "token" | "feeChainIds">;
+  type Part = Exclude<keyof SourceOutcome, "token" | "feeChainIds" | "isPlaceUnknown">;
   const PART: Record<StepFate, Part> = {
     done: "used",
     open: "used",
@@ -584,12 +605,16 @@ function unnotedPlace(state: ConsolidationState, stopped: TransactionStep): Mone
   };
 }
 
-/** Where the money of the step that stopped is. Null unless it is certain that nothing of that step was sent. */
+/**
+ * Where the money of the step that stopped is. Null unless it is certain that nothing of that step was sent, and that no
+ * other transaction replaced it in its Safe: that one may have spent the money.
+ */
 export function moneyPlace(state: ConsolidationState): MoneyPlace | null {
   // More than one when they were sent as a batch.
   const stopped = state.plan.filter((step) => step.status === "failed");
   const [first] = stopped;
   if (!first || !stopped.every((step) => isSurelyUnsent(state, step) && !isShort(step))) return null;
+  if (stopped.some((step) => isReplacedInSafe(state, step))) return null;
 
   if (WAIT_STEPS.has(first.type) || CLAIMS.has(first.type)) {
     if (first.inputTokens.length === 0) return unnotedPlace(state, first);

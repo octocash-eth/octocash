@@ -37,6 +37,7 @@ function entry(over: Partial<HistoryEntry> = {}): HistoryEntry {
     status: "completed",
     needsAttention: false,
     statusLine: null,
+    wait: null,
     sources,
     result: usdc(1990),
     resultIsActual: true,

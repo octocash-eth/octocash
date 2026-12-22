@@ -1,5 +1,5 @@
 import type { Account, Address, Call, Chain, Client, Hex, HttpTransport, WalletClient } from "viem";
-import { BaseError, ExecutionRevertedError, encodeFunctionData, parseAbi } from "viem";
+import { BaseError, decodeErrorResult, ExecutionRevertedError, encodeFunctionData, isHex, parseAbi } from "viem";
 import {
   estimateGas,
   getTransactionCount,
@@ -356,6 +356,20 @@ export const switchChain = async (client: WalletClient<HttpTransport, Chain, Acc
   }
 };
 
+/** Why a transaction would revert. Some nodes give the reason only in the data of the error. */
+function revertReason(reverted: ExecutionRevertedError): string {
+  const text = reverted.details || reverted.shortMessage;
+  if (!/^execution reverted( for an unknown reason)?\.?$/i.test(text)) return text;
+  const withData = reverted.walk((error) => isHex((error as { data?: unknown } | null)?.data));
+  const data = (withData as { data?: unknown } | null)?.data;
+  try {
+    const { errorName, args } = decodeErrorResult({ abi: [], data: isHex(data) ? data : "0x" });
+    return errorName === "Error" && args?.[0] ? String(args[0]) : text;
+  } catch {
+    return text;
+  }
+}
+
 /**
  * Estimates gas for a transaction and sends it with a 20% buffer.
  * Also sets explicit maxFeePerGas/maxPriorityFeePerGas for precise cost control.
@@ -418,7 +432,7 @@ export const estimateAndSendTransaction = async (
     // thousands of ETH). Abort with the decoded revert reason instead.
     const reverted = err instanceof BaseError ? err.walk((e) => e instanceof ExecutionRevertedError) : undefined;
     if (reverted) {
-      const reason = (reverted as ExecutionRevertedError).details || (reverted as ExecutionRevertedError).shortMessage;
+      const reason = revertReason(reverted as ExecutionRevertedError);
       throw new SendCallsError(`Transaction would revert: ${reason}`, { cause: err });
     }
     // Transient RPC failure (rate limit, network) — proceed without an

@@ -19,7 +19,11 @@ vi.mock("~/lib/delora", async (importOriginal) => ({
 vi.mock("~/lib/cctp");
 vi.mock("~/lib/omnibridge");
 vi.mock("~/lib/gas-refuel");
-vi.mock("~/lib/api/safe-transaction-service", () => ({ getSafeTx: vi.fn(), proposeSafeTx: vi.fn() }));
+vi.mock("~/lib/api/safe-transaction-service", () => ({
+  getPendingSafeTxs: vi.fn(async () => []),
+  getSafeTx: vi.fn(),
+  proposeSafeTx: vi.fn(),
+}));
 vi.mock("~/lib/safe", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/lib/safe")>()),
   readSafeInfo: vi.fn(),
@@ -57,7 +61,7 @@ vi.mock("~/hooks/use-token", () => ({ useToken: () => ({ data: undefined }) }));
 vi.mock("~/context/currency-provider", () => ({ useFormatFiat: () => (usd: number) => `$${usd.toFixed(2)}` }));
 
 import { getTransactionCount, waitForTransactionReceipt } from "viem/actions";
-import { getSafeTx, proposeSafeTx } from "~/lib/api/safe-transaction-service";
+import { getPendingSafeTxs, getSafeTx, proposeSafeTx } from "~/lib/api/safe-transaction-service";
 import { executeDeloraSwap } from "~/lib/delora";
 import { executeConsolidationPlan } from "~/lib/execution";
 import { getNativeBalance } from "~/lib/gas";
@@ -413,6 +417,51 @@ describe("C: the owner of a Safe rejects the execution", () => {
     expect(sendTransaction).toHaveBeenCalledTimes(1);
     expect(paused.plan[0].error?.code).toBe("USER_REJECTED");
     await expectCantTell(paused);
+  });
+
+  describe("planned with one signature, posted because two were needed, and then one is enough", () => {
+    const posted = async (post: () => Promise<void> = async () => {}) => {
+      const state = safeRun(1);
+      safeRun(2); // what the Safe needs now
+      vi.mocked(signSafeTx).mockResolvedValue("0x5170");
+      vi.mocked(proposeSafeTx).mockImplementationOnce(async () => {
+        safeRun(1); // and what it needs from then on
+        await post();
+      });
+      vi.mocked(getSafeTx).mockResolvedValue({
+        isExecuted: false,
+        confirmations: [{ owner: WALLET, signature: "0x5170" }],
+        confirmationsRequired: 2, // the service is behind
+      } as never);
+      return execute(state);
+    };
+
+    test("an earlier transaction goes first: the others can still execute ours", async () => {
+      vi.mocked(getPendingSafeTxs).mockResolvedValueOnce([{ nonce: 7, safeTxHash: h(70) } as never]);
+      const paused = await posted();
+      expect(proposeSafeTx).toHaveBeenCalledTimes(1);
+      expect(paused.plan[0].error?.code).toBe("SAFE_QUEUE_BLOCKED");
+      expect(paused.metadata?.safe?.proposals?.batch).toMatchObject({ safeNonce: 8, threshold: 1, posted: true });
+      await expectCantTell(paused);
+    });
+
+    test("the owner rejects the execution: the others can still execute it", async () => {
+      sendTransaction.mockRejectedValueOnce(rejection());
+      const paused = await posted();
+      expect(proposeSafeTx).toHaveBeenCalledTimes(1);
+      expect(paused.plan[0].error?.code).toBe("USER_REJECTED");
+      expect(paused.metadata?.safe?.proposals?.batch).toMatchObject({ status: "executing", threshold: 1 });
+      await expectCantTell(paused);
+    });
+
+    test("the post got no answer, so it may have arrived", async () => {
+      const failed = await posted(() => Promise.reject(new Error("down")));
+      expect(failed.metadata?.safe?.proposals?.batch).toMatchObject({ posted: true });
+      sendTransaction.mockRejectedValueOnce(rejection());
+      const paused = await execute(withRetry(failed));
+      expect(paused.plan[0].error?.code).toBe("USER_REJECTED");
+      await expectCantTell(paused);
+    });
   });
 });
 

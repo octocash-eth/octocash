@@ -15,7 +15,16 @@ import { getSafeTx, type SafeServiceTx } from "./api/safe-transaction-service";
 import { RunNotSavedError, SendUncertainError } from "./errors";
 import { callKey } from "./paid-calls";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
-import { findSafeExecution, readSafeInfo, type SafeExecution, SafeTxSupersededError, safeExecutionsIn } from "./safe";
+import {
+  findSafeExecution,
+  isExecutionOf,
+  isValidAtAnyNumber,
+  mayBePosted,
+  readSafeInfo,
+  type SafeExecution,
+  SafeTxSupersededError,
+  safeExecutionsIn,
+} from "./safe";
 import type { AttemptHooks, RetryHints } from "./send-calls";
 import type {
   ConsolidationState,
@@ -43,8 +52,11 @@ export type AttemptOutcome =
 /** What became of a Safe proposal or a smart-wallet bundle. */
 export type SubmittedOutcome =
   | { kind: "settled"; hash: Hex } // on chain; use its receipt
-  | { kind: "open" } // still waiting; go on to the send path, without balance checks
-  | { kind: "none" } // nothing submitted, or it verifiably failed
+  // Still waiting; go on to the send path, without balance checks. `isSendOver`: what our wallet sent for it did nothing
+  // and never can. `retryHints`: that can still land, so a new one has to replace it.
+  | { kind: "open"; isSendOver?: true; retryHints?: RetryHints }
+  // Nothing submitted, or it verifiably failed. `isProven`: the chain shows that a Safe's request did nothing and never can.
+  | { kind: "none"; isProven?: true; retryHints?: RetryHints }
   | { kind: "uncertain" };
 
 /** Where a top-up's deposits go, in the order they are sent: this chain first. Their index is the `item` of an attempt. */
@@ -381,22 +393,138 @@ export async function resolveAttempt(
  * `walletClient` resolves bundle ids, which only the wallet itself knows.
  *
  * Saves what it finds on the record in `state`. Throws `SafeTxSupersededError`
- * when another transaction took the proposal's place in the Safe.
+ * when a request that other owners have can't be executed any more: they only get
+ * a new one when the person asks for that, which `askAgain` says with the hash of the old one.
  */
 export async function settleSubmitted(
   step: TransactionStep,
   state: ConsolidationState,
   walletClient?: WalletClient<HttpTransport, Chain, Account>,
+  askAgain?: Hex,
 ): Promise<SubmittedOutcome> {
   return step.execution?.via === "safe"
-    ? settleProposal(step, step.execution, state)
+    ? settleProposal(step, step.execution, state, askAgain)
     : settleBundle(step, state, walletClient);
+}
+
+/**
+ * Whether what our wallet sent for a Safe's request can still land after the request's number is used, as far as the
+ * run knows. {@link settleSafeSend} asks the chain.
+ */
+export function mayOutliveNumber(step: TransactionStep, record: SafeProposalRecord): boolean {
+  if (record.outcome || !isValidAtAnyNumber(record)) return false;
+  return Boolean(step.attempt || step.retryHints || step.transactionHash);
+}
+
+/** What became of the execTransaction that our own wallet sent for a Safe's request. */
+type SafeSend =
+  | { kind: "over" } // it did nothing, and can't land any more
+  | { kind: "settled"; hash: Hex }
+  | { kind: "pending"; retryHints: RetryHints } // it can land, unless another one takes its wallet nonce
+  | { kind: "unknown" };
+
+/**
+ * Decides whether what our wallet sent for a request can still move money once the request's number is used. This is
+ * the only place that does: nothing may be called over, unpaid or replaced without it.
+ *
+ * With only real signatures the number decides, so it is over. Sent with the sentinel, it stays valid at every later
+ * number. Then only the wallet's own nonce ends it: one transaction gets that nonce, so what matters is which.
+ */
+async function settleSafeSend(step: TransactionStep, record: SafeProposalRecord): Promise<SafeSend> {
+  if (!mayOutliveNumber(step, record)) return { kind: "over" };
+  const { chainId, safeAddress, executor } = record;
+  const { attempt } = step;
+  // Something else went out before it, at another nonce.
+  if (attempt?.earlier?.length || attempt?.unanswered) return { kind: "unknown" };
+
+  const sent = attempt ? attempt.sent : [{ hash: step.transactionHash as Hex | undefined, cancelled: false }];
+  // These share one nonce, so one that was mined is proof about all of them.
+  for (const { hash, cancelled } of sent) {
+    if (cancelled) return { kind: "over" };
+    const status = hash && (await receiptStatus(chainId, hash, safeAddress));
+    if (hash && status === "confirmed") return { kind: "settled", hash };
+    if (status === "failed") return { kind: "over" };
+  }
+
+  const nonce = attempt ? attempt.nonce : step.retryHints?.nonce;
+  if (nonce === undefined) return { kind: "unknown" };
+  try {
+    const latest = await retryOnRateLimit(() =>
+      getPublicClient(chainId).getTransactionCount({ address: executor, blockTag: "latest" }),
+    );
+    if (latest <= nonce) {
+      const last = attempt?.sent.at(-1) ?? step.retryHints;
+      // 0 when no fee was saved: the send path takes the higher of this and the current fee.
+      const maxFeePerGas = last?.maxFeePerGas ?? 0n;
+      return {
+        kind: "pending",
+        retryHints: { nonce, maxFeePerGas, maxPriorityFeePerGas: last?.maxPriorityFeePerGas },
+      };
+    }
+    // Sped up in the wallet it has another hash, so a used nonce alone proves nothing.
+    const used = await findByWalletNonce(chainId, executor, nonce);
+    if (!used.to || !isAddressEqual(used.to, safeAddress)) {
+      // A call to the wallet itself can hold ours.
+      const isWrapped = used.to !== null && isAddressEqual(used.to, executor) && used.input !== "0x";
+      return { kind: isWrapped ? "unknown" : "over" };
+    }
+    const status = await receiptStatus(chainId, used.hash, safeAddress);
+    if (status === "failed") return { kind: "over" };
+    if (status !== "confirmed") return { kind: "unknown" };
+    // Any version asked for at this nonce can be the one that went through.
+    const { sentBefore } = record;
+    const versions = [record.tx, ...(sentBefore?.txs ?? [])];
+    if (versions.some((tx) => isExecutionOf(tx, used.input))) return { kind: "settled", hash: used.hash };
+    // It can also be a version whose calls aren't saved.
+    return { kind: !sentBefore || sentBefore.hasUnknown ? "unknown" : "over" };
+  } catch (error) {
+    console.warn(`[execution] can't read what wallet ${executor} sent at nonce ${nonce}`, error);
+    return { kind: "unknown" };
+  }
+}
+
+/** First step back when looking for the block that used a wallet's nonce; each next step is four times larger. */
+const WALLET_NONCE_SEARCH_START = 1_000n;
+
+/** The transaction that used `nonce` of `wallet`. Throws when the node can't tell, as without state that old. */
+async function findByWalletNonce(
+  chainId: number,
+  wallet: Address,
+  nonce: number,
+): Promise<{ hash: Hex; to: Address | null; input: Hex }> {
+  const client = getPublicClient(chainId);
+  const usedAt = async (blockNumber: bigint) =>
+    (await retryOnRateLimit(() => client.getTransactionCount({ address: wallet, blockNumber }))) > nonce;
+
+  let used = await client.getBlockNumber({ cacheTime: 0 });
+  if (!(await usedAt(used))) throw new Error(`The node is behind: nonce ${nonce} isn't used yet`);
+  let unused = -1n;
+  for (let back = WALLET_NONCE_SEARCH_START; used - back > 0n; back *= 4n) {
+    const block = used - back;
+    if (!(await usedAt(block))) {
+      unused = block;
+      break;
+    }
+    used = block;
+  }
+  while (used - unused > 1n) {
+    const middle = (used + unused) / 2n;
+    if (await usedAt(middle)) used = middle;
+    else unused = middle;
+  }
+  const { transactions } = await retryOnRateLimit(() =>
+    client.getBlock({ blockNumber: used, includeTransactions: true }),
+  );
+  const found = transactions.find((tx) => tx.nonce === nonce && isAddressEqual(tx.from, wallet));
+  if (!found) throw new Error(`Block ${used} has no transaction of the wallet with nonce ${nonce}`);
+  return found;
 }
 
 async function settleProposal(
   step: TransactionStep,
   execution: SafeStepExecution,
   state: ConsolidationState,
+  askAgain?: Hex,
 ): Promise<SubmittedOutcome> {
   const { batchId, safeAddress, threshold } = execution;
   const save = (record: SafeProposalRecord) => {
@@ -406,14 +534,18 @@ async function settleProposal(
     };
   };
   // Records from before proposals were saved ahead of posting them: co-signers may have one we don't know.
-  const mayBePosted: SubmittedOutcome =
+  const unlessUnknown: SubmittedOutcome =
     step.status === "executing" && threshold > 1 ? { kind: "uncertain" } : { kind: "none" };
 
   const record = state.metadata?.safe?.proposals?.[batchId];
   // Records with prices come from a version that saves a proposal before posting it: without one, none was posted.
-  if (!record) return state.prices ? { kind: "none" } : mayBePosted;
+  if (!record) return state.prices ? { kind: "none" } : unlessUnknown;
   const { chainId, safeTxHash } = record;
   const superseded = record.status === "superseded";
+  const isAsked = askAgain === safeTxHash;
+  // A new request needs proof that the old one is over, and going on with the old one isn't what was asked.
+  const unproven = (cause?: unknown) =>
+    new Error(`ExternalAPIError: Can't read yet what used the number of ${safeTxHash}, nothing was sent`, { cause });
   const settled = (hash: Hex): SubmittedOutcome => {
     save({ ...record, status: "executed", executedTxHash: hash });
     return { kind: "settled", hash };
@@ -434,16 +566,39 @@ async function settleProposal(
     return settled(service.transactionHash);
   }
 
+  const sent = await settleSafeSend(step, record);
+  if (sent.kind === "settled") return settled(sent.hash);
+  if (sent.kind === "unknown") return { kind: "uncertain" };
+  const submitter = execution.executorAddress ?? execution.ownerAddress;
+  // Only the wallet that sent it can replace it.
+  if (sent.kind === "pending" && !isAddressEqual(record.executor, submitter)) return { kind: "uncertain" };
+  const wasSent = mayOutliveNumber(step, record);
+  const open: SubmittedOutcome =
+    sent.kind === "pending"
+      ? { kind: "open", retryHints: sent.retryHints }
+      : { kind: "open", ...(wasSent ? { isSendOver: true as const } : {}) };
+
   let safeNonce: number;
   try {
-    safeNonce = (await readSafeInfo(chainId, safeAddress)).nonce;
-  } catch {
-    // The same proposal can't execute twice, so waiting for it or submitting it
-    // again is safe. A superseded one would be built again, next to ours if that was executed.
-    return superseded ? { kind: "uncertain" } : { kind: "open" };
+    const info = await readSafeInfo(chainId, safeAddress);
+    safeNonce = info.nonce;
+    // The other owners would get a request that they can execute besides ours.
+    if (sent.kind === "pending" && info.threshold > 1) return { kind: "uncertain" };
+  } catch (cause) {
+    if (isAsked || record.outcome) throw unproven(cause);
+    // The same proposal can't execute twice at one number, so waiting for it is safe, and submitting it again as
+    // `open` says. A superseded one would be built again, next to ours if that was executed.
+    return superseded ? { kind: "uncertain" } : open;
   }
   // If this node is behind, the send path sees the newer nonce and looks for our execution then.
-  if (safeNonce <= record.safeNonce) return superseded ? mayBePosted : { kind: "open" };
+  if (safeNonce <= record.safeNonce) {
+    // One that the service refused is made again at the same number, so there is nothing to prove.
+    if (record.outcome || (isAsked && !superseded)) throw unproven();
+    if (!superseded) return open;
+    return unlessUnknown.kind === "none" && sent.kind === "pending"
+      ? { kind: "none", retryHints: sent.retryHints }
+      : unlessUnknown;
+  }
 
   // Also for a superseded record: earlier versions marked one without looking at the events.
   let found: SafeExecution;
@@ -454,10 +609,28 @@ async function settleProposal(
     return { kind: "uncertain" };
   }
   if (found.kind === "success") return settled(found.hash);
-  save({ ...record, status: "superseded" });
-  if (found.kind === "failure") return { kind: "none" };
-  if (superseded) return mayBePosted;
-  throw new SafeTxSupersededError(safeTxHash, "its Safe nonce was consumed by another transaction");
+  const isReplaced = found.kind === "none";
+  // An earlier version can have posted another one since, without saving it.
+  if (isReplaced && superseded && !record.outcome && unlessUnknown.kind === "uncertain") return unlessUnknown;
+  const isShared = mayBePosted(record) && Math.max(threshold, record.threshold) > 1;
+  if (sent.kind === "pending") {
+    // Ours can still land at a later number, so this isn't over. A payment only goes out again when the person says so.
+    if (isShared || (step.exactAmount !== undefined && step.attempt)) return { kind: "uncertain" };
+    save({ ...record, status: "superseded" });
+    return { kind: "none", retryHints: sent.retryHints };
+  }
+  const isSentAgain = step.exactAmount !== undefined && (state.payment?.earlierTries?.length ?? 0) > 0;
+  if (isSentAgain && !wasSent && !record.outcome && isValidAtAnyNumber(record)) {
+    // The person chose to send it again besides the first try, which nothing is known about.
+    save({ ...record, status: "superseded" });
+    return { kind: "none" };
+  }
+  save({ ...record, status: "superseded", outcome: isReplaced ? "replaced" : "failed" });
+  if (isAsked || (!isShared && (superseded || !isReplaced))) return { kind: "none", isProven: true };
+  throw new SafeTxSupersededError(
+    safeTxHash,
+    isReplaced ? "its Safe nonce was consumed by another transaction" : "it was executed, but its calls failed",
+  );
 }
 
 async function settleBundle(

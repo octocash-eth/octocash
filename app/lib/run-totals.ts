@@ -1,6 +1,7 @@
 import { formatUnits, zeroAddress } from "viem";
 import { runOutcome, type StepOutcome } from "./run-outcome";
 import { priceKey, WAIT_STEPS } from "./run-record";
+import { runScope } from "./run-scope";
 import { consolidateTokenAmounts, formatAdaptiveAmount } from "./tokens";
 import type { ConsolidationState, TokenAmount, TransactionStep } from "./types";
 
@@ -23,11 +24,28 @@ export interface RunTotals {
 export function receiverTitle(state: ConsolidationState, tense: "will" | "did"): string {
   const verb = tense === "will" ? "receive" : "received";
   if (state.payment) return tense === "will" ? "They receive exactly" : "They received";
+  const scope = runScope(state);
+  const { walletAddress, railgunAddress } = state.destinationToken;
+  if (scope.kind === "safe" && !railgunAddress && walletAddress.toLowerCase() === scope.safe.toLowerCase()) {
+    return tense === "will" ? "This Safe receives" : "This Safe received";
+  }
   if (state.destinationIsOwn) return `You ${verb}`;
   const third = tense === "will" ? "receives" : verb;
   if (state.destinationToken.railgunAddress) return `The Railgun address ${third}`;
   // Older records don't say whose wallet it was.
   return state.destinationIsOwn === false ? `The external wallet ${third}` : `The destination ${third}`;
+}
+
+/** How to call what goes in. */
+export function usedTitle(state: ConsolidationState, tense: "will" | "did"): string {
+  if (runScope(state).kind === "safe") return tense === "will" ? "From this Safe" : "Used from this Safe";
+  return tense === "will" ? "You use" : "You used";
+}
+
+/** How to call what a payment leaves with the person. */
+export function keptTitle(state: ConsolidationState, tense: "will" | "did"): string {
+  if (runScope(state).kind === "safe") return tense === "will" ? "Stays in this Safe" : "Stayed in this Safe";
+  return tense === "will" ? "You keep" : "You kept";
 }
 
 /** USD value of an amount, with the prices saved in the state. Without any, not even nothing has a value. */

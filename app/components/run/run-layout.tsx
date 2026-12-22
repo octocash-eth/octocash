@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { Alert, AlertTitle } from "~/components/ui/alert";
 import { useActiveRun } from "~/context/run-provider";
+import { runScope } from "~/lib/run-scope";
 import type { ConsolidationState } from "~/lib/types";
 import { cn, formatAddress } from "~/lib/utils";
 
@@ -32,6 +33,16 @@ export function RunLayout({
       </aside>
     </div>
   );
+}
+
+/** The page of a Safe. */
+export const safePage = (safe: string) => `/safe?address=${safe}`;
+
+/** Where a run was made, and where the person goes back to. */
+export function homeOf(state: ConsolidationState | null): { to: string; name: string; back: string } {
+  const scope = state && runScope(state);
+  if (scope?.kind === "safe") return { to: safePage(scope.safe), name: "This Safe", back: "Back to this Safe" };
+  return { to: "/dashboard", name: "Dashboard", back: "Back to dashboard" };
 }
 
 export function InfoCard({ children }: { children: ReactNode }) {

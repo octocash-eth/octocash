@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
-import type { Address } from "viem";
+import type { Address, WalletClient } from "viem";
 import { useWalletClient } from "wagmi";
 import { chains } from "~/data/supported-chains";
 import {
@@ -72,6 +72,10 @@ export async function detectSmartAccounts(
   return detected.filter((account): account is SmartAccount => account !== null);
 }
 
+/** Asks the wallet for {@link detectSmartAccounts}. It is optional there (EIP-5792): refusing only means no batching. */
+export const capabilitiesOf = (walletClient: WalletClient | undefined) => async (address: Address) =>
+  walletClient ? ((await walletClient.getCapabilities({ account: address })) as CapabilitiesByChain) : null;
+
 export function useSmartAccounts(): { smartAccounts: SmartAccount[]; isLoading: boolean } {
   const addresses = useConnectedAddresses();
   const { data: walletClient } = useWalletClient();
@@ -88,14 +92,7 @@ export function useSmartAccounts(): { smartAccounts: SmartAccount[]; isLoading: 
 
   const query = useQuery({
     queryKey: ["smart-accounts", addressesKey, connectorId],
-    queryFn: () =>
-      detectSmartAccounts(addresses, async (address) => {
-        if (!walletClient) return null;
-        // wallet_getCapabilities is optional (EIP-5792); absence or refusal
-        // just means no atomic batching — never let it hide a deployment.
-        const capabilities = await walletClient.getCapabilities({ account: address });
-        return capabilities as CapabilitiesByChain;
-      }),
+    queryFn: () => detectSmartAccounts(addresses, capabilitiesOf(walletClient)),
     enabled: addresses.length > 0 && walletClient !== undefined,
     staleTime: 60_000,
   });

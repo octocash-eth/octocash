@@ -4,6 +4,7 @@ import { MULTI_SEND_CALL_ONLY, multiSendCallOnlyFor, safeAppQueueUrl } from "~/d
 import {
   approvedHashSignature,
   buildSafeTx,
+  callsInSafeTx,
   encodeExecTransaction,
   encodeMultiSendTransactions,
   hashSafeTx,
@@ -44,6 +45,17 @@ describe("encodeMultiSendTransactions", () => {
     const packed = encodeMultiSendTransactions([{ to: OWNER_LOW, value: 5n }]);
     // 0x + op(1) + to(20) + value(32) + dataLength(32) bytes, no data
     expect(packed).toBe(`0x00${OWNER_LOW.slice(2)}${5n.toString(16).padStart(64, "0")}${"0".repeat(64)}`.toLowerCase());
+  });
+});
+
+describe("callsInSafeTx", () => {
+  test.each([
+    ["several, through MultiSend", GOLDEN_INNER_CALLS],
+    ["several, one without data", [{ to: OWNER_LOW, value: 5n, data: "0x" as const }, ...GOLDEN_INNER_CALLS]],
+    ["one", [{ to: OWNER_LOW, value: 7n, data: "0xabcdef" as const }]],
+  ])("gives back the calls it was built from: %s", (_name, calls) => {
+    const lower = (list: Call[]) => list.map((call) => ({ ...call, to: call.to?.toLowerCase() }));
+    expect(lower(callsInSafeTx(buildSafeTx(calls, 3, "1.4.1")))).toEqual(lower(calls));
   });
 });
 

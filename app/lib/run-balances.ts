@@ -1,5 +1,5 @@
 import { consolidateTokenAmounts, formatTokenAmount, getChainName, getTokenBalance } from "./tokens";
-import type { SourceToken } from "./types";
+import type { SourceToken, TokenAmount } from "./types";
 
 /** A read that takes longer counts as one that failed. */
 const READ_TIMEOUT_MS = 10_000;
@@ -8,6 +8,17 @@ function timeout(): Promise<never> {
   return new Promise((_, reject) =>
     setTimeout(() => reject(new Error("Reading the balance took too long")), READ_TIMEOUT_MS),
   );
+}
+
+/** Whether the wallet still has all of `token`. False as well when that can't be read. */
+export async function isStillThere(token: TokenAmount): Promise<boolean> {
+  try {
+    const read = getTokenBalance(token.chainId, token.walletAddress, token.token);
+    return (await Promise.race([read, timeout()])) >= token.amount;
+  } catch (error) {
+    console.warn(`[run] can't read the ${token.symbol} balance on chain ${token.chainId}`, error);
+    return false;
+  }
 }
 
 /**

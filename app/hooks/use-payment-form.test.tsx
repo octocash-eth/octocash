@@ -595,6 +595,7 @@ describe("the request", () => {
     expect(form.holding).toBe(W1);
     expect(form.request).toMatchObject({
       kind: "payment",
+      scope: { kind: "accounts" },
       destinationToken: { token: USDC[BASE], chainId: BASE, walletAddress: W1, decimals: 6 },
       payment: { recipient: R, amount: usdcUnits("2000") },
     });

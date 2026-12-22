@@ -131,6 +131,7 @@ test("review, start, a step that fails, skip it, and the result says what arrive
     actions.openDraft({
       id: "run-1",
       kind: "consolidation",
+      scope: { kind: "accounts" },
       sourceTokens: [usdt, usdc(100)],
       destinationToken: usdc(0, { walletAddress: EXTERNAL }),
     }),

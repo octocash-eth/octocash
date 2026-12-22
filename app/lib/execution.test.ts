@@ -3839,6 +3839,7 @@ describe("gnosis omnibridge steps", () => {
       expect.objectContaining({ token: USDCE_GNOSIS, chainId: GNOSIS }),
       expect.any(Function),
       undefined,
+      expect.any(Function), // saves the balance from before
     );
     expect(finalState.results["gb-in-1"].status).toBe("success");
     expect(finalState.results["gb-in-1"].transactionHash).toBe("0xnewdeposit");

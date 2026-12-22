@@ -9,6 +9,7 @@ export default {
       "/terms",
       "/privacy",
       "/dashboard",
+      "/safes",
       "/history",
       "/run",
       // Add any other routes you want to prerender

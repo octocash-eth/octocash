@@ -31,7 +31,11 @@ vi.mock("./delora", async () => {
 vi.mock("./cctp");
 vi.mock("./omnibridge");
 vi.mock("./gas-refuel");
-vi.mock("./api/safe-transaction-service", () => ({ getSafeTx: vi.fn(), proposeSafeTx: vi.fn() }));
+vi.mock("./api/safe-transaction-service", () => ({
+  getPendingSafeTxs: vi.fn(async () => []),
+  getSafeTx: vi.fn(),
+  proposeSafeTx: vi.fn(),
+}));
 vi.mock("./safe", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./safe")>()),
   readSafeInfo: vi.fn(),

@@ -4,7 +4,9 @@ import { checkedRecord, warnLeftOut } from "./history-record";
 import { gatheredAmount, paymentNeed, paymentStep } from "./payment";
 import { missingText, paymentMayBeOut } from "./payment-topup";
 import { type Received, type RunOutcome, runOutcome } from "./run-outcome";
+import { holderWord } from "./run-scope";
 import { currentPhase, type RunTotals, runTotals, tokenText } from "./run-totals";
+import { type SafeWait, safeRequestOf, waitTitle } from "./safe-wait";
 import { chainNameOf } from "./step-progress";
 import { consolidateTokenAmounts } from "./tokens";
 import {
@@ -15,10 +17,20 @@ import {
   type TransactionStep,
 } from "./types";
 
-export type HistoryStatus = "running" | "paused" | "partial" | "not-sent" | "unsure" | "completed";
+export type HistoryStatus =
+  | "running"
+  | "ready-to-continue"
+  | "waiting-signatures"
+  | "paused"
+  | "partial"
+  | "not-sent"
+  | "unsure"
+  | "completed";
 
 export const STATUS_LABELS: Record<HistoryStatus, string> = {
   running: "In progress",
+  "ready-to-continue": "Ready to continue",
+  "waiting-signatures": "Waiting for signatures",
   paused: "Paused",
   partial: "Partial",
   "not-sent": "Not sent",
@@ -31,8 +43,10 @@ export interface HistoryEntry {
   id: string;
   kind: "consolidation" | "payment";
   status: HistoryStatus;
-  /** Only a paused run: it waits for the person. */
+  /** Only a run that stopped: it waits for the person, or for the other owners of a Safe. */
   needsAttention: boolean;
+  /** Where its request stands in a Safe, when it stopped at one. */
+  wait: SafeWait | null;
   /** One sentence about what stopped or what is going on. Null when completed. */
   statusLine: string | null;
   /** What the person put in, each token of each wallet once. */
@@ -122,10 +136,27 @@ function statusOf(state: ConsolidationState, isRunning: boolean, fate: string | 
   return fate === "unsure" ? "unsure" : "not-sent";
 }
 
+/** The status of a paused run whose request is in a Safe. */
+function waitStatus(wait: SafeWait): HistoryStatus {
+  switch (wait.kind) {
+    case "ready":
+      return wait.isRefused ? "paused" : "ready-to-continue";
+    case "executed":
+      return "ready-to-continue";
+    case "checking":
+    case "waiting":
+    case "not-owner":
+    case "unreachable":
+      return "waiting-signatures";
+    default:
+      return "paused";
+  }
+}
+
 /** Why a payment fell short: what the run gathered was enough, but the wallet holds less now, or too little arrived. */
 function shortReason(state: ConsolidationState, pay: TransactionStep): string {
   return gatheredAmount(pay, state.results, state.plan) >= paymentNeed(pay)
-    ? "the wallet now holds less than it needs"
+    ? `the ${holderWord(state, pay.inputTokens[0].walletAddress)} now holds less than it needs`
     : "less arrived than it needs";
 }
 
@@ -143,7 +174,7 @@ function shortLine(state: ConsolidationState, pay: TransactionStep): string {
   const { outputToken } = pay;
   const money =
     outputToken.token === zeroAddress ? "the money" : `your ${tokenText({ ...outputToken, amount: gathered })}`;
-  const place = `${money} is in your wallet on ${chainNameOf(pay.chainId)}.`;
+  const place = `${money} is in your ${holderWord(state, pay.inputTokens[0].walletAddress)} on ${chainNameOf(pay.chainId)}.`;
   if (paymentMayBeOut(state)) {
     const unsure = `${why} We can't tell if an earlier try was sent.`;
     return isPlaceKnown ? `${unsure} ${place[0].toUpperCase()}${place.slice(1)}` : unsure;
@@ -152,7 +183,11 @@ function shortLine(state: ConsolidationState, pay: TransactionStep): string {
 }
 
 /** The tokens that never left their wallet. Null when it is about something else as well, or not certain. */
-function notMovedLine(leftovers: RunOutcome["leftovers"], failed: TransactionError | undefined): string | null {
+function notMovedLine(
+  state: ConsolidationState,
+  leftovers: RunOutcome["leftovers"],
+  failed: TransactionError | undefined,
+): string | null {
   if (leftovers.length === 0 || !leftovers.every(({ kind, isAmountUnknown }) => kind === "kept" && !isAmountUnknown))
     return null;
   const tokens = consolidateTokenAmounts(leftovers.map(({ token }) => token));
@@ -160,10 +195,11 @@ function notMovedLine(leftovers: RunOutcome["leftovers"], failed: TransactionErr
   // "Stayed", not "is still": the person can have moved it since.
   if (tokens.length === 1) {
     const why = failed ? `: ${failed.title}` : "";
-    return `${names} wasn't moved${why}. It stayed in your wallet on ${chainNameOf(tokens[0].chainId)}.`;
+    return `${names} wasn't moved${why}. It stayed in your ${holderWord(state, tokens[0].walletAddress)} on ${chainNameOf(tokens[0].chainId)}.`;
   }
   const wallets = unique(tokens.map(({ walletAddress }) => walletAddress));
-  return `${names} weren't moved. They stayed in your ${wallets.length === 1 ? "wallet" : "wallets"}.`;
+  const holder = wallets.every((wallet) => holderWord(state, wallet) === "Safe") ? "Safe" : "wallet";
+  return `${names} weren't moved. They stayed in your ${holder}${wallets.length === 1 ? "" : "s"}.`;
 }
 
 function statusLineOf(
@@ -171,7 +207,13 @@ function statusLineOf(
   status: HistoryStatus,
   leftovers: RunOutcome["leftovers"],
   pay: TransactionStep | undefined,
+  wait: SafeWait | null,
 ): string | null {
+  const request = wait && safeRequestOf(state);
+  if (request) {
+    const title = waitTitle(wait);
+    return `${stepName(request.step)}: ${title[0].toLowerCase()}${title.slice(1)}.`;
+  }
   const stopped = state.plan.find((step) => step.status === "failed");
   switch (status) {
     case "completed":
@@ -181,6 +223,7 @@ function statusLineOf(
     case "running":
       return `${currentPhase(state)}.`;
     case "not-sent": {
+      if (state.payment?.placeUnknown) return "This request sent nothing.";
       const error = pay && errorOf(state, pay);
       if (!error) return "The payment wasn't sent.";
       if (error.code === ERROR_CODES.PAYMENT_SHORTFALL) return `The payment wasn't sent: ${shortReason(state, pay)}.`;
@@ -189,11 +232,13 @@ function statusLineOf(
     case "partial": {
       const left = state.plan.filter((step) => step.status === "skipped" || step.status === "failed");
       const failed = left.find((step) => errorOf(state, step));
-      const notMoved = notMovedLine(leftovers, failed && errorOf(state, failed));
+      const notMoved = notMovedLine(state, leftovers, failed && errorOf(state, failed));
       if (notMoved) return notMoved;
       if (failed) return `${stepName(failed)}: ${errorOf(state, failed)?.title}.`;
       return left.length === 1 ? "1 step was skipped." : `${left.length} steps were skipped.`;
     }
+    case "ready-to-continue":
+    case "waiting-signatures":
     case "paused": {
       const error = stopped && errorOf(state, stopped);
       if (stopped && error) {
@@ -242,11 +287,15 @@ function unique<T extends string | number>(values: T[]): T[] {
 
 /**
  * One saved run as one entry. Null for a record that can't be read; a record that is only old gives an entry, without
- * the values it never saved.
+ * the values it never saved. `waits` says where runs stand in their Safe; without it nobody has looked yet.
  */
 export function toHistoryEntry(
   saved: ConsolidationState,
-  ctx: { connected: readonly Address[]; isRunning: (id: string) => boolean },
+  ctx: {
+    connected: readonly Address[];
+    isRunning: (id: string) => boolean;
+    waits?: ReadonlyMap<string, SafeWait>;
+  },
 ): HistoryEntry | null {
   let state: ConsolidationState;
   try {
@@ -265,7 +314,10 @@ export function toHistoryEntry(
 
     const fate = outcome.payment?.fate;
     const isOver = state.status === "completed" || state.status === "partial" || fate === "done";
-    const status = statusOf(state, isRunning, fate);
+    const savedStatus = statusOf(state, isRunning, fate);
+    const request = savedStatus === "paused" ? safeRequestOf(state) : null;
+    const wait = !request ? null : ctx.waits ? (ctx.waits.get(state.id) ?? null) : ({ kind: "checking" } as const);
+    const status = wait ? waitStatus(wait) : savedStatus;
     const { received } = outcome;
     // A payment's destination is the holding wallet; the result is what the recipient gets.
     const result: TokenAmount =
@@ -291,8 +343,9 @@ export function toHistoryEntry(
       id: state.id,
       kind: isPayment ? "payment" : "consolidation",
       status,
-      needsAttention: status === "paused",
-      statusLine: statusLineOf(state, status, outcome.leftovers, pay),
+      needsAttention: savedStatus === "paused",
+      wait,
+      statusLine: statusLineOf(state, status, outcome.leftovers, pay, wait),
       sources,
       result,
       resultIsActual: isOver,

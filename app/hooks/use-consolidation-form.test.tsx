@@ -10,6 +10,7 @@ import type { AccountsMap } from "~/lib/accounts";
 import { getTokenId } from "~/lib/tokens";
 import type { TokenAmount } from "~/lib/types";
 import { type ConsolidationForm, useConsolidationForm, withSelection } from "./use-consolidation-form";
+import type { SafeCheck } from "./use-enabled-safe-accounts";
 import { useEnabledSafes } from "./use-spendable-accounts";
 
 vi.mock("~/context/token-price-provider", () => ({
@@ -96,16 +97,17 @@ type Probe = ConsolidationForm & {
 };
 let form: Probe;
 
-type SafesStatus = "loading" | "failed" | "loaded";
+const checks = (status: SafeCheck["status"], failedChainIds: number[] = []): ReadonlyMap<string, SafeCheck> =>
+  new Map([["0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe", { status, failedChainIds }]]);
 
 function Dashboard({
   tokens,
   accounts,
-  safesStatus,
+  safeChecks,
 }: {
   tokens: TokenAmount[];
   accounts?: AccountsMap;
-  safesStatus?: SafesStatus;
+  safeChecks?: ReadonlyMap<string, SafeCheck>;
 }) {
   const [stored, update] = useDashboardForm();
   const [, setEnabledSafes] = useEnabledSafes();
@@ -114,7 +116,7 @@ function Dashboard({
     tokens,
     rowSelection,
     accounts,
-    safesStatus,
+    safeChecks,
     usdOf: (t) => Number(t.amount) / 1e6,
   });
   form = {
@@ -130,20 +132,25 @@ function renderForm(
   {
     accounts,
     selected = tokens,
-    safesStatus,
-  }: { accounts?: AccountsMap; selected?: TokenAmount[]; safesStatus?: SafesStatus } = {},
+    safeChecks,
+  }: { accounts?: AccountsMap; selected?: TokenAmount[]; safeChecks?: ReadonlyMap<string, SafeCheck> } = {},
 ) {
   const view = render(
     <RunProvider>
-      <Dashboard tokens={tokens} accounts={accounts} safesStatus={safesStatus} />
+      <Dashboard tokens={tokens} accounts={accounts} safeChecks={safeChecks} />
     </RunProvider>,
   );
   act(() => form.select(selected.map(getTokenId)));
   return {
-    rerender: (next: TokenAmount[], show = true, nextAccounts = accounts, safesStatus?: SafesStatus) =>
+    rerender: (
+      next: TokenAmount[],
+      show = true,
+      nextAccounts = accounts,
+      safeChecks?: ReadonlyMap<string, SafeCheck>,
+    ) =>
       view.rerender(
         <RunProvider>
-          {show && <Dashboard tokens={next} accounts={nextAccounts} safesStatus={safesStatus} />}
+          {show && <Dashboard tokens={next} accounts={nextAccounts} safeChecks={safeChecks} />}
         </RunProvider>,
       ),
   };
@@ -230,6 +237,7 @@ test("defaults: first connected wallet, Base, USDC", () => {
     tokenInfo: { address: USDC[BASE], decimals: 6, symbol: "USDC" },
   });
   expect(form.request?.destinationToken).toMatchObject({ token: USDC[BASE], chainId: BASE, walletAddress: W1 });
+  expect(form.request?.scope).toEqual({ kind: "accounts" });
 });
 
 test("changing the chain picks USDC there", () => {
@@ -297,6 +305,9 @@ test("a Safe's tokens limit the chains", () => {
   act(() => form.setDestination({ ...form.destination, chainId: GNOSIS }));
   expect(form.request?.destinationToken).toMatchObject({ chainId: GNOSIS, token: USDC[GNOSIS] });
   expect(form.request?.form?.isFromSafes).toBe(true);
+  expect(form.request?.scope).toEqual({ kind: "safe", safe: SAFE });
+  // The request keeps every account, also those that can't hold this money.
+  expect(form.request?.accounts).toBe(accounts);
 });
 
 test("changing wallets clears amounts, destination and the Railgun beta box, but not during a run", () => {
@@ -554,14 +565,14 @@ describe("a destination chosen as a Safe stays a Safe", () => {
   test("while it loads: the fields stay, no request, and Review waits for it", () => {
     const view = chooseSafeOnGnosis();
     // As after "Back" from the review, or a wallet change: the Safe is probed again.
-    view.rerender([DAI], true, new Map(), "loading");
+    view.rerender([DAI], true, new Map(), checks("loading"));
     expect(form.destination).toMatchObject({ walletAddress: S, chainId: GNOSIS });
     expect(form.isSafeLoading).toBe(true);
     expect(form.request).toBeNull();
     expect(form.blockedReason).toBe("Loading your Safe…");
     expect(form.destinationNote).toBeNull();
 
-    view.rerender([DAI], true, loaded(), "loaded");
+    view.rerender([DAI], true, loaded(), checks("read"));
     expect(form.isSafeLoading).toBe(false);
     expect(form.request?.destinationToken.walletAddress.toLowerCase()).toBe(S.toLowerCase());
     expect(form.request?.destinationToken.chainId).toBe(GNOSIS);
@@ -570,7 +581,7 @@ describe("a destination chosen as a Safe stays a Safe", () => {
 
   test("an enabled Safe typed in while it loads is waited for too", () => {
     localStorage.setItem("octocash:enabled-safes", JSON.stringify([S.toLowerCase()]));
-    renderForm([DAI], { accounts: new Map(), safesStatus: "loading" });
+    renderForm([DAI], { accounts: new Map(), safeChecks: checks("loading") });
     act(() => form.setDestination({ walletAddress: S, chainId: GNOSIS, tokenInfo: undefined }));
     expect(form.request).toBeNull();
     expect(form.blockedReason).toBe("Loading your Safe…");
@@ -578,21 +589,21 @@ describe("a destination chosen as a Safe stays a Safe", () => {
 
   test("a failed probe empties Send to, with a reason on that field, and it stays empty", () => {
     const view = chooseSafeOnGnosis();
-    view.rerender([DAI], true, new Map(), "failed");
+    view.rerender([DAI], true, new Map(), checks("unread"));
     expect(form.destination.walletAddress).toBeUndefined();
     expect(form.request).toBeNull();
     const reason = "Your Safe couldn't be loaded. Choose where to send it.";
     expect(form.blockedReason).toBe(reason);
     expect(form.destinationNote).toEqual({ field: "wallet", message: reason });
 
-    view.rerender([DAI], true, loaded(), "loaded");
+    view.rerender([DAI], true, loaded(), checks("read"));
     expect(form.destination.walletAddress).toBeUndefined();
   });
 
   test("a Safe that lost control of every chain empties Send to, with a reason", () => {
     const view = chooseSafeOnGnosis();
     // useSpendableAccounts leaves out a Safe without a controlled deployment.
-    view.rerender([DAI], true, new Map(), "loaded");
+    view.rerender([DAI], true, new Map(), checks("read"));
     expect(form.destination.walletAddress).toBeUndefined();
     expect(form.request).toBeNull();
     expect(form.blockedReason).toBe("You no longer control the Safe you chose on any chain. Choose where to send it.");
@@ -632,5 +643,55 @@ describe("defaults follow the tab until the person changes them", () => {
     act(() => form.select([getTokenId(held)]));
     expect(form.destination.chainId).toBeUndefined();
     expect(form.blockedReason).toBe("Base can't receive these tokens any more. Choose another chain.");
+  });
+});
+
+describe("a network of a Safe that couldn't be checked", () => {
+  const S = "0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe" as Address;
+  const UNCHECKED = "We couldn't check your Safe on Gnosis. Try again, or choose another chain.";
+  const inSafe = token("ffff", 5_000_000n, 6, S);
+
+  test("the chosen chain stays, with the reason, and planning is blocked until it is checked", () => {
+    localStorage.setItem("octocash:enabled-safes", JSON.stringify([S]));
+    const both: AccountsMap = new Map([safeAccount(S, { [GNOSIS]: true, [BASE]: true })]);
+    const view = renderForm([DAI], { accounts: both });
+    act(() => form.setDestination({ walletAddress: S, chainId: GNOSIS, tokenInfo: undefined }));
+    const chosen = form.destination;
+    expect(form.request).not.toBeNull();
+
+    const onlyBase: AccountsMap = new Map([safeAccount(S, { [BASE]: true })]);
+    view.rerender([DAI], true, onlyBase, checks("read", [GNOSIS]));
+    expect(form.destination).toEqual(chosen);
+    expect(form.request).toBeNull();
+    expect(form.blockedReason).toBe(UNCHECKED);
+    expect(form.destinationNote).toEqual({ field: "chain", message: UNCHECKED });
+
+    view.rerender([DAI], true, both, checks("read"));
+    expect(form.destination).toEqual(chosen);
+    expect(form.request).not.toBeNull();
+    expect(form.destinationNote).toBeNull();
+  });
+
+  test("read, and not controlled there any more: that is still said, and the chain is emptied", () => {
+    localStorage.setItem("octocash:enabled-safes", JSON.stringify([S]));
+    const view = renderForm([DAI], { accounts: new Map([safeAccount(S, { [GNOSIS]: true, [BASE]: true })]) });
+    act(() => form.setDestination({ walletAddress: S, chainId: GNOSIS, tokenInfo: undefined }));
+    view.rerender([DAI], true, new Map([safeAccount(S, { [BASE]: true })]), checks("read", [1]));
+    expect(form.destination.chainId).toBeUndefined();
+    expect(form.blockedReason).toBe("Gnosis can't receive these tokens any more. Choose another chain.");
+  });
+
+  test("tokens of a Safe that show from an earlier check can't be planned with", () => {
+    const all = new Map([safeAccount(S, { [inSafe.chainId]: true, [GNOSIS]: true })]);
+    const view = renderForm([inSafe], { accounts: all });
+    act(() => form.setDestination({ walletAddress: W1, chainId: GNOSIS, tokenInfo: undefined }));
+    expect(form.request).not.toBeNull();
+    const unchecked = checks("read", [inSafe.chainId]);
+    view.rerender([inSafe], true, new Map([safeAccount(S, { [GNOSIS]: true })]), unchecked);
+    expect(form.request).toBeNull();
+    expect(form.blockedReason).toMatch(
+      /^We couldn't check your Safe on .+\. Try again, or leave out its tokens there\.$/,
+    );
+    expect(form.destination.chainId).toBe(GNOSIS);
   });
 });

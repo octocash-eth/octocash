@@ -9,7 +9,8 @@ import { useFormatFiat } from "~/context/currency-provider";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { formatExactAmount } from "~/lib/payment";
 import { type PaymentOutcome, type Received, runOutcome, type SourceOutcome } from "~/lib/run-outcome";
-import { receiverTitle, runTotals, tokenText, usdValue } from "~/lib/run-totals";
+import { holderWord } from "~/lib/run-scope";
+import { keptTitle, receiverTitle, runTotals, tokenText, usdValue, usedTitle } from "~/lib/run-totals";
 import { getChainName, getTokenId } from "~/lib/tokens";
 import type { ConsolidationState, TokenAmount } from "~/lib/types";
 import { cn } from "~/lib/utils";
@@ -32,6 +33,7 @@ interface RunAmountsProps {
 function sourceRemarks(
   source: SourceOutcome,
   tense: "will" | "did",
+  holder: "Safe" | "wallet",
 ): { label?: string; warning?: string; notes: string[] } {
   const { token, forFees, forFeesElsewhere, feeChainIds, kept, unsure, short } = source;
   const text = (amount: bigint) => tokenText({ ...token, amount });
@@ -42,7 +44,9 @@ function sourceRemarks(
     all === 0n || label
       ? undefined
       : isAllKept
-        ? "Not moved"
+        ? source.isPlaceUnknown
+          ? "Not used here"
+          : "Not moved"
         : unsure === all
           ? "Not sure if sent"
           : short === all
@@ -50,9 +54,12 @@ function sourceRemarks(
             : undefined;
   const notes: string[] = [];
   if (!label && !warning) {
-    if (kept > 0n) notes.push(`${text(kept)} ${tense === "will" ? "stays" : "stayed"} in this wallet`);
+    if (kept > 0n) {
+      const stays = tense === "will" ? "stays" : "stayed";
+      notes.push(source.isPlaceUnknown ? `${text(kept)} wasn't used here` : `${text(kept)} ${stays} in this ${holder}`);
+    }
     if (unsure > 0n) notes.push(`We can't tell if ${text(unsure)} was sent`);
-    if (short > 0n) notes.push(`${text(short)} wasn't used: the wallet held less`);
+    if (short > 0n) notes.push(`${text(short)} wasn't used: the ${holder} held less`);
   }
   if (forFees > 0n) notes.push(`${text(forFees)} kept for network fees`);
   if (forFeesElsewhere > 0n) {
@@ -94,11 +101,7 @@ export function UsedSection({
   const formatFiat = useFormatFiat();
   const { usedUsd } = runTotals(state);
   return (
-    <AmountSection
-      title={tense === "will" ? "You use" : "You used"}
-      value={isPlanning ? undefined : usedUsd}
-      heading={heading}
-    >
+    <AmountSection title={usedTitle(state, tense)} value={isPlanning ? undefined : usedUsd} heading={heading}>
       {runOutcome(state).sources.map((source) => {
         const { token, forFees, forFeesElsewhere } = source;
         const used = { ...token, amount: isPlanning ? token.amount : token.amount - forFees - forFeesElsewhere };
@@ -109,7 +112,7 @@ export function UsedSection({
             token={token}
             amount={<TokenDisplayAmount amount={used.amount} />}
             value={value !== undefined && formatFiat(value)}
-            {...(isPlanning ? {} : sourceRemarks(source, tense))}
+            {...(isPlanning ? {} : sourceRemarks(source, tense, holderWord(state, token.walletAddress)))}
           />
         );
       })}
@@ -178,7 +181,7 @@ export function KeptSection({
   const approximately = tense === "will" || payment.isEstimate ? "~" : "";
   const value = usdValue(state, kept);
   return (
-    <AmountSection title={tense === "will" ? "You keep" : "You kept"} heading={heading}>
+    <AmountSection title={keptTitle(state, tense)} heading={heading}>
       <AmountCard
         token={kept}
         amount={

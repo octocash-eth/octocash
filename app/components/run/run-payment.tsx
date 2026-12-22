@@ -1,5 +1,5 @@
-import { Check, Copy, TriangleAlert } from "lucide-react";
-import { type FormEvent, useEffect, useId, useState } from "react";
+import { TriangleAlert } from "lucide-react";
+import { type FormEvent, useId, useState } from "react";
 import { Link } from "react-router";
 import { formatUnits, type Hex, isAddressEqual, zeroAddress } from "viem";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
@@ -10,9 +10,11 @@ import { useTopUpSuggestion } from "~/hooks/use-top-up-suggestion";
 import { formatExactAmount, gatheredAmount, paymentNeed, paymentStep } from "~/lib/payment";
 import { missingText, paymentMayBeOut, withKeptMoney } from "~/lib/payment-topup";
 import { runOutcome } from "~/lib/run-outcome";
+import { holderWord, runScope } from "~/lib/run-scope";
 import { formatAdaptiveAmount, getChainName } from "~/lib/tokens";
 import { type ConsolidationState, ERROR_CODES, type TokenAmount, type TransactionStep } from "~/lib/types";
 import { cn, formatAddress } from "~/lib/utils";
+import { CopyLinkButton } from "./copy-link-button";
 import { Obstacles } from "./run-layout";
 
 /** "2,000.00 USDC": the exact amount of a payment. */
@@ -91,7 +93,10 @@ export function paymentPauseText(state: ConsolidationState, pause: PaymentPause)
   if (pause === "unsure") {
     return {
       title: "We can't tell if this payment was sent",
-      message: "Check your wallet's activity before sending again.",
+      message:
+        runScope(state).kind === "safe"
+          ? "Check the queue and history of this Safe before sending again."
+          : "Check your wallet's activity before sending again.",
     };
   }
   if (pause === "maybe-out") {
@@ -133,7 +138,7 @@ function shortText(state: ConsolidationState): { title: string; message: string 
   const amount = isNative
     ? "the money"
     : `your ${formatAdaptiveAmount(Number(formatUnits(gathered, decimals)))} ${symbol}`;
-  const where = `${amount} is in your wallet on ${chain}.`;
+  const where = `${amount} is in your ${holderWord(state, holding)} on ${chain}.`;
   return {
     title,
     message: sentNothing
@@ -156,6 +161,7 @@ interface ChoicesProps {
 export function ShortChoices({ state, actions, isDisabled, isStarting, ...obstacles }: ChoicesProps) {
   const { suggestion, isLoading, isTargetPriced, usdOf } = useTopUpSuggestion(state);
   const canKeep = withKeptMoney(state) !== null;
+  const isSafe = runScope(state).kind === "safe";
   const source = suggestion && { ...suggestion.token, amount: suggestion.amount };
   const unit = source ? usdOf({ ...source, amount: 10n ** BigInt(source.decimals) }) : undefined;
   const sourceText = source && `${formatPaymentAmount(source.amount, source.decimals, unit, "up")} ${source.symbol}`;
@@ -169,7 +175,7 @@ export function ShortChoices({ state, actions, isDisabled, isStarting, ...obstac
         !source && (
           <p>
             {isTargetPriced
-              ? "None of your tokens is enough on its own. Add funds to one of your wallets, then open this page again."
+              ? `None of ${isSafe ? "this Safe's" : "your"} tokens is enough on its own. Add funds to ${isSafe ? "this Safe" : "one of your wallets"}, then open this page again.`
               : `There's no price for ${state.destinationToken.symbol} right now, so we can't tell which token would cover it. Open this page again later.`}
           </p>
         )
@@ -206,7 +212,18 @@ const HASH = /^0x[0-9a-fA-F]{64}$/;
  * Send again, or say it was sent. Neither happens by itself, and sending again asks a second time when both could go
  * through. After a send again the money can be gone, and then closing the run is the way out.
  */
-export function UnsureChoices({ state, actions, isDisabled, isStarting, startError, ...obstacles }: ChoicesProps) {
+export function UnsureChoices({
+  state,
+  actions,
+  isDisabled,
+  isStarting,
+  startError,
+  isInSafe = false,
+  ...obstacles
+}: ChoicesProps & {
+  /** It was a request in a Safe. That is never sent again from here: Continue looks what became of it. */
+  isInSafe?: boolean;
+}) {
   const [mode, setMode] = useState<"choose" | "ask" | "hash">("choose");
   // An error from before the hash was checked isn't about the hash.
   const [hasChecked, setHasChecked] = useState(false);
@@ -246,14 +263,16 @@ export function UnsureChoices({ state, actions, isDisabled, isStarting, startErr
       {mode === "choose" && (
         <>
           <div className={rowClass}>
-            <Button variant="outline" onClick={() => void sendAgain(false)} disabled={isOff} className={buttonClass}>
-              Send again
-            </Button>
+            {!isInSafe && (
+              <Button variant="outline" onClick={() => void sendAgain(false)} disabled={isOff} className={buttonClass}>
+                Send again
+              </Button>
+            )}
             <Button variant="outline" onClick={openHash} disabled={isOff} className={buttonClass}>
               It was sent
             </Button>
           </div>
-          {wasSentAgain && (
+          {(wasSentAgain || isInSafe) && (
             <div className="space-y-2">
               <p>If you can't find it, close this payment. Nothing more is sent, and it stays marked as not certain.</p>
               <Button variant="outline" onClick={actions.closeWithoutOutcome} disabled={isOff} className={buttonClass}>
@@ -331,25 +350,13 @@ export function paymentLink(state: ConsolidationState): string | undefined {
 }
 
 export function CopyTransactionLink({ url, className }: { url: string; className?: string }) {
-  const [isCopied, setIsCopied] = useState(false);
-  useEffect(() => {
-    if (!isCopied) return;
-    const timer = setTimeout(() => setIsCopied(false), 2000);
-    return () => clearTimeout(timer);
-  }, [isCopied]);
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(url);
-      setIsCopied(true);
-    } catch (error) {
-      console.warn("[run] can't copy the link", error);
-    }
-  };
-  const Icon = isCopied ? Check : Copy;
   return (
-    <Button variant="outline" onClick={() => void copy()} className={cn("h-12 w-full md:h-[42px]", className)}>
-      <Icon aria-hidden className="size-4" />
-      <span aria-live="polite">{isCopied ? "Copied" : "Copy transaction link"}</span>
-    </Button>
+    <CopyLinkButton
+      url={url}
+      label="Copy transaction link"
+      copiedLabel="Copied"
+      variant="outline"
+      className={cn("h-12 w-full md:h-[42px]", className)}
+    />
   );
 }

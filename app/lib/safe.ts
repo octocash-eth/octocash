@@ -5,6 +5,7 @@ import {
   type Chain,
   ContractFunctionZeroDataError,
   concatHex,
+  decodeFunctionData,
   encodeFunctionData,
   encodePacked,
   getAddress,
@@ -60,7 +61,7 @@ export class SafeNotOwnerError extends Error {
   }
 }
 
-/** Recoverable: the plan pauses and retry re-enters the confirmation wait. */
+/** Not a failure: the run pauses until enough owners have signed, and a retry looks again. */
 export class SafeConfirmationTimeoutError extends Error {
   constructor(
     public readonly safeTxHash: Hex,
@@ -82,6 +83,29 @@ export class SafeTxSupersededError extends Error {
   ) {
     super(`SafeTxSupersededError: Safe transaction ${safeTxHash} was superseded: ${reason}`);
     this.name = "SafeTxSupersededError";
+  }
+}
+
+/** It isn't this transaction's turn in the Safe yet. Nothing was sent, and a retry goes on. Mapped by name. */
+export class SafeQueueBlockedError extends Error {
+  override name = "SafeQueueBlockedError";
+  constructor(
+    public readonly chainId: number,
+    public readonly safe: Address,
+  ) {
+    super(`SafeQueueBlockedError: it isn't this transaction's turn in Safe ${safe} on chain ${chainId}`);
+  }
+}
+
+/** The Safe refused the signatures of a request others have. Nothing was sent, and a retry tries the same one. Mapped by name. */
+export class SafeSignatureRefusedError extends Error {
+  override name = "SafeSignatureRefusedError";
+  constructor(
+    public readonly safeTxHash: Hex,
+    public readonly safe: Address,
+    options?: ErrorOptions,
+  ) {
+    super(`SafeSignatureRefusedError: Safe ${safe} didn't accept the signatures of ${safeTxHash}`, options);
   }
 }
 
@@ -187,6 +211,25 @@ export function buildSafeTx(calls: Call[], nonce: number, safeVersion: string): 
   };
 }
 
+/** The calls a transaction of {@link buildSafeTx} was built from. */
+export function callsInSafeTx({ to, value, data, operation }: Pick<SafeTxData, "to" | "value" | "data" | "operation">) {
+  if (operation === 0) return [{ to, value, data }];
+  const { args } = decodeFunctionData({ abi: MULTI_SEND_ABI, data });
+  const packed = args[0].slice(2);
+  const calls: { to: Address; value: bigint; data: Hex }[] = [];
+  // Per call, in hex digits: operation 2, to 40, value 64, length 64, then the data.
+  for (let at = 0; at < packed.length; ) {
+    const end = at + 170 + Number(BigInt(`0x${packed.slice(at + 106, at + 170)}`)) * 2;
+    calls.push({
+      to: `0x${packed.slice(at + 2, at + 42)}`,
+      value: BigInt(`0x${packed.slice(at + 42, at + 106)}`),
+      data: `0x${packed.slice(at + 170, end)}`,
+    });
+    at = end;
+  }
+  return calls;
+}
+
 /** The safeTxHash: EIP-712 hash owners sign and the Transaction Service keys by. */
 export function hashSafeTx(chainId: number, safe: Address, tx: SafeTxData): Hex {
   return hashTypedData(safeTxTypedData(chainId, safe, tx));
@@ -215,6 +258,52 @@ export async function signSafeTx(
  */
 export function approvedHashSignature(owner: Address): Hex {
   return concatHex([pad(owner, { size: 32 }), pad("0x00", { size: 32 }), "0x01"]);
+}
+
+/**
+ * Whether others may have this request, or one it replaces, and can execute it.
+ * A record of an earlier version has no mark. Only a lone sentinel proves that
+ * it wasn't posted, because what is posted carries a real signature. The
+ * threshold proves nothing: it can change after the post.
+ */
+export function mayBePosted(record: SafeProposalRecord): boolean {
+  if (record.posted !== undefined) return record.posted;
+  if (record.replacedTxHashes?.length) return true;
+  const [only, ...others] = record.confirmations ?? [];
+  const isSentinel = only?.signature.toLowerCase() === (only && approvedHashSignature(only.owner).toLowerCase());
+  return !only || others.length > 0 || !isSentinel;
+}
+
+/**
+ * Whether the execTransaction of this request is also valid at a later number. A real signature is for the request's
+ * hash, which has the number in it: once that is used, it can never be executed. But the sentinel of whoever sends it is
+ * accepted for any hash. The Safe only checks as many signatures as it needs then, so one such sentinel is enough. Also
+ * true when that holds for an earlier one at the same nonce of the wallet.
+ */
+export function isValidAtAnyNumber({ confirmations, executor, sentBefore }: SafeProposalRecord): boolean {
+  if (sentBefore?.isAnyNumber) return true;
+  return confirmations.some(
+    ({ owner, signature }) =>
+      owner.toLowerCase() === executor.toLowerCase() &&
+      signature.toLowerCase() === approvedHashSignature(owner).toLowerCase(),
+  );
+}
+
+/** Whether `input` makes a Safe execute exactly the calls in `tx`. */
+export function isExecutionOf(tx: SafeProposalRecord["tx"], input: Hex): boolean {
+  try {
+    const { functionName, args } = decodeFunctionData({ abi: SAFE_ABI, data: input });
+    if (functionName !== "execTransaction") return false;
+    const [to, value, data, operation] = args;
+    return (
+      to.toLowerCase() === tx.to.toLowerCase() &&
+      value === BigInt(tx.value) &&
+      data.toLowerCase() === tx.data.toLowerCase() &&
+      operation === tx.operation
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -1,10 +1,12 @@
 import * as React from "react";
+import type { Address } from "viem";
 import { useWalletClient } from "wagmi";
 import { usePriceMap, useRegisterPrices } from "~/context/token-price-provider";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { useConsolidationExecution } from "~/hooks/use-consolidation-execution";
 import { useConsolidationPlanning } from "~/hooks/use-consolidation-planning";
 import { useEnabledSafes } from "~/hooks/use-enabled-safes";
+import { capabilitiesOf, detectSmartAccounts } from "~/hooks/use-smart-accounts";
 import {
   findRecord,
   getSnapshot as getRecords,
@@ -134,7 +136,8 @@ function RunExecutor() {
   });
 
   React.useLayoutEffect(() => {
-    engine.current = { connected, wallet, priceFor, execution };
+    const detectSmart = (addresses: readonly Address[]) => detectSmartAccounts(addresses, capabilitiesOf(walletClient));
+    engine.current = { connected, wallet, priceFor, execution, detectSmart };
     for (const resolve of engine.waiting.splice(0)) resolve();
   });
   React.useLayoutEffect(
@@ -200,7 +203,7 @@ function FormGuard() {
 
 function DraftPlanner({ request, revision }: { request: RunRequest; revision: number }) {
   const { store, engine } = useRunContext();
-  const { sourceTokens, destinationToken, accounts } = request;
+  const { sourceTokens, destinationToken, accounts, scope } = request;
 
   // Planning itself never compares amounts with balances.
   const beforePlanning = React.useCallback(async () => {
@@ -213,6 +216,7 @@ function DraftPlanner({ request, revision }: { request: RunRequest; revision: nu
     sourceTokens,
     destinationToken,
     accounts,
+    scope,
     revision,
     beforePlanning,
     payment: request.payment,

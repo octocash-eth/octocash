@@ -544,6 +544,7 @@ export function usePaymentForm({ tokens, connected, accounts, usdOf, isActive = 
     return {
       id: `payment-${Date.now()}`,
       kind: "payment",
+      scope: { kind: "accounts" },
       sourceTokens,
       destinationToken: {
         token: state.token.address,

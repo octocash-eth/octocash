@@ -1,15 +1,36 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { firstVersionClaim, firstVersionCutClaim, usdc as savedUsdc } from "test/history-records";
+import {
+  ANA,
+  BEN,
+  bySafe,
+  failedWith,
+  hash as hashOf,
+  inService,
+  neverPosted,
+  onChain,
+  QUEUE,
+  SAFE,
+  safePayment,
+  safeRun,
+  waitingRun,
+  YOU,
+} from "test/safe-records";
 import { makeState, makeStep, makeToken, WALLET } from "test/test-helpers";
 import { type Address, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { RunView } from "~/context/run-provider";
+import { toAccountsMap } from "~/lib/accounts";
+import { getPendingSafeTxs, getSafeTx } from "~/lib/api/safe-transaction-service";
 import { getErrorMessage } from "~/lib/errors";
+import { withKeptMoney } from "~/lib/payment-topup";
 import type { RunRequest } from "~/lib/run-record";
 import { EMPTY_FORM, priceKey } from "~/lib/run-record";
+import { findSafeExecution, readSafeInfo } from "~/lib/safe";
 import {
   type ConsolidationState,
   ERROR_CODES,
@@ -34,6 +55,7 @@ const run = vi.hoisted(() => ({
     updateForm: vi.fn(),
     addTopUp: vi.fn(),
     keepMoney: vi.fn(),
+    askAgain: vi.fn(),
     sendPaymentAgain: vi.fn(),
     confirmPaid: vi.fn(),
     closeWithoutOutcome: vi.fn(),
@@ -91,7 +113,15 @@ vi.mock("~/lib/payment-picker", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/lib/payment-picker")>()),
   feeReserve: vi.fn(async () => 1_000_000_000_000_000n),
 }));
-vi.mock("~/components/site", () => ({ SiteHeader: () => <header /> }));
+vi.mock("~/components/site", () => ({
+  SiteHeader: ({ isInSafe }: { isInSafe?: boolean }) => <header data-in-safe={isInSafe} />,
+}));
+vi.mock("~/lib/api/safe-transaction-service", () => ({ getSafeTx: vi.fn(), getPendingSafeTxs: vi.fn() }));
+vi.mock("~/lib/safe", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/lib/safe")>()),
+  readSafeInfo: vi.fn(),
+  findSafeExecution: vi.fn(),
+}));
 
 const ARB = 42161;
 const BASE = 8453;
@@ -188,6 +218,7 @@ const NOTHING: RunView = {
 const request = (state: ConsolidationState): RunRequest => ({
   id: state.id,
   kind: "consolidation",
+  scope: { kind: "accounts" },
   sourceTokens: state.sourceTokens,
   destinationToken: state.destinationToken,
 });
@@ -199,10 +230,13 @@ function draft(over: Partial<ConsolidationState> = {}, view: Partial<RunView> = 
   return { ...NOTHING, phase: "review" as const, state, request: request(state), ...view };
 }
 
+let client = new QueryClient();
 const page = (id: string | null = "run-1") => (
-  <MemoryRouter initialEntries={[id === null ? "/run" : `/run?id=${id}`]}>
-    <RunPage />
-  </MemoryRouter>
+  <QueryClientProvider client={client}>
+    <MemoryRouter initialEntries={[id === null ? "/run" : `/run?id=${id}`]}>
+      <RunPage />
+    </MemoryRouter>
+  </QueryClientProvider>
 );
 function show(view: Partial<RunView>, id: string | null = "run-1") {
   run.view = { ...NOTHING, ...view };
@@ -231,6 +265,7 @@ const steps = () => within(screen.getByRole("list", { name: "Steps" })).getAllBy
 
 beforeEach(() => {
   vi.clearAllMocks();
+  client = new QueryClient();
   run.view = NOTHING;
   run.active = null;
   run.askedFor = [];
@@ -1331,5 +1366,613 @@ describe("payments", () => {
     });
     noButton("Send again anyway");
     expect(button("Send again")).toBeInTheDocument();
+  });
+});
+
+describe("a run from a Safe", () => {
+  const card = () => screen.getByRole("region", { name: "Signatures" });
+  const bar = () => screen.getByRole("region", { name: "Safe" });
+  const owners = () =>
+    within(within(card()).getByRole("list", { name: "Owners" }))
+      .getAllByRole("listitem")
+      .map(text);
+  const pausedView = (state: ConsolidationState, over: Partial<RunView> = {}) =>
+    ({ phase: "paused", state, canSkip: true, ...over }) as const;
+  const safeDraft = (state: ConsolidationState): Partial<RunView> => {
+    const shown = { ...state };
+    delete shown.prices;
+    delete shown.destinationIsOwn;
+    return {
+      phase: "review",
+      state: shown,
+      request: {
+        ...request(shown),
+        kind: state.kind ?? "consolidation",
+        scope: { kind: "safe", safe: SAFE },
+        accounts: toAccountsMap(state.accounts),
+      },
+    };
+  };
+  /** Nothing here that could pay a second time, or that calls the money gone or left. */
+  const expectNoOtherWays = () => {
+    for (const name of [/^Send again/, "It was sent", /^Keep the money/, /^Skip/, /^Retry/, "Check again"])
+      noButton(name);
+    expect(document.body.textContent).not.toMatch(/your wallet's activity|The money is in|in your wallet/);
+  };
+
+  beforeEach(() => {
+    wallet.connected = [YOU];
+    vi.mocked(readSafeInfo).mockResolvedValue(onChain());
+    vi.mocked(getSafeTx).mockResolvedValue(inService([YOU]));
+    vi.mocked(getPendingSafeTxs).mockResolvedValue([]);
+    vi.mocked(findSafeExecution).mockResolvedValue({ kind: "none" });
+  });
+
+  describe("review", () => {
+    test("review: '2 of 3 owners must sign, twice', fees paid by the account, the queue notice, 'Sign and ask the others'", async () => {
+      vi.mocked(getPendingSafeTxs).mockImplementation(async (chainId) => (chainId === BASE ? [inService([ANA])] : []));
+      show(safeDraft(safeRun()));
+      expect(screen.getByRole("heading", { name: "2 of 3 owners must sign, twice" })).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "You sign first. Each time, you get a link to send to the others, and the next step waits for them.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByText("Network fees are paid by 0x7A3f..C8E2, not by the Safe.")).toBeInTheDocument();
+      expect(
+        await screen.findByText(
+          /This Safe already has a transaction waiting\. It has to go first, so this one starts after it\./,
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: /View it in Safe/ })).toHaveAttribute("href", QUEUE);
+      expect(steps().map(text)).toEqual([
+        expect.stringMatching(/Swap 900\.00 USDT.*2 owners sign/),
+        expect.stringMatching(/Swap 300\.00 DAI.*Signed together with the swap above/),
+        expect.stringMatching(/Bridge 400\.00 USDC.*2 owners sign/),
+        expect.not.stringMatching(/sign/i),
+      ]);
+      expect(region("From this Safe")).toBeInTheDocument();
+      expect(region("This Safe receives")).not.toHaveTextContent("External");
+      await userEvent.click(button("Sign and ask the others"));
+      expect(run.actions.start).toHaveBeenCalledTimes(1);
+    });
+
+    test("a payment: one signature round, what stays, and no word about your wallet", () => {
+      show(safeDraft(safePayment(null, null)));
+      expect(screen.getByRole("heading", { name: "2 of 3 owners must sign, once" })).toBeInTheDocument();
+      expect(screen.getByText("You sign first, then you get a link to send to the others.")).toBeInTheDocument();
+      expect(region("Stays in this Safe")).toBeInTheDocument();
+      expect(line("Stays in this Safe")).toBe("~8.00 USDC");
+      expect(
+        screen.getByText(
+          "If prices move and there isn't enough, nothing is sent to them. The money stays in this Safe.",
+        ),
+      ).toBeInTheDocument();
+      expect(document.body.textContent).not.toMatch(/your wallet/i);
+      expect(button("Sign and ask the others")).toBeEnabled();
+    });
+
+    test("the queue can't be read: no notice, and it can start", async () => {
+      vi.mocked(getPendingSafeTxs).mockRejectedValue(new Error("down"));
+      show(safeDraft(safeRun()));
+      await waitFor(() => expect(getPendingSafeTxs).toHaveBeenCalledTimes(2));
+      await act(async () => {});
+      expect(screen.queryByText(/already has/)).not.toBeInTheDocument();
+      expect(button("Sign and ask the others")).toBeEnabled();
+    });
+
+    test("one signature needed: none of these texts", async () => {
+      vi.mocked(getPendingSafeTxs).mockResolvedValue([inService([ANA])]);
+      const { update } = show(safeDraft(safeRun({}, 1)));
+      const nothing = /must sign|owners sign|Signed together|already has a transaction|not by the Safe|ask the others/;
+      await act(async () => {});
+      expect(document.body.textContent).not.toMatch(nothing);
+      expect(button("Consolidate tokens")).toBeEnabled();
+      expect(bar()).toHaveTextContent("Any of 3 owners can sign alone");
+      expect(bar()).not.toHaveTextContent("Only you need to sign");
+      expect(getPendingSafeTxs).not.toHaveBeenCalled();
+
+      update(safeDraft(safePayment(null, null, 1)));
+      expect(button("Send 4,000.00 USDC")).toBeEnabled();
+      expect(document.body.textContent).not.toMatch(nothing);
+
+      // Nobody else has this request, so there is nothing to wait for and it can be left out.
+      const blocked = waitingRun(neverPosted(), ERROR_CODES.SAFE_QUEUE_BLOCKED, {
+        accounts: safeRun({}, 1).accounts,
+      });
+      const plan = blocked.plan.map((step) =>
+        step.execution ? { ...step, execution: bySafe(step.execution.batchId, 1) } : step,
+      );
+      update(pausedView({ ...blocked, plan }));
+      expect(screen.queryByRole("region", { name: "Signatures" })).not.toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent("Waiting for an earlier transaction");
+      expect(screen.getByRole("link", { name: /View it in Safe/ })).toHaveAttribute("href", QUEUE);
+      expect(button("Retry")).toBeEnabled();
+      expect(button("Skip and continue")).toBeEnabled();
+    });
+  });
+
+  describe("the bar", () => {
+    test("on every phase of the page: All Safes, the address, who signs, Tokens and History", () => {
+      const { update } = show(safeDraft(safeRun()));
+      const check = () => {
+        expect(bar()).toHaveTextContent("Safe 0x4dE1..A91C");
+        expect(bar()).toHaveTextContent("2 of 3 owners sign");
+        expect(within(bar()).getByRole("img", { name: "On OP Mainnet and Base" })).toBeInTheDocument();
+        expect(within(bar()).getByRole("link", { name: "All Safes" })).toHaveAttribute("href", "/safes");
+        expect(screen.getByRole("banner")).toHaveAttribute("data-in-safe", "true");
+        const tabs = within(within(bar()).getByRole("navigation", { name: "In this Safe" }));
+        expect(tabs.getByRole("link", { name: "Tokens" })).toHaveAttribute("href", `/safe?address=${SAFE}`);
+        expect(tabs.getByRole("link", { name: "History" })).toHaveAttribute(
+          "href",
+          `/safe?address=${SAFE}&tab=history`,
+        );
+        expect(screen.getByRole("link", { name: "This Safe" })).toHaveAttribute("href", `/safe?address=${SAFE}`);
+      };
+      check();
+      update({ phase: "running", state: safeRun({ status: "executing" }) });
+      check();
+      update(pausedView(waitingRun()));
+      check();
+      const { results: _, ...state } = safeRun();
+      const plan = state.plan.map((step) => ({ ...step, status: "success" as const }));
+      update({ phase: "done", state: makeState({ ...state, plan, status: "completed" }) });
+      check();
+    });
+
+    test("not for a run from accounts, also when a Safe receives", () => {
+      const { update } = show(draft());
+      expect(screen.queryByRole("region", { name: "Safe" })).not.toBeInTheDocument();
+      const { accounts } = safeRun();
+      update({
+        phase: "running",
+        state: makeRun({ accounts, destinationToken: usdcBase(0, { walletAddress: SAFE }) }),
+      });
+      expect(screen.queryByRole("region", { name: "Safe" })).not.toBeInTheDocument();
+      expect(region("You use")).toBeInTheDocument();
+    });
+  });
+
+  describe("waiting", () => {
+    test("'Waiting for 1 more signature' with (you), Signed and Not signed yet", async () => {
+      show(pausedView(waitingRun()));
+      expect(await screen.findByRole("heading", { name: "Waiting for 1 more signature" })).toBeInTheDocument();
+      expect(heading()).toHaveTextContent("Consolidating $1,600.00");
+      expect(line("From this Safe")).toBe("$1,600.00");
+      expect(owners()).toEqual([
+        "0x7A3f..C8E2 (you) Signed",
+        "0x1d94..4Ba6 Not signed yet",
+        "0x5C2e..9d13 Not signed yet",
+      ]);
+      expect(text(card())).toContain("Another owner has to sign for the swaps on Base.");
+      expect(text(card())).toContain("You'll need signatures once more after this.");
+      expect(within(card()).getByRole("link", { name: /Open in Safe/ })).toHaveAttribute("href", QUEUE);
+      noButton("Continue");
+      expectNoOtherWays();
+      expect(text(steps()[0])).toMatch(/^Waiting for signatures: Swap /);
+      expect(screen.getByText(/You can close this page\. Once they've signed/)).toBeInTheDocument();
+    });
+
+    test("Copy link to sign copies the link to the Safe's queue", async () => {
+      const user = userEvent.setup();
+      show(pausedView(waitingRun()));
+      await user.click(await screen.findByRole("button", { name: "Copy link to sign" }));
+      expect(await navigator.clipboard.readText()).toBe(QUEUE);
+      expect(button("Link copied")).toBeInTheDocument();
+    });
+
+    test("another of your wallets can sign too", async () => {
+      wallet.connected = [YOU, ANA];
+      show(pausedView(waitingRun()));
+      await screen.findByRole("heading", { name: "Waiting for 1 more signature" });
+      expect(owners()[1]).toBe("0x1d94..4Ba6 (you) Not signed yet");
+      expect(text(card())).toContain("You or another owner can sign in Safe, for the swaps on Base.");
+    });
+
+    test("a lower threshold or a new owner is picked up", async () => {
+      vi.mocked(readSafeInfo).mockResolvedValue(onChain({ threshold: 3 }));
+      show(pausedView(waitingRun()));
+      expect(await screen.findByRole("heading", { name: "Waiting for 2 more signatures" })).toBeInTheDocument();
+      expect(bar()).toHaveTextContent("3 of 3 owners sign");
+      vi.mocked(readSafeInfo).mockResolvedValue(onChain({ threshold: 1 }));
+      await act(() => client.invalidateQueries());
+      expect(await screen.findByRole("heading", { name: "Enough owners have signed" })).toBeInTheDocument();
+    });
+
+    test("an owner who was removed sees that they can no longer sign", async () => {
+      vi.mocked(readSafeInfo).mockResolvedValue(onChain({ owners: [ANA, BEN] }));
+      show(pausedView(waitingRun()));
+      expect(await screen.findByRole("heading", { name: "You can no longer sign for this Safe" })).toBeInTheDocument();
+      expect(text(card())).toContain("0x7A3f..C8E2 is no longer an owner.");
+      noButton("Continue");
+      expectNoOtherWays();
+    });
+
+    test("a new request after the price changed: why they have to sign again, without being sure", async () => {
+      show(pausedView(waitingRun({ refreshed: true })));
+      await screen.findByRole("heading", { name: "Waiting for 1 more signature" });
+      expect(text(card())).toContain(
+        "The earlier request would have failed, probably because the price changed. This is a new one, so every owner has to sign again.",
+      );
+    });
+
+    test("before the first answer and without one: no guess, and no way to pay twice", async () => {
+      vi.mocked(getSafeTx).mockRejectedValue(new Error("down"));
+      show(pausedView(waitingRun()));
+      expect(screen.getByRole("heading", { name: "Checking who has signed" })).toBeInTheDocument();
+      expectNoOtherWays();
+      expect(
+        await screen.findByRole("heading", { name: "We can't check the signatures right now" }),
+      ).toBeInTheDocument();
+      expect(text(card())).toContain("Had signed when we last looked: 0x7A3f..C8E2.");
+      expect(text(card())).not.toContain("Not signed yet");
+      expectNoOtherWays();
+      await userEvent.click(button("Continue"));
+      expect(run.actions.retry).toHaveBeenCalledWith("run-1");
+    });
+
+    test("not in the queue: the others can't see it, and Continue puts it there", async () => {
+      vi.mocked(getSafeTx).mockResolvedValue(null);
+      show(pausedView(waitingRun()));
+      expect(
+        await screen.findByRole("heading", { name: "This request isn't in the Safe's queue" }),
+      ).toBeInTheDocument();
+      expectNoOtherWays();
+      expect(button("Continue")).toBeEnabled();
+      // Nobody can sign it before Continue put it there.
+      expect(document.body.textContent).not.toContain("Once they've signed");
+      expect(screen.getByText("You can also finish this later from History.")).toBeInTheDocument();
+    });
+
+    test("not in the queue, and you are no longer an owner: it doesn't say that the others can sign it", async () => {
+      vi.mocked(readSafeInfo).mockResolvedValue(onChain({ owners: [ANA, BEN] }));
+      vi.mocked(getSafeTx).mockResolvedValue(null);
+      show(pausedView(waitingRun()));
+      await screen.findByRole("heading", { name: "This request isn't in the Safe's queue" });
+      expect(text(card())).toContain(
+        "The other owners can't see it there, and 0x7A3f..C8E2 is no longer an owner of this Safe.",
+      );
+      expect(document.body.textContent).not.toContain("can still sign");
+    });
+  });
+
+  describe("enough signatures", () => {
+    beforeEach(() => void vi.mocked(getSafeTx).mockResolvedValue(inService([YOU, ANA])));
+
+    test("enough signatures: 'Enough owners have signed' and Continue, which needs a click", async () => {
+      show(pausedView(waitingRun()));
+      expect(await screen.findByRole("heading", { name: "Enough owners have signed" })).toBeInTheDocument();
+      expect(text(card())).toContain("Your wallet will ask you to confirm.");
+      expect(within(region("Summary")).getByText("Ready to continue")).toBeInTheDocument();
+      expectNoOtherWays();
+      expect(run.actions.retry).not.toHaveBeenCalled();
+      await userEvent.click(button("Continue"));
+      expect(run.actions.retry).toHaveBeenCalledExactlyOnceWith("run-1");
+    });
+
+    test("Continue waits for the wallet that has to send it, and for another run", async () => {
+      const { update } = show(pausedView(waitingRun(), { missingSigners: [YOU] }));
+      await screen.findByRole("heading", { name: "Enough owners have signed" });
+      expect(screen.getByText("Connect 0x7A3f..C8E2 to continue.")).toBeInTheDocument();
+      noButton("Continue");
+      run.active = { id: "other", kind: "consolidation" };
+      update(pausedView(waitingRun()));
+      expect(button("Continue")).toBeDisabled();
+      expect(screen.getByRole("link", { name: "View it" })).toHaveAttribute("href", "/run?id=other");
+    });
+
+    test("why the last try stopped is still there", async () => {
+      show(pausedView(waitingRun({ status: "executing" }, ERROR_CODES.INSUFFICIENT_GAS)));
+      await screen.findByRole("heading", { name: "Enough owners have signed" });
+      expect(text(card())).toContain(getErrorMessage(ERROR_CODES.INSUFFICIENT_GAS)[0]);
+      expectNoOtherWays();
+    });
+
+    test("executed elsewhere also offers Continue", async () => {
+      vi.mocked(getSafeTx).mockResolvedValue(
+        inService([YOU, ANA], { isExecuted: true, isSuccessful: true, transactionHash: hashOf(1) }),
+      );
+      show(pausedView(waitingRun()));
+      expect(await screen.findByRole("heading", { name: "This request was executed in the Safe" })).toBeInTheDocument();
+      expectNoOtherWays();
+      expect(text(card())).not.toContain("Last try");
+      await userEvent.click(button("Continue"));
+      expect(run.actions.retry).toHaveBeenCalledWith("run-1");
+    });
+
+    test.each([ERROR_CODES.SEND_UNCERTAIN, ERROR_CODES.EXTERNAL_API_ERROR, ERROR_CODES.TIMEOUT])(
+      "executed, but Continue couldn't confirm it (%s): the page says so",
+      async (code) => {
+        vi.mocked(getSafeTx).mockResolvedValue(inService([YOU, ANA], { isExecuted: true, transactionHash: hashOf(1) }));
+        show(pausedView(waitingRun({}, code)));
+        await screen.findByRole("heading", { name: "This request was executed in the Safe" });
+        expect(text(card())).toContain(
+          "Last try: We couldn't confirm it on the chain yet. Wait a moment, then continue again.",
+        );
+        expect(text(card())).not.toMatch(/override|retry/i);
+        expectNoOtherWays();
+      },
+    );
+
+    test("the button that had focus goes away while it waits: focus moves to the heading", async () => {
+      show(pausedView(waitingRun()));
+      await screen.findByRole("heading", { name: "Enough owners have signed" });
+      act(() => button("Continue").focus());
+      vi.mocked(readSafeInfo).mockResolvedValue(onChain({ threshold: 3 }));
+      await act(() => client.invalidateQueries());
+      await screen.findByRole("heading", { name: "Waiting for 1 more signature" });
+      expect(heading()).toHaveFocus();
+    });
+
+    test("focus isn't taken when the person had left that button", async () => {
+      show(pausedView(waitingRun()));
+      await screen.findByRole("heading", { name: "Enough owners have signed" });
+      act(() => button("Continue").focus());
+      await act(async () => button("Continue").blur());
+      vi.mocked(readSafeInfo).mockResolvedValue(onChain({ threshold: 3 }));
+      await act(() => client.invalidateQueries());
+      await screen.findByRole("heading", { name: "Waiting for 1 more signature" });
+      expect(heading()).not.toHaveFocus();
+    });
+
+    test("an earlier one waiting: 'Waiting for an earlier transaction', View it in Safe, no Continue", async () => {
+      vi.mocked(readSafeInfo).mockResolvedValue(onChain({ nonce: 6 }));
+      vi.mocked(getPendingSafeTxs).mockResolvedValue([inService([ANA], { nonce: 6, safeTxHash: hashOf(60) })]);
+      show(pausedView(waitingRun({}, ERROR_CODES.SAFE_QUEUE_BLOCKED)));
+      expect(await screen.findByRole("heading", { name: "Waiting for an earlier transaction" })).toBeInTheDocument();
+      expect(within(card()).getByRole("link", { name: /View it in Safe/ })).toHaveAttribute("href", QUEUE);
+      noButton("Continue");
+      expectNoOtherWays();
+    });
+
+    test("the earlier ones were deleted: the Safe first has to use their numbers", async () => {
+      vi.mocked(readSafeInfo).mockResolvedValue(onChain({ nonce: 6 }));
+      show(pausedView(waitingRun({}, ERROR_CODES.SAFE_QUEUE_BLOCKED)));
+      await screen.findByRole("heading", { name: "Waiting for an earlier transaction" });
+      expect(text(card())).toContain(
+        "Nothing is waiting before this one any more, but the Safe first has to use the numbers before it.",
+      );
+    });
+
+    test("the Safe refused a signature: what the owners can do, and Continue", async () => {
+      show(pausedView(waitingRun({}, ERROR_CODES.SAFE_SIGNATURE_REFUSED)));
+      expect(await screen.findByRole("heading", { name: "The Safe didn't accept a signature" })).toBeInTheDocument();
+      expect(text(card())).toContain(
+        "The owners can execute or reject this request in Safe. Continue here after that.",
+      );
+      expect(screen.queryByText("Enough owners have signed")).not.toBeInTheDocument();
+      expect(document.body.textContent).not.toContain("Once they've signed");
+      expect(screen.getByText(/Once the owners have executed or rejected it, /)).toBeInTheDocument();
+      expectNoOtherWays();
+      expect(button("Continue")).toBeEnabled();
+    });
+  });
+
+  describe("its number was used", () => {
+    beforeEach(() => void vi.mocked(readSafeInfo).mockResolvedValue(onChain({ nonce: 8 })));
+
+    test("replaced: 'This request was replaced in the Safe' and Ask again", async () => {
+      show(pausedView(waitingRun({ status: "superseded" }, ERROR_CODES.SAFE_TX_SUPERSEDED)));
+      expect(await screen.findByRole("heading", { name: "This request was replaced in the Safe" })).toBeInTheDocument();
+      noButton("Continue");
+      // It can't be executed any more, so leaving it out is safe.
+      expect(button("Skip and continue")).toBeEnabled();
+      await userEvent.click(button("Ask again"));
+      expect(run.actions.askAgain).toHaveBeenCalledExactlyOnceWith("run-1", hashOf(70));
+      expect(run.actions.retry).not.toHaveBeenCalled();
+    });
+
+    test("still saved as waiting, and replaced since: Ask again is about the request on screen", async () => {
+      show(pausedView(waitingRun()));
+      await userEvent.click(await screen.findByRole("button", { name: "Ask again" }));
+      expect(run.actions.askAgain).toHaveBeenCalledExactlyOnceWith("run-1", hashOf(70));
+      expect(text(card())).not.toContain("Last try");
+    });
+
+    test("asking again stopped at the price: the page says so", async () => {
+      show(pausedView(waitingRun({ status: "superseded", outcome: "replaced" }, ERROR_CODES.SLIPPAGE_EXCEEDED)));
+      await screen.findByRole("heading", { name: "This request was replaced in the Safe" });
+      expect(text(card())).toContain(
+        "Last try: The price changed too much, so no new request was made. Check the new amounts, then ask again.",
+      );
+    });
+
+    test("asking again found no proof: the page says so, and the choices for an uncertain payment show", async () => {
+      show(pausedView(safePayment({}, ERROR_CODES.PAYMENT_UNCERTAIN), { canSkip: false }));
+      await screen.findByRole("heading", { name: "This request was replaced in the Safe" });
+      expect(text(card())).toContain("so no new request was made");
+      expect(button("Ask again")).toBeEnabled();
+      expect(button("It was sent")).toBeEnabled();
+      expect(button("Close this payment")).toBeEnabled();
+      noButton(/^Send again/);
+    });
+
+    test.each(["none", "failure"] as const)(
+      "a payment that certainly didn't go out (%s) can be stopped",
+      async (kind) => {
+        vi.mocked(findSafeExecution).mockResolvedValue(kind === "none" ? { kind } : { kind, hash: hashOf(1) });
+        show(pausedView(safePayment({}), { canSkip: false, startError: null }));
+        await userEvent.click(await screen.findByRole("button", { name: "Keep the money instead" }));
+        expect(run.actions.keepMoney).toHaveBeenCalledWith("run-1");
+      },
+    );
+
+    test("no 'Keep the money instead' for a consolidation, or a payment that was sent again before", async () => {
+      const { update } = show(pausedView(waitingRun()));
+      await screen.findByRole("button", { name: "Ask again" });
+      noButton(/^Keep the money/);
+      const state = safePayment({});
+      const earlierTries = [{ at: 1, hashes: [hashOf(9)], sameNonce: false }];
+      update(pausedView({ ...state, payment: { ...state.payment, earlierTries } as typeof state.payment }));
+      await screen.findByRole("button", { name: "Ask again" });
+      noButton(/^Keep the money/);
+    });
+
+    test("a replaced payment can be asked again, but not skipped, also while the wallet connects", async () => {
+      const state = safePayment({ status: "superseded" }, ERROR_CODES.SAFE_TX_SUPERSEDED);
+      wallet.status = "reconnecting";
+      const { update } = show(pausedView(state, { canSkip: false }));
+      await screen.findByRole("heading", { name: "This request was replaced in the Safe" });
+      noButton(/^Skip/);
+      wallet.status = "connected";
+      update(pausedView(state, { canSkip: false }));
+      expect(button("Ask again")).toBeEnabled();
+      noButton(/^Skip|^Send again/);
+    });
+
+    const ALREADY_PAID = /Check in Safe first that the owners didn't already pay in another way/;
+
+    test("a replaced payment: the owners may have paid in another way, and nothing says where the money is", async () => {
+      const state = safePayment({ status: "superseded", outcome: "replaced" }, ERROR_CODES.SAFE_TX_SUPERSEDED);
+      show(pausedView(state, { canSkip: false }));
+      await screen.findByRole("heading", { name: "This request was replaced in the Safe" });
+      expect(text(card())).toMatch(ALREADY_PAID);
+      expect(document.body.textContent).not.toContain("The money is in");
+    });
+
+    test("a replaced swap, or a payment that failed, has no word about paying in another way", async () => {
+      const { update } = show(pausedView(waitingRun()));
+      await screen.findByRole("heading", { name: "This request was replaced in the Safe" });
+      expect(text(card())).not.toMatch(ALREADY_PAID);
+      client.clear();
+      vi.mocked(findSafeExecution).mockResolvedValue({ kind: "failure", hash: hashOf(1) });
+      update(pausedView(safePayment({ safeTxHash: hashOf(71) }), { canSkip: false }));
+      await screen.findByRole("heading", { name: "This request failed in the Safe" });
+      expect(text(card())).not.toMatch(ALREADY_PAID);
+    });
+
+    test("with one signature needed, a replaced payment says the same", () => {
+      const state = safePayment(
+        { ...neverPosted(), status: "superseded", outcome: "replaced" },
+        ERROR_CODES.SAFE_TX_SUPERSEDED,
+        1,
+      );
+      show(pausedView(state, { canSkip: false }));
+      expect(document.body.textContent).toMatch(ALREADY_PAID);
+      expect(document.body.textContent).not.toContain("The money is in");
+    });
+
+    test("kept, but the Safe holds less: only that this request sent nothing", () => {
+      const state = safePayment({ status: "superseded", outcome: "replaced" }, ERROR_CODES.SAFE_TX_SUPERSEDED);
+      const kept = withKeptMoney(state, true);
+      show({ phase: "done", state: kept });
+      expect(screen.getAllByText("This request sent nothing").length).toBeGreaterThan(0);
+      expect(document.body.textContent).toMatch(/We can't tell where the money is now/);
+      // The owners may have paid them by hand.
+      expect(line("They received")).toBe("Nothing from this request");
+      expect(document.body.textContent).not.toContain("Nothing was sent");
+      expect(document.body.textContent).not.toMatch(/money is in|left of it is in|stayed|Not moved|You kept/i);
+    });
+
+    test("what our wallet sent may still go through: Skip stays, and the page says so next to it", async () => {
+      const MAY_GO_THROUGH = /What your wallet sent may still go through, also after you skip this step/;
+      const state = waitingRun({ confirmations: neverPosted().confirmations }, ERROR_CODES.SEND_UNCERTAIN);
+      const attempt = { nonce: 5, startedAt: 1, sent: [{ hash: hashOf(40), isFinalCall: true }] };
+      const plan = state.plan.map((step) => (step.status === "failed" ? { ...step, attempt } : step));
+      const { update } = show(pausedView({ ...state, plan }));
+      await screen.findByRole("heading", { name: "We can't tell what happened to this request" });
+      expect(button("Skip and continue")).toBeEnabled();
+      expect(text(card())).toMatch(MAY_GO_THROUGH);
+      update(pausedView(waitingRun()));
+      await screen.findByRole("heading", { name: "This request was replaced in the Safe" });
+      expect(text(card())).not.toMatch(MAY_GO_THROUGH);
+    });
+
+    test("a payment nobody can tell about: look again, say it was sent, or close it, but never send again", async () => {
+      vi.mocked(findSafeExecution).mockRejectedValue(new Error("no state"));
+      show(pausedView(safePayment({}, ERROR_CODES.PAYMENT_UNCERTAIN), { canSkip: false }));
+      expect(
+        await screen.findByRole("heading", { name: "We can't tell what happened to this request" }),
+      ).toBeInTheDocument();
+      noButton(/^Send again/);
+      noButton(/^Ask again/);
+      expect(button("Continue")).toBeEnabled();
+      expect(button("It was sent")).toBeEnabled();
+      await userEvent.click(button("Close this payment"));
+      expect(run.actions.closeWithoutOutcome).toHaveBeenCalledWith("run-1");
+    });
+  });
+
+  test.each([
+    ERROR_CODES.SAFE_CONFIRMATION_TIMEOUT,
+    ERROR_CODES.SAFE_QUEUE_BLOCKED,
+    ERROR_CODES.SAFE_SIGNATURE_REFUSED,
+    ERROR_CODES.PAYMENT_UNCERTAIN,
+    ERROR_CODES.USER_REJECTED,
+    ERROR_CODES.EXECUTION_ERROR,
+  ])("a payment that waits in a Safe has no way to pay twice (%s)", async (code) => {
+    for (const signed of [[YOU], [YOU, ANA]]) {
+      client = new QueryClient();
+      vi.mocked(getSafeTx).mockResolvedValue(inService(signed));
+      const { container } = render(page());
+      run.view = { ...NOTHING, ...pausedView(safePayment({}, code), { canSkip: false }) };
+      const shown = render(page());
+      container.remove();
+      const title = signed.length === 1 ? "Waiting for 1 more signature" : /Enough owners|didn't accept/;
+      await within(shown.container).findByRole("heading", { name: title });
+      expect(heading()).toHaveTextContent("Sending 4,000.00 USDC");
+      expectNoOtherWays();
+      shown.unmount();
+    }
+  });
+
+  test("an old run without a saved request: the Safe's queue first, then Retry", () => {
+    const state = waitingRun({}, ERROR_CODES.SEND_UNCERTAIN, { metadata: {}, prices: undefined });
+    show(pausedView(state));
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("We can't tell if this was sent");
+    expect(alert).toHaveTextContent("Look in this Safe's queue first: the request may be waiting there.");
+    expect(alert).not.toHaveTextContent("your wallet");
+    const link = within(alert).getByRole("link", { name: /View it in Safe/ });
+    expect(link).toHaveAttribute("href", QUEUE);
+    expect(link.compareDocumentPosition(button("Retry"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(button("Retry")).toBeEnabled();
+  });
+
+  test("an old payment without a saved request: where to look, and sending again asks first", async () => {
+    const state = safePayment(null, ERROR_CODES.PAYMENT_UNCERTAIN);
+    show(pausedView(state, { canSkip: false }));
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Check the queue and history of this Safe before sending again.");
+    expect(within(alert).getByRole("link", { name: /View it in Safe/ })).toHaveAttribute("href", QUEUE);
+    expect(button("Send again")).toBeEnabled();
+  });
+
+  test("one signature, and it isn't clear if it was sent: the owner's wallet sent it, so look there", () => {
+    const state = waitingRun({}, ERROR_CODES.SEND_UNCERTAIN, { metadata: {} });
+    const plan = state.plan.map((step) =>
+      step.execution ? { ...step, execution: bySafe(step.execution.batchId, 1) } : step,
+    );
+    show(pausedView({ ...state, plan }));
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Check your wallet's activity.");
+    expect(alert).not.toHaveTextContent(/queue|other owners|new request/);
+  });
+
+  test("a payment that the service refused and nobody has: a plain Retry", async () => {
+    const state = safePayment({ status: "superseded" }, ERROR_CODES.SAFE_SERVICE_ERROR);
+    show(pausedView(state, { canSkip: false }));
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
+    noButton("Send again anyway");
+    noButton("Check again");
+    expect(document.body.textContent).not.toMatch(/your wallet's activity/);
+  });
+
+  test("money that didn't move is in this Safe, not in your wallet", () => {
+    const state = safeRun({ status: "paused" });
+    const plan = state.plan.map((step, index) =>
+      index === 0 ? ({ ...step, ...failedWith(ERROR_CODES.SWAP_ROUTE_FAILED) } as TransactionStep) : step,
+    );
+    show(pausedView({ ...state, plan }));
+    expect(screen.getByRole("alert")).toHaveTextContent("The money is in your Safe: 900 USDT on Base");
+    expect(document.body.textContent).not.toMatch(/your wallet/i);
+  });
+
+  test("a payment from a Safe that is short says where the money is, and where to add to", async () => {
+    const state = safePayment(null, ERROR_CODES.PAYMENT_SHORTFALL);
+    show(pausedView(state, { canSkip: false }));
+    await act(async () => {});
+    expect(document.body.textContent).not.toMatch(/your wallet/i);
+    expect(button("Keep the money instead")).toBeEnabled();
   });
 });

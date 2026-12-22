@@ -54,7 +54,6 @@ describe("the other stages", () => {
   test("a Safe says how many owners have signed, because that tells who you are waiting for", () => {
     expect(safeStageMessage("signing", 0, 2)).toBe("Sign the Safe transaction in your wallet…");
     expect(safeStageMessage("proposed", 1, 2)).toBe("1 of 2 owners have signed");
-    expect(safeStageMessage("confirmations", 2, 3)).toBe("2 of 3 owners have signed");
     expect(safeStageMessage("executing", 2, 2)).toBe("Executing the Safe transaction…");
   });
 });

@@ -65,13 +65,18 @@ export const ERROR_MESSAGES: Record<ErrorCode, [string, string]> = {
     "Waiting for the wallet to confirm",
     "The batch was submitted to your smart wallet but hasn't confirmed yet. Retry to keep waiting, or check your wallet's activity.",
   ],
-  [ERROR_CODES.SAFE_CONFIRMATION_TIMEOUT]: [
-    "Waiting for Safe co-signers",
-    "The transaction is proposed in your Safe's queue. Resume anytime once co-signers approve.",
-  ],
+  [ERROR_CODES.SAFE_CONFIRMATION_TIMEOUT]: ["Waiting for signatures", "Other owners still have to sign this in Safe."],
   [ERROR_CODES.SAFE_TX_SUPERSEDED]: [
     "Safe transaction was replaced",
     "A co-signer rejected or replaced this transaction in the Safe. Retry to create a fresh proposal.",
+  ],
+  [ERROR_CODES.SAFE_QUEUE_BLOCKED]: [
+    "Waiting for an earlier transaction",
+    "It isn't this transaction's turn yet. The Safe has to use the numbers before it first. Retry after that.",
+  ],
+  [ERROR_CODES.SAFE_SIGNATURE_REFUSED]: [
+    "The Safe didn't accept a signature",
+    "The owners can execute or reject this request in Safe. Continue here after that.",
   ],
   [ERROR_CODES.SAFE_NOT_OWNER]: [
     "Not a Safe owner",
@@ -187,6 +192,10 @@ export function createTransactionError(
     code = ERROR_CODES.SEND_UNCERTAIN;
   } else if (errName === "RunNotSavedError") {
     code = ERROR_CODES.RUN_NOT_SAVED;
+  } else if (errName === "SafeQueueBlockedError") {
+    code = ERROR_CODES.SAFE_QUEUE_BLOCKED;
+  } else if (errName === "SafeSignatureRefusedError") {
+    code = ERROR_CODES.SAFE_SIGNATURE_REFUSED;
   } else if (errName === "TransactionNotBroadcastError") {
     code = ERROR_CODES.TX_NOT_BROADCAST;
   } else if (messageIncludes("USER_REJECTED") || messageIncludes("user rejected")) {

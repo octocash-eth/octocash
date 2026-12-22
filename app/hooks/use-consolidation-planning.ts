@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { type AccountsMap, toAccountsRecord } from "~/lib/accounts";
 import { planConsolidation } from "~/lib/planning";
 import type { PlanningPhase } from "~/lib/planning-progress";
+import { assertOneScope, type RunScope } from "~/lib/run-scope";
 import type { ConsolidationState, DestinationToken, PaymentRecord, SourceToken } from "~/lib/types";
 import { useConnectedAddresses } from "./use-connected-addresses";
 
@@ -16,6 +17,8 @@ interface UseConsolidationPlanningOptions {
   planId: string; // Unique plan ID to use for this consolidation
   /** Account-kind lookup (enabled Safes + deployments); absent => all-EOA. */
   accounts?: AccountsMap;
+  /** Whose money the run uses; sources outside it are refused. Absent => the one the sources are in. */
+  scope?: RunScope;
   /** Set it apart from an earlier plan with the same planId. */
   revision?: number;
   /** Runs first; what it throws is the planning error. Must be stable. */
@@ -34,13 +37,15 @@ export function useConsolidationPlanning({
   enabled = true,
   planId,
   accounts,
+  scope,
   revision,
   beforePlanning,
   payment,
 }: UseConsolidationPlanningOptions) {
   const connectedWallets = useConnectedAddresses();
 
-  // Enabled Safe addresses count as plannable wallets alongside connected EOAs.
+  // All of them, whatever the scope: planning picks who may hold money, and needs the others to sign, pay fees and
+  // receive.
   const allWallets = useMemo(() => {
     const safeAddresses = Array.from(accounts?.values() ?? []).flatMap((account) =>
       account.kind === "safe" ? [account.address] : [],
@@ -96,6 +101,7 @@ export function useConsolidationPlanning({
     ],
     queryFn: async () => {
       setPlanningPhase(null);
+      assertOneScope(sourceTokens, accounts, scope);
       await beforePlanning?.();
       const warnings: string[] = [];
       const args = [
