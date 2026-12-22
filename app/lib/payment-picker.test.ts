@@ -12,7 +12,6 @@ import {
   type PickerTarget,
   type PickerToken,
   pickTokens,
-  room,
   toPickerTokens,
 } from "./payment-picker";
 import type { TokenAmount } from "./types";
@@ -39,7 +38,6 @@ const usdcP = tok("usdcP", 318_070000n, 318.07, 1);
 const usdt = tok("usdt", 640_000000n, 640, 2);
 const eth = tok("eth", 842_100000000000000n, 0.8421 * 3412.5, 4, 18);
 const all = [usdcB, usdcP, usdt, eth];
-const none = new Map<string, bigint>();
 
 describe("pickTokens", () => {
   test("2,000 USDC uses USDC first, then 439.005801 USDT", () => {
@@ -55,31 +53,6 @@ describe("pickTokens", () => {
   test("money already in place needs no margin", () => {
     const { amounts, missing } = pickTokens(all, target(100_000000n));
     expect([...amounts]).toEqual([["usdcB", 100_000000n]]);
-    expect(missing).toBe(0n);
-  });
-
-  test("lowering one fills from the others, then adds the next", () => {
-    const { amounts, missing } = pickTokens(all, target(2000_000000n), new Map([["usdcB", 1000_000000n]]));
-    expect(amounts.get("usdcB")).toBe(1000_000000n);
-    expect(amounts.get("usdcP")).toBe(318_070000n);
-    expect(amounts.get("usdt")).toBe(640_000000n);
-    expect(amounts.has("eth")).toBe(true);
-    expect(missing).toBe(0n);
-  });
-
-  test("raising one lowers the most expensive unlocked one", () => {
-    const { amounts, missing } = pickTokens(all, target(2000_000000n), new Map([["usdt", 640_000000n]]));
-    expect(amounts.get("usdt")).toBe(640_000000n);
-    expect(amounts.get("usdcP")).toBe(117_075801n);
-    expect(amounts.get("usdcB")).toBe(1250_420000n);
-    expect(amounts.has("eth")).toBe(false);
-    expect(missing).toBe(0n);
-  });
-
-  test("a lock at zero removes the token", () => {
-    const { amounts, missing } = pickTokens(all, target(2000_000000n), new Map([["usdt", 0n]]));
-    expect(amounts.has("usdt")).toBe(false);
-    expect(amounts.has("eth")).toBe(true);
     expect(missing).toBe(0n);
   });
 
@@ -106,20 +79,12 @@ describe("pickTokens", () => {
     expect(missing).toBe(103_960400n);
   });
 
-  test("a negative lock counts as zero", () => {
-    const { amounts, missing } = pickTokens(all, target(100_000000n), new Map([["usdt", -50_000000n]]));
-    expect([...amounts]).toEqual([["usdcB", 100_000000n]]);
-    expect(missing).toBe(0n);
-  });
-
-  test("auto-pick leaves the fee reserve, a lock may use it", () => {
+  test("the fee reserve is never used", () => {
     const reserved = { ...eth, spendable: eth.raw - 100_000000000000000n };
     const want = target(2900_000000n);
     const auto = pickTokens([reserved], want);
     expect(reserved.spendable).toBeGreaterThan(0n);
     expect(auto.amounts.get("eth")).toBe(reserved.spendable);
-    const locked = pickTokens([reserved], want, new Map([["eth", eth.raw]]));
-    expect(locked.amounts.get("eth")).toBe(eth.raw);
   });
 
   test("an unknown reserve keeps the native coin out of the automatic pick", () => {
@@ -133,22 +98,11 @@ describe("pickTokens", () => {
     expect(pickTokens([native], target(100_000000n)).amounts.size).toBe(0);
   });
 
-  test("room stops where the payment is covered", () => {
-    const want = target(2000_000000n);
-    const locks = new Map([["usdcB", 1000_000000n]]);
-    const r = room(usdt, all, want, locks);
-    const withLock = pickTokens(all, want, new Map([...locks, ["usdt", r]]));
-    expect(withLock.missing).toBe(0n);
-    expect(r <= usdt.raw).toBe(true);
-    const less = pickTokens(all, want, new Map([...locks, ["usdt", r - 1n], ["usdcP", 0n], ["eth", 0n]]));
-    expect(less.missing > 0n).toBe(true);
-  });
-
   test("maxPayment is what pickTokens can just cover without a cap", () => {
     const many = [...all, ...Array.from({ length: 6 }, (_, i) => tok(`s${i}`, 10_000000n, 10, 3))];
     const max = maxPayment(many, target(1n));
-    expect(pickTokens(many, target(max), none, Infinity).missing).toBe(0n);
-    expect(pickTokens(many, target(max + 1n), none, Infinity).missing > 0n).toBe(true);
+    expect(pickTokens(many, target(max), Infinity).missing).toBe(0n);
+    expect(pickTokens(many, target(max + 1n), Infinity).missing > 0n).toBe(true);
   });
 });
 
@@ -202,7 +156,6 @@ describe("covers and needs", () => {
     const { amounts, missing } = pickTokens([t], wbtc);
     expect(amounts.size).toBe(0);
     expect(missing).toBe(wbtc.raw);
-    expect(room(t, [t], wbtc, none)).toBe(0n);
   });
 
   test("just above the limit, the amount asked for is worth the target", () => {

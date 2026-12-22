@@ -1,4 +1,6 @@
 import type { ReactNode } from "react";
+import { MAX_SOURCE_TOKENS } from "~/lib/planning";
+import type { TokenAmount } from "~/lib/types";
 import { ClearSelectionButton, SelectionCount, SelectionValue } from "./selection-card";
 import type { TokenSum } from "./token-sum";
 
@@ -13,7 +15,7 @@ interface BottomBarProps {
 
 /**
  * A bar at the bottom of the screen on mobile. The support button finds it by its `data-slot` and sits in it, to the right
- * of the action. The run bar stays above it, so its height must not change: 125 px.
+ * of the action.
  */
 export function BottomBar({ label, children, action }: BottomBarProps) {
   return (
@@ -30,7 +32,7 @@ export function BottomBar({ label, children, action }: BottomBarProps) {
 }
 
 interface SelectionBarProps {
-  count: number;
+  tokens: readonly TokenAmount[];
   sum: TokenSum;
   onClear: () => void;
   /** The button that goes on, 48 px high. */
@@ -38,12 +40,16 @@ interface SelectionBarProps {
 }
 
 /** The selection on mobile, at the bottom of the screen. */
-export function SelectionBar({ count, sum, onClear, action }: SelectionBarProps) {
+export function SelectionBar({ tokens, sum, onClear, action }: SelectionBarProps) {
+  const symbols = [...new Set(tokens.map(({ symbol }) => symbol))];
+  // What the count adds goes first: together they don't fit.
+  const hasRoom = tokens.length < MAX_SOURCE_TOKENS && (sum.unpricedCount === 0 || sum.pricedCount === 0);
   return (
     <BottomBar label="Selection" action={action}>
       <SelectionValue sum={sum} className="text-xl whitespace-nowrap" />
       <div className="min-w-0 flex-1 *:leading-4">
-        <SelectionCount count={count} unpricedCount={sum.unpricedCount} />
+        <SelectionCount count={tokens.length} unpricedCount={sum.unpricedCount} />
+        {hasRoom && <p className="truncate text-xs text-muted-foreground">{symbols.join(", ")}</p>}
       </div>
       <ClearSelectionButton onClick={onClear} className="-mr-2 h-11 px-2" />
     </BottomBar>

@@ -7,6 +7,7 @@ import { ACTION_BUTTON_CLASS, ConsolidatePanel, DestinationStep } from "~/compon
 import { MobileTotal } from "~/components/dashboard/mobile-total";
 import { ModeSwitch } from "~/components/dashboard/mode-switch";
 import { PaymentPanel } from "~/components/dashboard/payment-panel";
+import { SelectedTokens } from "~/components/dashboard/selected-tokens";
 import { SelectionBar } from "~/components/dashboard/selection-bar";
 import { selectionText } from "~/components/dashboard/selection-card";
 import { sumTokens } from "~/components/dashboard/token-sum";
@@ -98,10 +99,10 @@ export function TokenWorkspace({
       }),
     [updateForm],
   );
-  // Consolidate or send an exact amount; both forms are kept when switching.
+  // Consolidate or send an exact amount, with the same selected tokens; both forms are kept when switching.
   const [mode, setMode] = usePaymentMode(scope);
   const isPayment = mode === "payment";
-  // On mobile, the list is out of the way of the payment form until a token is to be added.
+  // On mobile, the list is out of the way of the payment form until other tokens are to be selected.
   const [isPaymentListOpen, setIsPaymentListOpen] = React.useState(false);
   // On mobile, the destination comes after the tokens, on the same page.
   const [step, setStep] = React.useState<"tokens" | "destination">("tokens");
@@ -138,25 +139,8 @@ export function TokenWorkspace({
     usdOf,
     isActive: isPayment,
   });
-  // In a payment, the ticked cards are the tokens it uses. Ticking one adds it in place of the most expensive one the
-  // app picked; unticking takes it out.
-  // Its order is that in which they came, while the pick has its own, which changes with the amounts.
-  const paymentIds = React.useRef<readonly string[]>([]);
-  const paymentSelection = React.useMemo(() => {
-    const picked = new Set([...payment.pick.amounts].filter(([, amount]) => amount > 0n).map(([id]) => id));
-    paymentIds.current = [...new Set([...paymentIds.current.filter((id) => picked.has(id)), ...picked])];
-    return toRowSelection(paymentIds.current);
-  }, [payment.pick]);
-  const changePaymentSelection: OnChangeFn<RowSelectionState> = (updater) => {
-    const next = functionalUpdate(updater, paymentSelection);
-    for (const token of tokens) {
-      const id = getTokenId(token);
-      if (!!next[id] !== !!paymentSelection[id]) payment.toggle(id);
-    }
-  };
   const renderField = (token: TokenAmount) => {
     const id = getTokenId(token);
-    if (isPayment) return null;
     if (!rowSelection[id]) return null;
     return (
       <AmountField
@@ -169,14 +153,21 @@ export function TokenWorkspace({
     );
   };
   const isInvalid = (token: TokenAmount) =>
-    !isPayment && !!rowSelection[getTokenId(token)] && !!consolidation.amountError(getTokenId(token));
+    !!rowSelection[getTokenId(token)] && !!consolidation.amountError(getTokenId(token));
+  // To pay with something, it has to be selected first. Then the list stays, for more than one tick.
+  const needsPaymentList = isPayment && (selected.length === 0 || payment.isShort || consolidation.hasAmountError);
+  React.useEffect(() => {
+    if (needsPaymentList) setIsPaymentListOpen(true);
+  }, [needsPaymentList]);
+  const isPaymentListHidden = isMobile && isPayment && !isPaymentListOpen && !needsPaymentList;
   const showsDestination = isMobile && !isPayment && step === "destination" && selected.length > 0;
-  const isListHidden = showsDestination || (isMobile && isPayment && !isPaymentListOpen && !payment.isShort);
+  const isListHidden = showsDestination || isPaymentListHidden;
   const modeSwitch = (
     <ModeSwitch
       mode={mode}
       onChange={(next) => {
         setStep("tokens");
+        setIsPaymentListOpen(false);
         setMode(next);
       }}
     />
@@ -188,10 +179,15 @@ export function TokenWorkspace({
       accounts={accounts}
       tokens={tokens}
       isMobile={isMobile}
-      onAddToken={() => {
-        setIsPaymentListOpen(true);
-        requestAnimationFrame(() => listRef.current?.focus());
-      }}
+      selectedCount={selected.length}
+      onChangeTokens={
+        isPaymentListHidden
+          ? () => {
+              setIsPaymentListOpen(true);
+              requestAnimationFrame(() => listRef.current?.focus());
+            }
+          : undefined
+      }
     />
   );
   const toDestination = () => {
@@ -269,8 +265,8 @@ export function TokenWorkspace({
               data={listedTokens}
               usdOf={usdOf}
               isPricePending={isPricePending}
-              rowSelection={isPayment ? paymentSelection : rowSelection}
-              onRowSelectionChange={isPayment ? changePaymentSelection : changeSelection}
+              rowSelection={rowSelection}
+              onRowSelectionChange={changeSelection}
               isSafe={safe !== undefined}
               renderField={renderField}
               isInvalid={isInvalid}
@@ -291,7 +287,10 @@ export function TokenWorkspace({
                   panel={isPayment ? paymentPanel : undefined}
                 >
                   {selected.length > 0 ? (
-                    <ConsolidatePanel form={consolidation} safe={safe} accounts={accounts} />
+                    <>
+                      <SelectedTokens tokens={consolidation.planned} usdOf={usdOf} isPricePending={isPricePending} />
+                      <ConsolidatePanel form={consolidation} safe={safe} accounts={accounts} />
+                    </>
                   ) : undefined}
                 </BalanceSidebar>
               </div>
@@ -302,7 +301,7 @@ export function TokenWorkspace({
           )}
           {isMobile && !isPayment && !showsDestination && selected.length > 0 && (
             <SelectionBar
-              count={selected.length}
+              tokens={selected}
               sum={sumTokens(consolidation.planned, { usdOf, isPricePending })}
               onClear={clearSelection}
               action={

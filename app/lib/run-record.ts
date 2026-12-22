@@ -51,7 +51,7 @@ export interface TokenOption {
   symbol: string;
 }
 
-/** What the "Send exact amount" form holds. Amounts in token units, as decimal strings. */
+/** What the "Send exact amount" form holds. The tokens that pay are the `selection` and `amounts` of the dashboard. */
 export interface PaymentFormState {
   /** As typed: an address or an ENS name. */
   recipient: string;
@@ -59,13 +59,7 @@ export interface PaymentFormState {
   amount: string;
   chainId: number;
   token: TokenOption;
-  /** Amounts the person set with a slider or typed, per token id; "0" takes a token out. */
-  locks: Record<string, string>;
-  /**
-   * Tokens the person ticked in the list, with where the picker puts them: in the place of the token they replaced.
-   */
-  ticked: Record<string, number>;
-  /** Gathered on top of the amount, in its units: set when a review found the pick short. */
+  /** Gathered on top of the amount, in its units, as a decimal string: set when a review found the pick short. */
   extra?: string;
 }
 

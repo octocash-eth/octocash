@@ -33,7 +33,7 @@ export interface Pick {
   missing: bigint;
 }
 
-const min = (a: bigint, b: bigint) => (a < b ? a : b);
+export const min = (a: bigint, b: bigint) => (a < b ? a : b);
 
 const tokenId = (t: TokenAmount) => `${t.chainId}:${t.walletAddress.toLowerCase()}:${t.token.toLowerCase()}`;
 
@@ -129,59 +129,27 @@ export function needs(t: PickerToken, want: bigint, d: PickerTarget): bigint {
   return (want * 10n ** BigInt(t.decimals) * SCALE * 101n + den - 1n) / den;
 }
 
-function fill(order: PickerToken[], d: PickerTarget, locks: ReadonlyMap<string, bigint>, cap: number): Pick {
+function fill(order: PickerToken[], d: PickerTarget, cap: number): Pick {
   const amounts = new Map<string, bigint>();
   let missing = d.raw;
   for (const t of order) {
-    // locked amounts count first
-    const lock = locks.get(t.id);
-    if (lock === undefined) continue;
-    const value = lock > 0n ? min(lock, t.raw) : 0n;
-    if (value > 0n) amounts.set(t.id, value);
-    missing -= covers(t, value, d);
-  }
-  let added = 0;
-  for (const t of order) {
-    if (missing <= 0n || added >= cap) break;
-    if (locks.has(t.id) || t.spendable <= 0n) continue;
+    if (missing <= 0n || amounts.size >= cap) break;
+    if (t.spendable <= 0n) continue;
     const value = min(t.spendable, needs(t, missing, d));
     if (covers(t, value, d) <= 0n) continue;
     amounts.set(t.id, value);
     missing -= covers(t, value, d);
-    added++;
   }
   return { amounts, missing: missing > 0n ? missing : 0n };
 }
 
-export function pickTokens(
-  tokens: PickerToken[],
-  target: PickerTarget,
-  locks: ReadonlyMap<string, bigint> = new Map(),
-  cap: number = MAX_AUTO_PICKS,
-): Pick {
+export function pickTokens(tokens: PickerToken[], target: PickerTarget, cap: number = MAX_AUTO_PICKS): Pick {
   const byRank = [...tokens].sort((a, b) => a.rank - b.rank || b.usd - a.usd);
-  const first = fill(byRank, target, locks, cap);
+  const first = fill(byRank, target, cap);
   if (first.missing === 0n) return first;
   const byUsd = [...tokens].sort((a, b) => b.usd - a.usd);
-  const second = fill(byUsd, target, locks, cap);
+  const second = fill(byUsd, target, cap);
   return second.missing < first.missing ? second : first;
-}
-
-/** Where a token's slider stops: the most it can pay before the other locks plus it cover the target. */
-export function room(
-  token: PickerToken,
-  tokens: PickerToken[],
-  target: PickerTarget,
-  locks: ReadonlyMap<string, bigint>,
-): bigint {
-  let remaining = target.raw;
-  for (const t of tokens) {
-    if (t.id === token.id) continue;
-    const lock = locks.get(t.id);
-    if (lock !== undefined && lock > 0n) remaining -= covers(t, min(lock, t.raw), target);
-  }
-  if (token.rank !== 0 && rateOf(token, target) === 0n) return 0n;
-  return min(needs(token, remaining, target), token.raw);
 }
 
 /** The most that can be paid in target units: everything spendable, counted as `pickTokens` counts it. */

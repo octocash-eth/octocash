@@ -6,7 +6,7 @@ import { useDashboardForm } from "~/context/run-provider";
 import { usePriceMap, useRegisterPrices } from "~/context/token-price-provider";
 import { chains, supportedChains } from "~/data/supported-chains";
 import { USDC } from "~/data/token-contracts";
-import { defaultChain, MAINNET } from "~/hooks/use-consolidation-form";
+import { checkAmount, defaultChain, MAINNET, withSelection } from "~/hooks/use-consolidation-form";
 import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
 import type { SafeCheck } from "~/hooks/use-enabled-safe-accounts";
 import { type AccountsMap, accountFor, controlledChainIds, controlledOn, type SafeAccount } from "~/lib/accounts";
@@ -15,18 +15,27 @@ import {
   covers,
   feeReserve,
   maxPayment,
+  min,
+  needs,
   type Pick,
   type PickerTarget,
   type PickerToken,
   paymentFee,
   pickTokens,
-  room,
   toPickerTokens,
 } from "~/lib/payment-picker";
+import { MAX_SOURCE_TOKENS } from "~/lib/planning";
 import { getPublicClient } from "~/lib/public-client";
 import { isRailgunAddress } from "~/lib/railgun";
-import type { DashboardForm, PaymentFormState, RunRequest, TokenOption } from "~/lib/run-record";
+import {
+  type DashboardForm,
+  EMPTY_FORM,
+  type PaymentFormState,
+  type RunRequest,
+  type TokenOption,
+} from "~/lib/run-record";
 import type { RunScope } from "~/lib/run-scope";
+import { type SellRequest, SPARE, sellQuote } from "~/lib/sell-quote";
 import { getTokenId } from "~/lib/tokens";
 import type { ConsolidationState, SourceToken, TokenAmount } from "~/lib/types";
 
@@ -35,10 +44,12 @@ export type { TokenOption } from "~/lib/run-record";
 
 /** How often the fee reserve is read while the form is on screen. */
 export const FEE_REFRESH_MS = 60_000;
-/** A slider within 1.5% of an end snaps to it. */
-const SNAP_PER_MILLE = 15n;
-/** Where a ticked token goes when it replaces nothing: after what is already in place, before the app's choices. */
-const TICKED_RANK = 0.25;
+/** For how long what a token sells for counts. The review asks again anyway. */
+const SELL_FRESH_MS = 60_000;
+/** Below this share of its market price, the fees don't explain what a token sells for: there is too little to trade with. */
+const LOW_LIQUIDITY = 0.985;
+/** Comes after every token that sells well. */
+const LOW_LIQUIDITY_RANK = 10;
 
 export interface PaymentFields {
   recipient: string;
@@ -68,33 +79,31 @@ export interface PaymentForm {
   amountError: string | null;
   /** The amount in token units; null when empty or not valid. */
   amountRaw: bigint | null;
-  /** Tokens that can be used, by id (see `getTokenId`), as the picker counts them. */
-  candidates: ReadonlyMap<string, { token: TokenAmount; picker: PickerToken }>;
+  /** The selected tokens that can pay, by id (see `getTokenId`), as the picker counts them. */
+  candidates: ReadonlyMap<string, Candidate>;
+  /** How much of each selected token the payment uses: only what it needs. */
   pick: Pick;
-  /** The picked tokens in the order the app uses them, with what each pays as a share of the target (for display). */
+  /** The tokens it uses, in that order, with what each pays as a share of the target (for display). */
   rows: PaymentRow[];
+  /** The selected tokens that it doesn't use. Empty until there is an amount. */
+  unused: { id: string; token: TokenAmount; why: string }[];
+  /** What the selected tokens really sell for is being looked up. */
+  isChecking: boolean;
+  /** Looks up again what couldn't be; null when nothing failed. */
+  retryChecks: (() => void) | null;
   /** USD value of a token amount, as the dashboard has it. */
   usdOf: (token: TokenAmount) => number | undefined;
   /** What the amount is worth in USD; undefined without an amount or a price. */
   amountUsd: number | undefined;
-  /** Tokens whose amount the person set. */
-  locked: ReadonlySet<string>;
-  /** Tokens the app brought in after the person's changes. */
-  added: ReadonlySet<string>;
-  /** The person changed something that "Pick for me" forgets. */
-  isAdjusted: boolean;
-  /** Sets and locks a token's amount, up to where the payment is covered. Only a slider snaps (`snap`). */
-  setAmountOf(id: string, raw: bigint, options?: { snap?: boolean }): void;
-  release(id: string): void;
-  toggle(id: string): void;
-  reset(): void;
+  /** Selects the tokens that cover what is missing; null when nothing is, or there are none. */
+  pickForMe: (() => void) | null;
   /** Gather `by` more than the amount, in its units (after a review found the pick short). The amount stays. */
   raiseBy(by: bigint): void;
   holding: Address | null;
   /** What stays in the holding wallet after the payment, before fees, in the token's units. */
   staysEstimate: bigint;
   message: string | null;
-  /** The pick falls short (not only beyond everything): the token list should be open. */
+  /** The selected tokens fall short, but others can help: the token list should be open. */
   isShort: boolean;
   request: RunRequest | null;
   /** Why there is no request, in the order the person would fix it; null when there is one. */
@@ -108,6 +117,9 @@ export interface PaymentRow {
   token: TokenAmount;
   amount: bigint;
   share: number;
+  /** What it sells for, as far as it is known. */
+  usd: number;
+  isLowLiquidity: boolean;
 }
 
 interface Options {
@@ -124,7 +136,7 @@ interface Options {
 }
 
 export function defaultPayment(chainId = MAINNET): PaymentFormState {
-  return { recipient: "", amount: "", chainId, token: defaultToken(chainId), locks: {}, ticked: {} };
+  return { recipient: "", amount: "", chainId, token: defaultToken(chainId) };
 }
 
 /** USDC on that chain, or its native coin. */
@@ -135,11 +147,26 @@ export function defaultToken(chainId: number): TokenOption {
   return { address: zeroAddress, decimals: native?.decimals ?? 18, symbol: native?.symbol ?? "ETH" };
 }
 
-/** The form with the payment's pick raised by `by` (token units). For "Go back and add it" on the run page. */
+/** The form with the payment's pick raised by `by` (token units). For a review that found it short. */
 export function withPaymentRaised(form: DashboardForm, by: bigint): DashboardForm {
   const payment = form.payment ?? defaultPayment();
   const extra = BigInt(payment.extra ?? "0") + by;
   return { ...form, mode: "payment", payment: { ...payment, extra: extra.toString() } };
+}
+
+/** The request with `more` added to what it uses, and the form raised by the `missing` amount that this is for. */
+export function withMore(request: RunRequest, more: readonly TokenAmount[], missing: bigint): RunRequest {
+  const sourceTokens = [...request.sourceTokens];
+  for (const added of more) {
+    const { amount, chainId, token, walletAddress, symbol, decimals, name } = added;
+    const id = getTokenId(added);
+    const index = sourceTokens.findIndex((source) => getTokenId(source) === id);
+    if (index >= 0) sourceTokens[index] = { ...sourceTokens[index], amount: sourceTokens[index].amount + amount };
+    else sourceTokens.push({ amount, chainId, token, walletAddress, symbol, decimals, name });
+  }
+  const form = request.form ?? EMPTY_FORM;
+  const selection = [...new Set([...form.selection, ...more.map(getTokenId)])];
+  return { ...request, sourceTokens, form: withPaymentRaised({ ...form, selection }, missing) };
 }
 
 /** Which form the sidebar shows. Switching keeps both. */
@@ -175,6 +202,7 @@ export const RECIPIENT_TEXT = {
   ownSafe: "This is one of your Safes.",
   paidBefore: (date: string) => `You last sent here on ${date}.`,
   new: "You haven't sent to this address before. Check every character.",
+  newName: "You haven't sent to this address before. Check the name.",
 } as const;
 
 export const ONLY_WALLET = "Choose a different recipient. This is already your wallet.";
@@ -244,57 +272,119 @@ interface PickContext {
   reserveOf: (chainId: number) => bigint | undefined;
 }
 
-interface Picked {
-  candidates: Map<string, { token: TokenAmount; picker: PickerToken }>;
-  tokens: PickerToken[];
-  target: PickerTarget;
-  locks: Map<string, bigint>;
-  pick: Pick;
-  /** The pick without any change by the person. */
-  auto: Pick;
-  max: bigint;
+interface Candidate {
+  token: TokenAmount;
+  picker: PickerToken;
 }
 
-function candidatesOf(ctx: PickContext, ticked: Readonly<Record<string, number>>) {
-  const candidates = new Map<string, { token: TokenAmount; picker: PickerToken }>();
+/** What a token sells for: USD per whole token, for up to `amount` of it. Or nobody buys it, or that isn't known. */
+type Sells = { price: number; amount: bigint } | "nothing" | "failed" | undefined;
+
+interface Picked {
+  candidates: Map<string, Candidate>;
+  target: PickerTarget;
+  pick: Pick;
+}
+
+/** The tokens that can pay, at market prices. */
+function candidatesOf(ctx: PickContext): Map<string, Candidate> {
+  const candidates = new Map<string, Candidate>();
   for (const token of ctx.sources) {
     const [picker] = toPickerTokens([token], ctx.target, ctx.usdOf, ctx.reserveOf);
     if (!picker) continue;
     // Without a price for what is paid, only that token itself can pay.
     if (ctx.target.price === undefined && picker.rank !== 0) continue;
     const id = getTokenId(token);
-    const rank = picker.rank > 0 && Object.hasOwn(ticked, id) ? Math.min(picker.rank, ticked[id]) : picker.rank;
-    candidates.set(id, { token, picker: { ...picker, id, rank } });
+    candidates.set(id, { token, picker: { ...picker, id } });
   }
   return candidates;
 }
 
-function pickWith(ctx: PickContext, state: PaymentFormState, raw: bigint): Picked {
-  const candidates = candidatesOf(ctx, state.ticked);
-  const tokens = [...candidates.values()].map((c) => c.picker);
-  const target: PickerTarget = { raw, decimals: ctx.target.decimals, price: ctx.target.price ?? 1 };
-  const locks = new Map<string, bigint>();
-  for (const [id, value] of Object.entries(state.locks)) if (candidates.has(id)) locks.set(id, BigInt(value));
-  const pick = pickTokens(tokens, target, locks);
-  const untouched = Object.keys(state.ticked).length === 0 && locks.size === 0;
-  const auto = untouched
-    ? pick
-    : pickTokens(
-        [...candidatesOf(ctx, {}).values()].map((c) => c.picker),
-        target,
-      );
-  return { candidates, tokens, target, locks, pick, auto, max: maxPayment(tokens, target) };
+/** Only the selected ones, up to the amounts entered for them, and worth what they really sell for. */
+function selectedOf(ctx: PickContext, limits: ReadonlyMap<string, bigint>, sells: ReadonlyMap<string, Sells>) {
+  const candidates = new Map<string, Candidate>();
+  for (const [id, { token, picker }] of candidatesOf(ctx)) {
+    const limit = limits.get(id);
+    if (limit === undefined || limit <= 0n) continue;
+    const found = sells.get(id);
+    let spendable = min(picker.spendable, limit);
+    let { price, rank } = picker;
+    if (found === "nothing" || found === "failed") spendable = 0n;
+    else if (found) {
+      // Nothing is known of a larger amount.
+      spendable = min(spendable, found.amount);
+      if (isLow(found.price, price)) rank += LOW_LIQUIDITY_RANK;
+      price = Math.min(price, found.price);
+    }
+    candidates.set(id, { token, picker: { ...picker, spendable, price, rank } });
+  }
+  return candidates;
 }
 
-/** The picked token that costs most to use: the last the picker would reach. */
-function mostExpensive(picked: Picked, exclude: ReadonlySet<string>): string | null {
-  let worst: PickerToken | null = null;
-  for (const t of picked.tokens) {
-    if (!picked.pick.amounts.has(t.id) || exclude.has(t.id)) continue;
-    if (!worst || t.rank > worst.rank || (t.rank === worst.rank && t.usd < worst.usd)) worst = t;
-  }
-  return worst?.id ?? null;
+const isLow = (price: number, market: number) => price < market * LOW_LIQUIDITY;
+
+const targetOf = (ctx: PickContext, raw: bigint): PickerTarget => ({
+  raw,
+  decimals: ctx.target.decimals,
+  price: ctx.target.price ?? 1,
+});
+
+function pickWith(
+  ctx: PickContext,
+  limits: ReadonlyMap<string, bigint>,
+  sells: ReadonlyMap<string, Sells>,
+  raw: bigint,
+): Picked {
+  const candidates = selectedOf(ctx, limits, sells);
+  const target = targetOf(ctx, raw);
+  // The person chose them, so all of them may be used.
+  const pick = pickTokens(
+    [...candidates.values()].map((c) => c.picker),
+    target,
+    candidates.size,
+  );
+  return { candidates, target, pick };
 }
+
+/** Rounded up to two digits, so that a small move of a price asks for nothing new. */
+function roundUp(raw: bigint): bigint {
+  const digits = raw.toString().length;
+  if (digits <= 2) return raw;
+  const unit = 10n ** BigInt(digits - 2);
+  return ((raw + unit - 1n) / unit) * unit;
+}
+
+/**
+ * What to ask to know what a token sells for: into what is paid when it is on that network, and into USDC, to bridge,
+ * elsewhere. Null when it isn't sold at all.
+ */
+function sellRequestOf(ctx: PickContext, { token, picker }: Candidate, limit: bigint, raw: bigint): SellRequest | null {
+  if (picker.rank === 0 || raw <= 0n || limit <= 0n) return null;
+  const isOnTarget = token.chainId === ctx.target.chainId;
+  const usdc = USDC[token.chainId];
+  if (!isOnTarget && (!usdc || isAddressEqual(usdc, token.token))) return null;
+  const out = isOnTarget ? { token: ctx.target.token, decimals: ctx.target.decimals } : { token: usdc, decimals: 6 };
+  const needed = needs(picker, raw, targetOf(ctx, raw));
+  return {
+    chainId: token.chainId,
+    token: token.token,
+    decimals: token.decimals,
+    out,
+    amount: roundUp((needed * BigInt(Math.round((1 + SPARE) * 100))) / 100n),
+    max: limit,
+    price: picker.price / (isOnTarget ? (ctx.target.price ?? 1) : 1),
+  };
+}
+
+const sellKey = (r: SellRequest) =>
+  [
+    "sell-quote",
+    r.chainId,
+    r.token.toLowerCase(),
+    r.out.token.toLowerCase(),
+    min(r.amount, r.max).toString(),
+    r.max.toString(),
+  ] as const;
 
 /** What `raw` of a picked token is worth in target units, without the margin. */
 function worth(t: PickerToken, raw: bigint, target: PickerTarget): bigint {
@@ -319,11 +409,13 @@ const paymentFeeQuery = (chainId: number) => ({
 });
 
 const CHECKING_FEES = "Checking network fees…";
+const CHECKING_SELLS = "Checking what your tokens sell for…";
 
 /**
- * The "Send exact amount" form: recipient, amount, token and chain, the tokens the app picks to pay it, the person's
- * changes to that pick, and the request for the run page. It lives in the form that the tab has for this scope, beside
- * the consolidation, so it is still there after "Back" from the review.
+ * The "Send exact amount" form: recipient, amount, token and chain, and the request for the run page. It is paid with
+ * the tokens selected on the dashboard, the same as for a consolidation, up to the amounts entered there. Only what the
+ * payment needs of them is used, counted at what they really sell for. It lives in the form that the tab has for this
+ * scope, so it is still there after "Back" from the review.
  */
 export function usePaymentForm({
   scope,
@@ -536,51 +628,162 @@ export function usePaymentForm({
     [own, recipientAddress, state.token, state.chainId, targetPrice, hasCosigners, usdOf, reserves, paysFees],
   );
   const targetRaw = (amountRaw ?? 0n) + extra + (sendFee ?? 0n);
-  const picked = React.useMemo(() => pickWith(ctx, state, targetRaw), [ctx, state, targetRaw]);
+
+  // What is selected, with the most that may be used of it.
+  const selected = React.useMemo(() => {
+    const byId = new Map(tokens.map((token) => [getTokenId(token), token]));
+    return form.selection.flatMap((id) => byId.get(id) ?? []);
+  }, [tokens, form.selection]);
+  const hasLimitError = selected.some((token) => checkAmount(form.amounts[getTokenId(token)] ?? "", token) !== null);
+  const limits = React.useMemo(() => {
+    const out = new Map<string, bigint>();
+    for (const token of selected) {
+      const id = getTokenId(token);
+      const text = form.amounts[id]?.trim();
+      if (text === undefined) out.set(id, token.amount);
+      else out.set(id, text === "" || checkAmount(text, token) !== null ? 0n : parseUnits(text, token.decimals));
+    }
+    return out;
+  }, [selected, form.amounts]);
+
+  // What they sell for. Only a token that the payment would use is asked for: when it sells for less than its price
+  // says, the next one is, too.
+  const everything = React.useMemo(() => candidatesOf(ctx), [ctx]);
+  const checks = React.useMemo(() => {
+    const out: { id: string; key: string; request: SellRequest }[] = [];
+    if (amountRaw === null) return out;
+    for (const [id, limit] of limits) {
+      const candidate = everything.get(id);
+      const request = candidate && sellRequestOf(ctx, candidate, limit, targetRaw);
+      if (request) out.push({ id, key: sellKey(request).join(), request });
+    }
+    return out;
+  }, [ctx, everything, limits, targetRaw, amountRaw]);
+  const [asked, setAsked] = React.useState<ReadonlySet<string>>(new Set());
+  const sellQueries = useQueries({
+    queries: checks.map(({ key, request }) => ({
+      queryKey: sellKey(request),
+      queryFn: () => sellQuote(request),
+      enabled: isActive && asked.has(key),
+      staleTime: SELL_FRESH_MS,
+      retry: 1,
+    })),
+  });
+  const sellsKey = sellQueries
+    .map(({ data, isError }) => (data ? `${data.amountIn}/${data.amountOut}` : data === null ? "none" : isError))
+    .join();
+  const sells = React.useMemo(() => {
+    const out = new Map<string, Sells>();
+    checks.forEach(({ id, request }, i) => {
+      const { data, isError } = sellQueries[i];
+      if (data) {
+        const outPrice = request.out.token === ctx.target.token ? (ctx.target.price ?? 1) : 1;
+        const perToken =
+          Number(formatUnits(data.amountOut, request.out.decimals)) /
+          Number(formatUnits(data.amountIn, request.decimals));
+        out.set(id, { price: perToken * outPrice, amount: data.amountIn });
+      } else if (data === null) out.set(id, "nothing");
+      else if (isError) out.set(id, "failed");
+    });
+    return out;
+  }, [checks, sellsKey, ctx.target]);
+
+  const picked = React.useMemo(() => pickWith(ctx, limits, sells, targetRaw), [ctx, limits, sells, targetRaw]);
   const { pick } = picked;
+  const unknown = checks.filter(({ id }) => pick.amounts.has(id) && !sells.has(id)).map(({ key }) => key);
+  const isChecking = unknown.length > 0;
+  const unknownKey = unknown.join(" ");
+  React.useEffect(() => {
+    if (unknownKey) setAsked((before) => new Set([...before, ...unknownKey.split(" ")]));
+  }, [unknownKey]);
+  const failed = sellQueries.filter(({ isError, data }) => isError && data === undefined);
+  const retryChecks = failed.length > 0 ? () => failed.forEach((query) => void query.refetch()) : null;
 
-  const latest = React.useRef({ ctx, targetRaw, picked, sendFee });
-  latest.current = { ctx, targetRaw, picked, sendFee };
-
-  const locked = React.useMemo(
-    () => new Set([...picked.locks.keys()].filter((id) => pick.amounts.has(id))),
-    [picked.locks, pick],
-  );
-  const added = React.useMemo(
-    () =>
-      new Set(
-        [...pick.amounts.keys()].filter(
-          (id) => !picked.auto.amounts.has(id) && !locked.has(id) && !Object.hasOwn(state.ticked, id),
-        ),
-      ),
-    [pick, picked.auto, locked, state.ticked],
-  );
+  const latest = React.useRef({ ctx, targetRaw, limits, sells, sendFee });
+  latest.current = { ctx, targetRaw, limits, sells, sendFee };
 
   const rows = React.useMemo(() => {
-    const out: (PaymentRow & { rank: number; usd: number })[] = [];
+    const out: PaymentRow[] = [];
     for (const [id, amount] of pick.amounts) {
       const c = picked.candidates.get(id);
       if (!c || amount <= 0n) continue;
       const pays = covers(c.picker, amount, picked.target);
       const share = picked.target.raw > 0n ? Number((pays * 10_000n) / picked.target.raw) / 10_000 : 0;
-      out.push({ id, token: c.token, amount, share, rank: c.picker.rank, usd: c.picker.usd });
+      const usd = Number(formatUnits(amount, c.token.decimals)) * c.picker.price;
+      const market = everything.get(id)?.picker.price ?? c.picker.price;
+      out.push({ id, token: c.token, amount, share, usd, isLowLiquidity: isLow(c.picker.price, market) });
     }
-    out.sort((a, b) => a.rank - b.rank || b.usd - a.usd);
-    return out.map(({ id, token, amount, share }) => ({ id, token, amount, share }));
-  }, [pick, picked]);
+    return out;
+  }, [pick, picked, everything]);
+
+  const unused = React.useMemo(() => {
+    if (amountRaw === null) return [];
+    return selected.flatMap((token) => {
+      const id = getTokenId(token);
+      if (pick.amounts.has(id)) return [];
+      const found = sells.get(id);
+      const candidate = everything.get(id);
+      const isTheirs = recipientAddress !== null && isAddressEqual(token.walletAddress, recipientAddress);
+      const why = isTheirs
+        ? "Already theirs"
+        : found === "nothing"
+          ? "Can't be sold"
+          : found === "failed"
+            ? "Couldn't be checked"
+            : !candidate
+              ? usdOf(token) === undefined
+                ? "No price"
+                : "Can't be used"
+              : pick.missing === 0n || candidate.picker.spendable > 0n
+                ? "Not needed"
+                : ctx.reserveOf(token.chainId) === undefined
+                  ? "Checking network fees"
+                  : "Kept for network fees";
+      return [{ id, token, why }];
+    });
+  }, [amountRaw, selected, pick, sells, everything, recipientAddress, usdOf, ctx]);
+
+  // What isn't selected yet and covers the rest.
+  const more = React.useMemo(() => {
+    if (amountRaw === null || pick.missing === 0n) return [];
+    const others = [...everything.values()].flatMap(({ picker }) => (limits.has(picker.id) ? [] : [picker]));
+    const found = pickTokens(others, targetOf(ctx, pick.missing));
+    const ids = [...found.amounts.keys()];
+    return found.missing === 0n && selected.length + ids.length <= MAX_SOURCE_TOKENS ? ids : [];
+  }, [amountRaw, pick, everything, limits, ctx, selected.length]);
+  const pickForMe =
+    more.length > 0 && !isChecking
+      ? () => updateForm((f) => withSelection(f, [...selected.map(getTokenId), ...more]))
+      : null;
 
   const hasAmount = amountRaw !== null;
   // Without the fee, what is missing isn't known yet.
   const isFeeKnown = sendFee !== null;
-  const isBeyondAll = hasAmount && isFeeKnown && pick.missing > 0n && targetRaw > picked.max;
-  const isShort = hasAmount && isFeeKnown && pick.missing > 0n && !isBeyondAll;
+  const isMissing = hasAmount && isFeeKnown && !isChecking && pick.missing > 0n;
+  // Everything there is, with what is known of what it sells for.
+  const max = React.useMemo(() => {
+    const known = selectedOf(ctx, limits, sells);
+    const all = [...everything].map(([id, { picker }]) => {
+      const found = known.get(id)?.picker;
+      return found && sells.has(id)
+        ? { ...picker, price: found.price, spendable: sells.get(id) === "nothing" ? 0n : picker.spendable }
+        : picker;
+    });
+    return maxPayment(all, targetOf(ctx, targetRaw));
+  }, [ctx, limits, sells, everything, targetRaw]);
+  const isBeyondAll = isMissing && targetRaw > max;
+  const isShort = isMissing && !isBeyondAll;
   let message: string | null = null;
   if (chainMessage) message = chainMessage;
   else if (hasAmount && isOnlyWallet) message = safe ? SAME_SAFE : ONLY_WALLET;
   else if (isBeyondAll) {
     const besides = extra + (sendFee ?? 0n);
-    const most = picked.max > besides ? picked.max - besides : 0n;
+    const most = max > besides ? max - besides : 0n;
     message = `You can send up to about ${formatPaymentAmount(most, state.token.decimals, targetPrice, "down")} ${state.token.symbol}.`;
+  } else if (isShort && retryChecks) {
+    message = "We couldn't check what some of your tokens sell for.";
+  } else if (isShort && selected.length === 0) {
+    message = "Select the tokens to pay with.";
   } else if (isShort) {
     message = `You need ${formatPaymentAmount(pick.missing, state.token.decimals, targetPrice, "up")} ${state.token.symbol} more.`;
   }
@@ -635,7 +838,9 @@ export function usePaymentForm({
     };
   };
   const request =
-    isResolving || isOnlyWallet || chainMessage || !isFeeKnown ? null : build(picked, recipientAddress, holding);
+    isResolving || isOnlyWallet || chainMessage || !isFeeKnown || isChecking || hasLimitError
+      ? null
+      : build(picked, recipientAddress, holding);
   const latestBuild = React.useRef(build);
   latestBuild.current = build;
   const isRefused = isOnlyWallet || chainMessage !== null;
@@ -651,14 +856,16 @@ export function usePaymentForm({
     else if (isResolving) blockedReason = `Looking up ${recipient.kind === "name" ? recipient.name : "the name"}…`;
     else if (amountError) blockedReason = amountError;
     else if (amountRaw === null) blockedReason = "Enter the amount they receive.";
+    else if (hasLimitError) blockedReason = "Fix the amounts marked in red.";
     else if (message) blockedReason = message;
     else if (!isFeeKnown) blockedReason = CHECKING_FEES;
+    else if (isChecking) blockedReason = CHECKING_SELLS;
     else if (!holding) blockedReason = `None of your wallets can send on ${chainName(state.chainId)}.`;
     else blockedReason = "Nothing to pay with yet.";
   }
 
   const review = React.useCallback(async (): Promise<RunRequest | null> => {
-    const { ctx: before, targetRaw: raw, sendFee: feeBefore } = latest.current;
+    const { ctx: before, targetRaw: raw, limits: most, sells: found, sendFee: feeBefore } = latest.current;
     const { chainId: payChain } = latestState.current;
     const fresh = new Map<number, bigint | undefined>();
     const readFee = async (): Promise<bigint | null> => {
@@ -692,7 +899,7 @@ export function usePaymentForm({
     if (resolving || refused) return null;
     // The target with the fee of now in place of the one it was picked with.
     const target = raw - (feeBefore ?? 0n) + fee;
-    return latestBuild.current(pickWith(now, latestState.current, target), payee, owner);
+    return latestBuild.current(pickWith(now, most, found, target), payee, owner);
   }, [nativeChains, isNativeTarget, queryClient]);
 
   // Changes by the person
@@ -704,10 +911,6 @@ export function usePaymentForm({
           next.token = defaultToken(patch.chainId);
         }
         const targetChanged = next.chainId !== p.chainId || !isAddressEqual(next.token.address, p.token.address);
-        if (targetChanged) {
-          next.locks = {};
-          next.ticked = {};
-        }
         // A reformatted amount ("2000" → "2,000.00") is the same amount.
         if (
           targetChanged ||
@@ -717,64 +920,6 @@ export function usePaymentForm({
         }
         return next;
       }),
-    [updatePayment],
-  );
-
-  const setAmountOf = React.useCallback(
-    (id: string, raw: bigint, { snap = false }: { snap?: boolean } = {}) =>
-      updatePayment((p) => {
-        const { ctx: c, targetRaw: r } = latest.current;
-        const now = pickWith(c, p, r);
-        const token = now.candidates.get(id)?.picker;
-        if (!token) return p;
-        let value = raw < 0n ? 0n : raw;
-        if (snap && value * 1000n >= token.raw * (1000n - SNAP_PER_MILLE)) value = token.raw;
-        else if (snap && value * 1000n <= token.raw * SNAP_PER_MILLE) value = 0n;
-        const others = new Map(now.locks);
-        others.delete(id);
-        const most = room(token, now.tokens, now.target, others);
-        if (value > most) value = most;
-        return { ...p, locks: { ...p.locks, [id]: value.toString() } };
-      }),
-    [updatePayment],
-  );
-
-  const release = React.useCallback(
-    (id: string) =>
-      updatePayment((p) => {
-        if (!Object.hasOwn(p.locks, id)) return p;
-        const { [id]: _, ...locks } = p.locks;
-        return { ...p, locks };
-      }),
-    [updatePayment],
-  );
-
-  const toggle = React.useCallback(
-    (id: string) =>
-      updatePayment((p) => {
-        const { ctx: c, targetRaw: r } = latest.current;
-        const now = pickWith(c, p, r);
-        if (now.pick.amounts.has(id)) {
-          // Unticked: out, until it is ticked again or "Pick for me".
-          const { [id]: _, ...ticked } = p.ticked;
-          return { ...p, locks: { ...p.locks, [id]: "0" }, ticked };
-        }
-        if (!now.candidates.has(id)) return p;
-        const { [id]: _, ...locks } = p.locks;
-        // In the place of the most expensive token the app picked by itself: it takes over that share.
-        const victim = mostExpensive(now, new Set(Object.keys(locks)));
-        if (victim) locks[victim] = "0";
-        const rank = victim ? (now.candidates.get(victim)?.picker.rank ?? TICKED_RANK) + 0.001 : TICKED_RANK;
-        return { ...p, locks, ticked: { ...p.ticked, [id]: rank } };
-      }),
-    [updatePayment],
-  );
-
-  const reset = React.useCallback(
-    () =>
-      updatePayment((p) =>
-        Object.keys(p.locks).length === 0 && Object.keys(p.ticked).length === 0 ? p : { ...p, locks: {}, ticked: {} },
-      ),
     [updatePayment],
   );
 
@@ -793,18 +938,15 @@ export function usePaymentForm({
     candidates: picked.candidates,
     pick,
     rows,
+    unused,
+    isChecking,
+    retryChecks,
+    pickForMe,
     usdOf,
     amountUsd:
       amountRaw !== null && targetPrice !== undefined
         ? Number(formatUnits(amountRaw, state.token.decimals)) * targetPrice
         : undefined,
-    locked,
-    added,
-    isAdjusted: Object.keys(state.locks).length > 0 || Object.keys(state.ticked).length > 0,
-    setAmountOf,
-    release,
-    toggle,
-    reset,
     raiseBy,
     holding,
     staysEstimate,

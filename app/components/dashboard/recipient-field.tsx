@@ -1,8 +1,10 @@
 import { X } from "lucide-react";
 import * as React from "react";
 import { type Address, isAddress } from "viem";
+import { useEnsName } from "wagmi";
 import { AddressAvatar } from "~/components/address";
-import type { RecipientNote } from "~/hooks/use-payment-form";
+import { AddressLink } from "~/components/address/address-link";
+import { RECIPIENT_TEXT, type RecipientNote } from "~/hooks/use-payment-form";
 import { cn, formatAddress } from "~/lib/utils";
 
 interface RecipientFieldProps {
@@ -13,15 +15,18 @@ interface RecipientFieldProps {
   address: Address | null;
   /** The ENS name that was typed. */
   name: string | null;
+  /** Where they are paid. */
+  chainId: number;
   isResolving: boolean;
   note: RecipientNote | null;
 }
 
 /**
  * Who is paid: a field for an address or ENS name, then a card with the address that will be paid, and a note on it.
+ * The address is only shortened when it has an ENS name; the review does the same, as a link to the explorer.
  * What is typed counts once the field is left, or at once when it is a whole address.
  */
-export function RecipientField({ value, onChange, address, name, isResolving, note }: RecipientFieldProps) {
+export function RecipientField({ value, onChange, address, name, chainId, isResolving, note }: RecipientFieldProps) {
   const id = React.useId();
   const noteId = `${id}-note`;
   const [draft, setDraft] = React.useState(value);
@@ -44,6 +49,13 @@ export function RecipientField({ value, onChange, address, name, isResolving, no
     onChange("");
   };
   const isError = note?.kind === "error";
+  const { data: ownName } = useEnsName({
+    address: address ?? undefined,
+    chainId: 1,
+    query: { enabled: address !== null && name === null },
+  });
+  const ensName = address ? (name ?? ownName ?? null) : null;
+  const noteText = ensName && note?.kind === "new" ? RECIPIENT_TEXT.newName : note?.text;
 
   return (
     <div>
@@ -51,16 +63,18 @@ export function RecipientField({ value, onChange, address, name, isResolving, no
         Recipient
       </label>
       {address ? (
-        <div className="flex items-start gap-2.5 rounded-lg border border-input bg-background py-2.5 pr-1 pl-3 dark:bg-input/30">
+        <div className="flex items-start gap-2.5 rounded-lg border border-input bg-background py-2.5 pr-1 pl-3 dark:bg-field">
           <AddressAvatar addressOrEns={address} className="mt-0.5 size-7 shrink-0" />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 text-sm leading-5 font-semibold">
-              <span className="truncate">{name ?? formatAddress(address)}</span>
+              <AddressLink address={address} chainId={chainId} name={ensName ?? undefined} hasAvatar={false} />
               {note?.kind !== "own" && (
                 <span className="rounded-md bg-muted px-1.5 py-px text-xs leading-4 font-semibold">External</span>
               )}
             </div>
-            <div className="text-xs leading-4 break-all text-muted-foreground">{address}</div>
+            <div title={address} className="text-xs leading-4 break-all text-muted-foreground">
+              {ensName ? formatAddress(address) : address}
+            </div>
           </div>
           <button
             type="button"
@@ -94,7 +108,7 @@ export function RecipientField({ value, onChange, address, name, isResolving, no
           aria-invalid={isError || undefined}
           aria-describedby={noteId}
           className={cn(
-            "h-11 w-full rounded-lg border border-input bg-background px-3 text-base shadow-xs outline-none md:h-10 md:text-sm dark:bg-input/30",
+            "h-11 w-full rounded-lg border border-input bg-background px-3 text-base shadow-xs outline-none md:h-10 md:text-sm dark:bg-field",
             "focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50",
             isError && "border-destructive",
           )}
@@ -106,7 +120,7 @@ export function RecipientField({ value, onChange, address, name, isResolving, no
         aria-live="polite"
         className={cn("mt-1.5 text-xs leading-4 empty:mt-0", isError ? "text-destructive" : "text-muted-foreground")}
       >
-        {isResolving && name ? `Looking up ${name}…` : note?.text}
+        {isResolving && name ? `Looking up ${name}…` : noteText}
       </p>
     </div>
   );

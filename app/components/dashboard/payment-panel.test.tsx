@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useSyncExternalStore } from "react";
 import { Link, MemoryRouter, Route, Routes } from "react-router";
@@ -35,6 +35,14 @@ vi.mock("~/lib/run-balances", () => ({ balanceShortfall: async () => null }));
 vi.mock("~/lib/payment-picker", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/lib/payment-picker")>()),
   feeReserve: vi.fn(),
+}));
+vi.mock("~/lib/sell-quote", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/lib/sell-quote")>()),
+  // At the market price; everything here has 6 decimals.
+  sellQuote: vi.fn(async ({ amount, max, price }: { amount: bigint; max: bigint; price: number }) => {
+    const amountIn = amount < max ? amount : max;
+    return { amountIn, amountOut: BigInt(Math.floor(Number(amountIn) * price)) };
+  }),
 }));
 const wallets = vi.hoisted(() => ({ connected: [] as string[], listeners: new Set<() => void>() }));
 vi.mock("~/hooks/use-connected-addresses", () => ({
@@ -262,7 +270,10 @@ const mode = (name: "Consolidate" | "Send exact amount") => screen.getByRole("bu
 const recipient = () => screen.getByRole("textbox", { name: "Recipient address" });
 const amount = () => screen.getByRole<HTMLInputElement>("textbox", { name: "Amount they receive" });
 
-/** Recipient and amount, then out of the field, as a person would. */
+/** Every token that is held. */
+async function selectAll(user: ReturnType<typeof userEvent.setup>) {
+  for (const box of screen.getAllByRole("checkbox", { name: /^Select .* on / })) await user.click(box);
+}
 /** Pays USDC on Base. */
 async function pay(user: ReturnType<typeof userEvent.setup>, to: string, value: string) {
   await user.click(mode("Send exact amount"));
@@ -306,6 +317,57 @@ test("switching modes keeps both forms", async () => {
   expect(amount()).toHaveValue("100.00");
 });
 
+test("both modes share the selected tokens and their amounts", async () => {
+  hold("USDC", { amount: 1000, chainId: POLYGON, address: USDC[POLYGON] });
+  hold("USDT", { amount: 1000, chainId: 10 });
+  const { user } = await renderLoaded();
+  await user.click(select("USDT"));
+  await pay(user, R, "500");
+  // The app picks nothing by itself: the USDC, cheaper to use, stays out.
+  expect(await screen.findByRole("img", { name: "Enough for 500.00 USDC" })).toBeInTheDocument();
+  expect(select("USDT")).toBeChecked();
+  expect(select("USDC")).not.toBeChecked();
+  expect(screen.getByText("505.00 USDT")).toBeInTheDocument();
+
+  await user.clear(field("USDT"));
+  await user.type(field("USDT"), "100");
+  expect(await screen.findByText(/^You need .* USDC more\.$/)).toBeInTheDocument();
+  await user.click(button("Pick for me"));
+  expect(select("USDC")).toBeChecked();
+  expect(await screen.findByRole("img", { name: "Enough for 500.00 USDC" })).toBeInTheDocument();
+
+  await user.click(mode("Consolidate"));
+  expect(select("USDC")).toBeChecked();
+  expect(field("USDT")).toHaveValue("100");
+});
+
+test("more is selected than needed: enough, and the rest says it isn't needed", async () => {
+  hold("USDC", { amount: 1000, chainId: POLYGON, address: USDC[POLYGON] });
+  hold("USDT", { amount: 1000, chainId: 10 });
+  const { user } = await renderLoaded();
+  await user.click(select("USDC"));
+  await user.click(select("USDT"));
+  await pay(user, R, "500");
+  expect(await screen.findByRole("img", { name: "Enough for 500.00 USDC" })).toBeInTheDocument();
+  expect(screen.getByText("Not needed")).toBeInTheDocument();
+  await waitFor(() => expect(button("Review")).toBeEnabled());
+});
+
+test("on a phone the list is there to select tokens, and otherwise behind 'Change tokens'", async () => {
+  setViewport("mobile");
+  hold("USDC", { amount: 1000, chainId: POLYGON, address: USDC[POLYGON] });
+  const { user } = await renderLoaded();
+  await user.click(mode("Send exact amount"));
+  await user.click(select("USDC"));
+  // It doesn't go away under the finger.
+  expect(select("USDC")).toBeChecked();
+  await user.click(mode("Consolidate"));
+  await user.click(mode("Send exact amount"));
+  expect(screen.queryByRole("checkbox", { name: /^Select USDC/ })).not.toBeInTheDocument();
+  await user.click(button("Change tokens"));
+  expect(select("USDC")).toBeChecked();
+});
+
 test("a Safe pays from itself, on its own networks", async () => {
   hold("USDC", { amount: 5000, chainId: BASE, wallet: W2, address: BASE_USDC });
   hold("DAI", { wallet: W1 });
@@ -333,6 +395,7 @@ test("a Safe pays from itself, on its own networks", async () => {
       ],
     ]),
   });
+  await selectAll(user);
   await pay(user, R, "100");
   expect(await screen.findByText("From this Safe")).toBeInTheDocument();
   expect(screen.queryByText("You use")).not.toBeInTheDocument();
@@ -340,59 +403,12 @@ test("a Safe pays from itself, on its own networks", async () => {
   expect(button("Review")).toBeEnabled();
 });
 
-test("Adjust shows a slider per token; ticking a card adds it", async () => {
-  hold("USDC", { amount: 1000, chainId: POLYGON, address: USDC[POLYGON] });
-  hold("USDT", { amount: 1000, chainId: 10 });
-  hold("DAI", { amount: 1000, chainId: POLYGON });
-  const { user } = await renderLoaded();
-  await pay(user, R, "500");
-  expect(await screen.findByText("Picked for you")).toBeInTheDocument();
-  expect(select("USDC")).toBeChecked();
-  expect(select("USDT")).not.toBeChecked();
-  // The bar only shows.
-  const bar = screen.getByRole("img", { name: "Enough for 500.00 USDC" });
-  expect(bar.querySelector("input, button, [role='slider']")).toBeNull();
-
-  await user.click(button("Adjust"));
-  expect(screen.getAllByRole("slider").map((s) => s.getAttribute("aria-label"))).toEqual(["Amount of USDC on Polygon"]);
-  expect(screen.getByText("Tick a token in the list to add it.")).toBeInTheDocument();
-
-  await user.click(select("USDT"));
-  expect(select("USDT")).toBeChecked();
-  expect(select("USDC")).not.toBeChecked();
-  expect(screen.getAllByRole("slider").map((s) => s.getAttribute("aria-label"))).toEqual([
-    "Amount of USDT on OP Mainnet",
-  ]);
-  await user.click(button("Pick for me"));
-  expect(select("USDC")).toBeChecked();
-});
-
-test("the cards that a payment uses are in the order in which they were added", async () => {
-  hold("USDC", { amount: 1000, chainId: POLYGON, address: USDC[POLYGON] });
-  hold("USDT", { amount: 1000, chainId: 10 });
-  hold("DAI", { amount: 1000, chainId: POLYGON });
-  const { user } = await renderLoaded();
-  await pay(user, R, "1500");
-  await screen.findByText("Picked for you");
-  const used = () =>
-    Array.from(
-      document.querySelectorAll("[data-slot=token-card][data-state=selected] [data-slot=token-symbol]"),
-      (symbol) => symbol.textContent,
-    );
-  const [first, second] = used();
-  expect(used()).toHaveLength(2);
-  // The pick itself starts with the amounts that the person set.
-  await user.click(button("Adjust"));
-  act(() => screen.getByRole("slider", { name: new RegExp(`^Amount of ${second} on`) }).focus());
-  await user.keyboard("{ArrowLeft}");
-  expect(used().slice(0, 2)).toEqual([first, second]);
-});
-
 test("Review reads the fees again before it builds the request", async () => {
   hold("ETH", { amount: 0.5, chainId: ARBITRUM, address: zeroAddress, price: 2000 });
   hold("USDC", { amount: 5000, chainId: ETHEREUM, address: USDC[ETHEREUM] });
   reserve = { [ARBITRUM]: 10_000n };
   const { user } = await renderLoaded();
+  await selectAll(user);
   await pay(user, R, "1500");
   await waitFor(() => expect(button("Review")).toBeEnabled());
   const calls = vi.mocked(feeReserve).mock.calls.length;
@@ -412,6 +428,7 @@ test("while Review reads the fees again, the button says so", async () => {
   hold("ETH", { amount: 0.5, chainId: ARBITRUM, address: zeroAddress, price: 2000 });
   hold("USDC", { amount: 5000, chainId: ETHEREUM, address: USDC[ETHEREUM] });
   const { user } = await renderLoaded();
+  await selectAll(user);
   await pay(user, R, "1500");
   await waitFor(() => expect(button("Review")).toBeEnabled());
 
@@ -423,9 +440,39 @@ test("while Review reads the fees again, the button says so", async () => {
   await waitFor(() => expect(planConsolidation).toHaveBeenCalled());
 });
 
+test("tokens are picked once the typing stops, and at once when the field is left", async () => {
+  hold("USDC", { amount: 3000, chainId: POLYGON, address: USDC[POLYGON] });
+  const { user } = await renderLoaded();
+  await selectAll(user);
+  await pay(user, R, "12");
+  expect(amount()).toHaveValue("12");
+  expect(screen.queryByText(/^Enough for/)).not.toBeInTheDocument();
+  expect(await screen.findByText("Enough for 12.00 USDC")).toBeInTheDocument();
+
+  await user.type(amount(), "34");
+  expect(amount()).toHaveValue("1234");
+  expect(screen.getByText("Enough for 12.00 USDC")).toBeInTheDocument();
+  await user.tab();
+  expect(screen.getByText("Enough for 1,234.00 USDC")).toBeInTheDocument();
+});
+
+test("Review pays the amount that was just typed, also when the field isn't left for it", async () => {
+  hold("USDC", { amount: 5000, chainId: ETHEREUM, address: USDC[ETHEREUM] });
+  const { user } = await renderLoaded();
+  await selectAll(user);
+  await pay(user, R, "150");
+  await waitFor(() => expect(button("Review")).toBeEnabled());
+  await user.type(amount(), "0");
+  // Only the click: Safari doesn't move the focus to a button.
+  fireEvent.click(button("Review"));
+  await waitFor(() => expect(planConsolidation).toHaveBeenCalled());
+  expect(vi.mocked(planConsolidation).mock.lastCall?.[7]).toEqual({ recipient: R, amount: 1_500_000_000n });
+});
+
 test("the amount is written out exactly when the field is left, and the box says the same", async () => {
   hold("USDC", { amount: 3000, chainId: POLYGON, address: USDC[POLYGON] });
   const { user } = await renderLoaded();
+  await selectAll(user);
   await pay(user, R, "1234.567");
   await user.tab();
   expect(amount()).toHaveValue("1,234.567");
@@ -433,25 +480,10 @@ test("the amount is written out exactly when the field is left, and the box says
   expect(screen.getByText("Enough for 1,234.567 USDC")).toBeInTheDocument();
 });
 
-test("a slider's amount field reads like the other amounts, and exactly while it's edited", async () => {
-  hold("USDC", { amount: 1000, chainId: POLYGON, address: USDC[POLYGON] });
-  hold("USDT", { amount: 1000, chainId: 10 });
-  const { user } = await renderLoaded();
-  await pay(user, R, "1100");
-  await user.click(await screen.findByRole("button", { name: "Adjust" }));
-  const exact = screen.getByRole<HTMLInputElement>("textbox", { name: "Exact amount of USDC on Polygon" });
-  expect(exact).toHaveValue("1,000.00");
-  await user.click(exact);
-  expect(exact).toHaveValue("1000");
-  await user.tab();
-  expect(exact).toHaveValue("1,000.00");
-  // Nothing was changed, so nothing is locked.
-  expect(screen.queryByRole("button", { name: "Let the app adjust USDC on Polygon" })).not.toBeInTheDocument();
-});
-
 test("a recipient error is said once, at the field", async () => {
   hold("USDC", { amount: 1000, chainId: POLYGON, address: USDC[POLYGON] });
   const { user } = await renderLoaded();
+  await selectAll(user);
   await pay(user, zeroAddress, "100");
   expect(screen.getAllByText("This is the zero address. Anything sent there is lost.")).toHaveLength(1);
   expect(button("Review")).toBeDisabled();

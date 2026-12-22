@@ -26,13 +26,20 @@ test('"Enough for" shows the exact amount: 0.0123456 ETH, not 0.02', () => {
     },
     amountRaw: raw,
     pick: { amounts: new Map([["eth", raw * 2n]]), missing: 0n },
-    rows: [{ id: "eth", token: { ...coin, amount: raw * 3n }, amount: raw * 2n, share: 1 }],
-    added: new Set(),
-    locked: new Set(),
-    isAdjusted: false,
-    usdOf: () => undefined,
+    rows: [
+      {
+        id: "eth",
+        token: { ...coin, amount: raw * 3n },
+        amount: raw * 2n,
+        share: 1,
+        usd: 49.38,
+        isLowLiquidity: false,
+      },
+    ],
+    unused: [],
+    isChecking: false,
   } as unknown as PaymentForm;
-  render(<PaymentBox form={form} isAdjusting={false} onAdjustingChange={() => {}} addToken={null} />);
+  render(<PaymentBox form={form} />);
   expect(screen.getByRole("img", { name: "Enough for 0.0123456 ETH" })).toBeInTheDocument();
   expect(screen.getByText("Enough for 0.0123456 ETH")).toBeInTheDocument();
 });

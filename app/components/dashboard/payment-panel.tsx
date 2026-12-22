@@ -1,5 +1,7 @@
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { type Address, getAddress, isAddressEqual } from "viem";
+import { AddressLink } from "~/components/address/address-link";
 import { ChainIcon } from "~/components/chain/chain-icon";
 import { getDefaultTokenOptions, TokenIcon } from "~/components/token";
 import { parseTokenValue } from "~/components/token/token-selector";
@@ -11,12 +13,13 @@ import {
   formatExactAmount,
   formatPaymentAmount,
   type PaymentForm,
+  parsePaymentAmount,
   type TokenOption,
 } from "~/hooks/use-payment-form";
 import type { AccountsMap } from "~/lib/accounts";
 import { getTokenIconUrl } from "~/lib/tokens";
 import type { TokenAmount } from "~/lib/types";
-import { cn, formatAddress } from "~/lib/utils";
+import { cn } from "~/lib/utils";
 import { Reason, ReviewButton, useReview } from "./consolidate-panel";
 import { OwnersMustSign } from "./owners-must-sign";
 import { PaymentBox } from "./payment-box";
@@ -31,8 +34,10 @@ interface PaymentPanelProps {
   /** The person's own tokens, or the Safe's, for the tokens offered to pay in. */
   tokens: TokenAmount[];
   isMobile?: boolean;
-  /** Mobile only: shows the token list, to tick a token in it. */
-  onAddToken?: () => void;
+  /** How many tokens are selected in the list, for the payment and for a consolidation alike. */
+  selectedCount: number;
+  /** Mobile only, while the token list is hidden: shows it. */
+  onChangeTokens?: () => void;
 }
 
 /** The tokens to pay in on a chain: the usual ones, and those the person holds there. */
@@ -52,14 +57,45 @@ function tokenOptions(chainId: number, tokens: TokenAmount[]): TokenOption[] {
   return options;
 }
 
+/** How long the amount rests before it is worked out what pays it. */
+const AMOUNT_DELAY_MS = 400;
+
+/** The amount as it is typed. The form gets it after a pause, or at once with `commit`. */
+function useTypedAmount(form: PaymentForm) {
+  const [typed, setTyped] = React.useState<string | null>(null);
+  const latest = React.useRef({ typed, form });
+  latest.current = { typed, form };
+  const commit = React.useCallback(() => {
+    const { typed: amount, form: now } = latest.current;
+    if (amount === null) return;
+    now.set({ amount });
+    setTyped(null);
+  }, []);
+  React.useEffect(() => {
+    if (typed === null) return;
+    const timer = setTimeout(commit, AMOUNT_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [typed, commit]);
+  return { text: typed ?? form.fields.amount, setTyped, commit };
+}
+
 const labelClass = "mb-1.5 block text-sm font-medium";
 
 /**
- * "Send exact amount": recipient, amount, token and chain, what the app picks to pay it, and Review. The amount is what
+ * "Send exact amount": recipient, amount, token and chain, what is used of the selected tokens, and Review. The amount is what
  * the recipient gets; what is left over stays in the wallet that gathers the money.
  */
-export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, onAddToken }: PaymentPanelProps) {
+export function PaymentPanel({
+  form,
+  safe,
+  accounts,
+  tokens,
+  isMobile = false,
+  selectedCount,
+  onChangeTokens,
+}: PaymentPanelProps) {
   const formatFiat = useFormatFiat();
+  const amount = useTypedAmount(form);
   // What a field or the status box already says isn't said again under Review.
   const shownElsewhere = [
     form.recipientNote?.kind === "error" ? form.recipientNote.text : null,
@@ -71,30 +107,21 @@ export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, o
     {
       request: form.request,
       blockedReason,
-      prepare: form.review,
+      prepare: () => {
+        // Not every browser leaves the field for a click on a button. The review reads what was rendered last.
+        flushSync(amount.commit);
+        return form.review();
+      },
       preparingLabel: "Checking network fees…",
     },
     safe,
   );
-  const [isAdjusting, setIsAdjusting] = React.useState(false);
   const ids = { amount: React.useId(), amountError: React.useId(), token: React.useId(), chain: React.useId() };
   const { fields } = form;
   const options = React.useMemo(() => tokenOptions(fields.chainId, tokens), [fields.chainId, tokens]);
-  const hasPick = form.amountRaw !== null && (form.rows.length > 0 || form.pick.missing > 0n);
+  const hasPick = form.rows.length > 0 || form.unused.length > 0;
   const amountText =
     form.amountRaw !== null ? `${formatExactAmount(form.amountRaw, fields.token.decimals)} ${fields.token.symbol}` : "";
-
-  const addToken = isMobile ? (
-    <button
-      type="button"
-      onClick={onAddToken}
-      className="h-11 rounded-md text-sm font-medium text-pink-700 focus-visible:outline-2 focus-visible:outline-ring dark:text-pink-400"
-    >
-      + Add a token
-    </button>
-  ) : (
-    <p className="text-[13px] text-muted-foreground">Tick a token in the list to add it.</p>
-  );
 
   return (
     <div className={"flex flex-col gap-4"}>
@@ -103,6 +130,7 @@ export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, o
         onChange={(recipient) => form.set({ recipient })}
         address={form.recipientAddress}
         name={form.recipientName}
+        chainId={fields.chainId}
         isResolving={form.isResolving}
         note={form.recipientNote}
       />
@@ -113,7 +141,7 @@ export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, o
         </label>
         <div
           className={cn(
-            "flex h-14 items-center rounded-lg border border-input bg-background px-3 shadow-xs dark:bg-input/30",
+            "flex h-14 items-center rounded-lg border border-input bg-background px-3 shadow-xs dark:bg-field",
             "focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50",
             form.amountError && "border-destructive",
           )}
@@ -126,12 +154,13 @@ export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, o
             spellCheck={false}
             aria-label="Amount they receive"
             placeholder="0.00"
-            value={fields.amount}
-            onChange={(event) => form.set({ amount: event.target.value })}
+            value={amount.text}
+            onChange={(event) => amount.setTyped(event.target.value)}
             // Written out once it's left: "2000" reads "2,000.00", every decimal kept.
             onBlur={() => {
-              if (form.amountRaw !== null)
-                form.set({ amount: formatExactAmount(form.amountRaw, fields.token.decimals) });
+              amount.commit();
+              const { raw } = parsePaymentAmount(amount.text, fields.token);
+              if (raw !== null) form.set({ amount: formatExactAmount(raw, fields.token.decimals) });
             }}
             aria-invalid={form.amountError !== null || undefined}
             aria-describedby={ids.amountError}
@@ -201,14 +230,26 @@ export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, o
         </div>
       </div>
 
-      {hasPick && (
-        <PaymentBox
-          form={form}
-          isSafe={safe !== undefined}
-          isAdjusting={isAdjusting}
-          onAdjustingChange={setIsAdjusting}
-          addToken={addToken}
-        />
+      {hasPick ? (
+        <PaymentBox form={form} isSafe={safe !== undefined} />
+      ) : (
+        !form.message && (
+          <p className="text-[13px] text-muted-foreground">
+            {selectedCount === 0
+              ? "Select the tokens to pay with in the list."
+              : `Pays with the ${selectedCount === 1 ? "token" : `${selectedCount} tokens`} you selected.`}
+          </p>
+        )
+      )}
+
+      {onChangeTokens && (
+        <button
+          type="button"
+          onClick={onChangeTokens}
+          className="-my-2 h-11 self-start rounded-md text-sm font-medium text-pink-700 focus-visible:outline-2 focus-visible:outline-ring dark:text-pink-400"
+        >
+          Change tokens
+        </button>
       )}
 
       {form.message && (
@@ -217,13 +258,13 @@ export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, o
           className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg bg-amber-50 px-3.5 py-3 text-sm leading-5 font-medium text-foreground dark:bg-amber-950/40"
         >
           <span className="flex-[1_1_140px]">{form.message}</span>
-          {form.isShort && form.isAdjusted && (
+          {(form.retryChecks ?? form.pickForMe) && (
             <button
               type="button"
-              onClick={form.reset}
+              onClick={form.retryChecks ?? form.pickForMe ?? undefined}
               className="h-11 rounded-full border border-foreground bg-background px-3.5 text-sm font-medium text-pink-700 focus-visible:outline-2 focus-visible:outline-ring md:h-9 dark:text-pink-400"
             >
-              Pick for me
+              {form.retryChecks ? "Try again" : "Pick for me"}
             </button>
           )}
         </div>
@@ -232,7 +273,7 @@ export function PaymentPanel({ form, safe, accounts, tokens, isMobile = false, o
       {form.request && form.holding && form.staysEstimate > 0n && (
         <div className="flex flex-col gap-1.5 text-sm leading-5">
           <div className="flex justify-between gap-4 font-semibold">
-            <span>Stays in {safe ? "this Safe" : formatAddress(form.holding)}</span>
+            <span>Stays in {safe ? "this Safe" : <AddressLink address={form.holding} chainId={fields.chainId} />}</span>
             <span className="text-right tabular-nums">
               ~{formatPaymentAmount(form.staysEstimate, fields.token.decimals, undefined, "down")} {fields.token.symbol}
             </span>

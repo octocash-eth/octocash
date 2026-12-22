@@ -76,7 +76,7 @@ export function selectionText(count: number): string {
 export function SelectionCount({ count, unpricedCount }: { count: number; unpricedCount: number }) {
   const atLimit = count >= MAX_SOURCE_TOKENS;
   return (
-    <p className={cn("text-sm text-muted-foreground", atLimit && "text-amber-700 dark:text-amber-400")}>
+    <p className={cn("text-sm font-semibold", atLimit && "text-amber-700 dark:text-amber-400")}>
       {selectionText(count)}
       {/* With no price at all, the value already says so. */}
       {unpricedCount > 0 && unpricedCount < count && `, ${unpricedCount} without a price`}
@@ -107,12 +107,16 @@ export function ClearSelectionButton({ onClick, className }: { onClick: () => vo
   );
 }
 
-function SelectedTokenIcon({ token }: { token: TokenAmount }) {
+export function SelectedTokenIcon({ token, className }: { token: TokenAmount; className?: string }) {
   const chainName = getChainName(token.chainId);
   const name = `${token.symbol} on ${chainName}`;
   return (
     <span role="img" aria-label={name} title={name} className="relative shrink-0">
-      <TokenIcon token={token.symbol} iconUrl={getTokenIconUrl(token.chainId, token.token)} className="size-7" />
+      <TokenIcon
+        token={token.symbol}
+        iconUrl={getTokenIconUrl(token.chainId, token.token)}
+        className={cn("size-7", className)}
+      />
       <ChainIcon chain={chainName} className="absolute -right-0.5 -bottom-0.5 size-3 ring-2 ring-card" />
     </span>
   );

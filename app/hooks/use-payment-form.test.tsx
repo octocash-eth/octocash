@@ -3,12 +3,14 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { useSyncExternalStore } from "react";
 import { type Address, formatUnits, getAddress, parseUnits, zeroAddress } from "viem";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { RunProvider } from "~/context/run-provider";
+import { RunProvider, useDashboardForm } from "~/context/run-provider";
 import { forgetTabRuns } from "~/context/tab-runs";
 import { USDC } from "~/data/token-contracts";
 import type { AccountsMap } from "~/lib/accounts";
-import { feeReserve, paymentFee } from "~/lib/payment-picker";
+import { feeReserve, min, paymentFee } from "~/lib/payment-picker";
+import type { DashboardForm } from "~/lib/run-record";
 import { ACCOUNTS, type RunScope } from "~/lib/run-scope";
+import { type SellQuote, sellQuote } from "~/lib/sell-quote";
 import { getTokenId } from "~/lib/tokens";
 import type { ConsolidationState, TokenAmount } from "~/lib/types";
 import type { SafeCheck } from "./use-enabled-safe-accounts";
@@ -68,6 +70,10 @@ vi.mock("~/lib/payment-picker", async (importOriginal) => ({
   feeReserve: vi.fn(),
   paymentFee: vi.fn(),
 }));
+vi.mock("~/lib/sell-quote", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/lib/sell-quote")>()),
+  sellQuote: vi.fn(),
+}));
 const ens = vi.hoisted(() => ({ resolve: (_name: string): Promise<string | null> => Promise.resolve(null) }));
 vi.mock("~/lib/public-client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/lib/public-client")>()),
@@ -102,6 +108,7 @@ function token(
 ): TokenAmount {
   const tokenAddress = address ?? (`0x${(++next).toString(16).padStart(40, "c")}` as Address);
   prices.set(`${chainId}:${tokenAddress.toLowerCase()}`, price);
+  symbols.set(tokenAddress, symbol);
   return {
     symbol,
     name: symbol,
@@ -122,6 +129,8 @@ const usdOf = (t: TokenAmount) => {
 };
 
 let form: PaymentForm;
+let dashboardForm: ReturnType<typeof useDashboardForm>;
+const dashboard = (): DashboardForm => dashboardForm[0];
 let client: QueryClient;
 function Probe({
   scope,
@@ -136,6 +145,7 @@ function Probe({
   connected: Address[];
   accounts?: AccountsMap;
 }) {
+  dashboardForm = useDashboardForm(scope);
   form = usePaymentForm({ scope, tokens, connected, accounts, safeChecks, usdOf });
   return null;
 }
@@ -147,6 +157,7 @@ function renderForm(
     safeChecks,
     scope = ACCOUNTS,
     chainId = BASE,
+    selected = tokens,
   }: {
     connected?: Address[];
     accounts?: AccountsMap;
@@ -154,6 +165,8 @@ function renderForm(
     scope?: RunScope;
     /** The chain that is chosen; null leaves the form as it starts. */
     chainId?: number | null;
+    /** All of them, when left out. */
+    selected?: TokenAmount[];
   } = {},
 ) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -165,16 +178,28 @@ function renderForm(
     </QueryClientProvider>
   );
   const view = render(ui(tokens));
+  select(...selected);
   if (chainId !== null) set({ chainId });
   return { rerender: (list: TokenAmount[] = tokens) => view.rerender(ui(list)) };
 }
 const set = (patch: Partial<PaymentFields>) => act(() => form.set(patch));
+const select = (...list: TokenAmount[]) =>
+  act(() => dashboardForm[1]((f) => ({ ...f, selection: list.map(getTokenId) })));
+/** The amount in the field of a selected token. */
+const limit = (t: TokenAmount, amount: string) =>
+  act(() => dashboardForm[1]((f) => ({ ...f, amounts: { ...f.amounts, [getTokenId(t)]: amount } })));
+/** What the tokens sell for is known. */
+const settled = () => waitFor(() => expect(form.isChecking).toBe(false));
 const amountOf = (t: TokenAmount) => form.pick.amounts.get(getTokenId(t));
 const usdcUnits = (n: string) => parseUnits(n, 6);
 
 let reserve: Record<number, bigint>;
 /** What sending a native payment costs, per chain. */
 let sendFee: Record<number, bigint>;
+/** What a symbol sells for, as a share of its price; 1 when left out, and nobody buys it at 0. */
+let sellsFor: Record<string, number>;
+/** By address. */
+const symbols = new Map<string, string>();
 
 beforeEach(() => {
   wallets.connected = [W1, W2];
@@ -182,6 +207,18 @@ beforeEach(() => {
   prices.clear();
   reserve = {};
   sendFee = {};
+  sellsFor = {};
+  vi.mocked(sellQuote)
+    .mockReset()
+    .mockImplementation(async ({ token: sold, decimals, amount, max, price, out }) => {
+      const share = sellsFor[symbols.get(sold) ?? ""] ?? 1;
+      if (share === 0) return null;
+      // As the real one: more is sold when that is needed.
+      const wanted = BigInt(Math.ceil(Number(amount) / share));
+      const amountIn = min(wanted, max);
+      const given = Number(formatUnits(amountIn, decimals)) * price * share;
+      return { amountIn, amountOut: parseUnits(given.toFixed(out.decimals), out.decimals) };
+    });
   vi.mocked(feeReserve)
     .mockReset()
     .mockImplementation(async (chainId) => reserve[chainId] ?? 0n);
@@ -309,115 +346,177 @@ describe("the fields", () => {
   });
 });
 
-describe("adjusting", () => {
-  test("moving a slider locks it; release frees it; 'Pick for me' frees all", () => {
+describe("the selected tokens", () => {
+  test("only they pay, and only what is needed of them", async () => {
     const pol = usdc(POLYGON, "1000");
     const usdt = token("USDT", OPTIMISM, "1000");
-    renderForm([pol, usdt]);
-    set({ recipient: R, amount: "1500" });
-    expect(amountOf(pol)).toBe(usdcUnits("1000"));
-    const before = amountOf(usdt) ?? 0n;
-
-    act(() => form.setAmountOf(getTokenId(pol), usdcUnits("600")));
-    expect(form.locked.has(getTokenId(pol))).toBe(true);
-    expect(amountOf(pol)).toBe(usdcUnits("600"));
-    expect(amountOf(usdt)).toBeGreaterThan(before);
-
-    act(() => form.release(getTokenId(pol)));
-    expect(form.locked.size).toBe(0);
-    expect(amountOf(pol)).toBe(usdcUnits("1000"));
-    expect(amountOf(usdt)).toBe(before);
-
-    act(() => form.setAmountOf(getTokenId(pol), usdcUnits("600")));
-    act(() => form.setAmountOf(getTokenId(usdt), usdcUnits("950")));
-    expect(form.locked.size).toBe(2);
-    act(() => form.reset());
-    expect(form.locked.size).toBe(0);
-    expect(form.isAdjusted).toBe(false);
-    expect(amountOf(pol)).toBe(usdcUnits("1000"));
-    expect(amountOf(usdt)).toBe(before);
-  });
-
-  test("sliders snap at 98.5% to full and at 1.5% to zero", () => {
-    const pol = usdc(POLYGON, "1000");
-    renderForm([pol, token("USDT", OPTIMISM, "10000")]);
-    set({ recipient: R, amount: "5000" });
-    const id = getTokenId(pol);
-    act(() => form.setAmountOf(id, usdcUnits("984"), { snap: true }));
-    expect(amountOf(pol)).toBe(usdcUnits("984"));
-    act(() => form.setAmountOf(id, usdcUnits("985"), { snap: true }));
-    expect(amountOf(pol)).toBe(usdcUnits("1000"));
-    act(() => form.setAmountOf(id, usdcUnits("16"), { snap: true }));
-    expect(amountOf(pol)).toBe(usdcUnits("16"));
-    act(() => form.setAmountOf(id, usdcUnits("15"), { snap: true }));
-    // Zero takes the token out.
-    expect(form.pick.amounts.has(id)).toBe(false);
-  });
-
-  test("a typed amount or a lock never snaps: 1% stays 1%, 99% stays 99%", () => {
-    const pol = usdc(POLYGON, "10000");
-    renderForm([pol, token("USDT", OPTIMISM, "50000")]);
-    set({ recipient: R, amount: "30000" });
-    const id = getTokenId(pol);
-    act(() => form.setAmountOf(id, usdcUnits("100")));
-    expect(amountOf(pol)).toBe(usdcUnits("100"));
-    act(() => form.setAmountOf(id, usdcUnits("9900")));
-    expect(amountOf(pol)).toBe(usdcUnits("9900"));
-  });
-
-  test("locking a small pick keeps it", () => {
-    const inPlace = usdc(BASE, "1000");
-    const pol = usdc(POLYGON, "10000");
-    renderForm([inPlace, pol]);
-    set({ recipient: R, amount: "1010" });
-    const small = amountOf(pol) ?? 0n;
-    expect(small).toBeGreaterThan(0n);
-    expect(small * 1000n).toBeLessThan(pol.amount * 15n);
-    // The lock button sets the amount it shows.
-    act(() => form.setAmountOf(getTokenId(pol), small));
-    expect(form.locked.has(getTokenId(pol))).toBe(true);
-    expect(amountOf(pol)).toBe(small);
-  });
-
-  test("a slider stops where the payment is covered", () => {
-    const pol = usdc(POLYGON, "1000");
-    const usdt = token("USDT", OPTIMISM, "1000");
-    renderForm([pol, usdt]);
+    const dai = token("DAI", POLYGON, "1000");
+    renderForm([pol, usdt, dai], { selected: [usdt] });
     set({ recipient: R, amount: "500" });
-    act(() => form.setAmountOf(getTokenId(usdt), usdcUnits("400")));
-    act(() => form.setAmountOf(getTokenId(pol), usdcUnits("900")));
-    // 400 USDT covers 396.039603; the rest, 103.960397, needs 105.000001 USDC with the margin.
-    expect(amountOf(pol)).toBe(105_000_001n);
-    expect(form.pick.missing).toBe(0n);
+    await settled();
+    // With the 1% margin of a token that is swapped.
+    expect([...form.pick.amounts]).toEqual([[getTokenId(usdt), usdcUnits("505")]]);
+    expect(form.request?.sourceTokens.map((t) => t.symbol)).toEqual(["USDT"]);
   });
 
-  test("ticking a card replaces the most expensive pick; unticking removes it", () => {
-    const inPlace = usdc(BASE, "500");
-    const pol = usdc(POLYGON, "300");
-    const usdt = token("USDT", OPTIMISM, "640");
-    const dai = token("DAI", POLYGON, "512");
-    renderForm([inPlace, pol, usdt, dai, token("ARB", ARBITRUM, "620", { price: 0.42 })]);
-    set({ recipient: R, amount: "1000" });
-    expect([...form.pick.amounts.keys()].sort()).toEqual([inPlace, pol, usdt].map(getTokenId).sort());
-
-    act(() => form.toggle(getTokenId(dai)));
-    expect([...form.pick.amounts.keys()].sort()).toEqual([inPlace, pol, dai].map(getTokenId).sort());
-    expect(form.pick.missing).toBe(0n);
-
-    act(() => form.toggle(getTokenId(dai)));
-    expect(form.pick.amounts.has(getTokenId(dai))).toBe(false);
-    expect(form.pick.amounts.has(getTokenId(usdt))).toBe(false);
-    expect(form.pick.missing).toBe(0n);
-  });
-
-  test("a token the app adds after a change is marked as added", () => {
+  test("more than enough is fine: what isn't needed isn't used", () => {
+    const inPlace = usdc(BASE, "1000");
     const pol = usdc(POLYGON, "1000");
+    renderForm([inPlace, pol]);
+    set({ recipient: R, amount: "800" });
+    expect(form.request?.sourceTokens.map((t) => t.chainId)).toEqual([BASE]);
+    expect(form.unused.map(({ id, why }) => [id, why])).toEqual([[getTokenId(pol), "Not needed"]]);
+    expect(form.message).toBeNull();
+  });
+
+  test("nothing selected: it asks to, and 'Pick for me' selects what covers it", async () => {
+    const pol = usdc(POLYGON, "1000");
+    renderForm([pol, token("USDT", OPTIMISM, "1000")], { selected: [] });
+    set({ recipient: R, amount: "500" });
+    expect(form.message).toBe("Select the tokens to pay with.");
+    expect(form.request).toBeNull();
+    act(() => form.pickForMe?.());
+    expect(dashboard().selection).toEqual([getTokenId(pol)]);
+    expect(form.request).not.toBeNull();
+  });
+
+  test("'Pick for me' only adds to what is selected", () => {
+    const pol = usdc(POLYGON, "300");
+    const op = usdc(OPTIMISM, "1000");
+    renderForm([pol, op], { selected: [pol] });
+    set({ recipient: R, amount: "500" });
+    // 300 covers 297.029702 with the margin.
+    expect(form.message).toBe("You need 202.98 USDC more.");
+    act(() => form.pickForMe?.());
+    expect(dashboard().selection).toEqual([pol, op].map(getTokenId));
+    expect(form.message).toBeNull();
+  });
+
+  test("never more than the amount entered for a token; one that can't be used blocks", () => {
+    const pol = usdc(POLYGON, "1000");
+    renderForm([pol]);
+    limit(pol, "400");
+    set({ recipient: R, amount: "500" });
+    expect(amountOf(pol)).toBe(usdcUnits("400"));
+    expect(form.request).toBeNull();
+    limit(pol, "2000");
+    expect(form.blockedReason).toBe("Fix the amounts marked in red.");
+    limit(pol, "600");
+    expect(form.request?.sourceTokens.map((t) => t.amount)).toEqual([usdcUnits("505")]);
+  });
+
+  test("a native coin says that it is kept for fees only once those are known", async () => {
+    vi.mocked(feeReserve).mockImplementation(() => new Promise(() => {}));
+    const coin = eth(ARBITRUM, "0.001");
+    renderForm([coin]);
+    set({ recipient: R, amount: "500" });
+    expect(form.unused.map(({ why }) => why)).toEqual(["Checking network fees"]);
+    cleanup();
+    forgetTabRuns();
+
+    vi.mocked(feeReserve).mockResolvedValue(parseUnits("0.01", 18));
+    renderForm([coin]);
+    set({ recipient: R, amount: "500" });
+    await waitFor(() => expect(form.unused.map(({ why }) => why)).toEqual(["Kept for network fees"]));
+  });
+
+  test("a token in the recipient's own wallet doesn't pay", () => {
+    const theirs = usdc(BASE, "1000", W2);
+    renderForm([theirs, usdc(BASE, "1000", W1)]);
+    set({ recipient: W2, amount: "500" });
+    expect(form.unused).toEqual([expect.objectContaining({ id: getTokenId(theirs), why: "Already theirs" })]);
+  });
+});
+
+describe("what a token sells for", () => {
+  test("no request until it is known, and only a token that would be used is asked for", async () => {
+    let answer: (quote: SellQuote) => void = () => {};
+    vi.mocked(sellQuote).mockImplementation(() => new Promise((resolve) => (answer = resolve)));
     const usdt = token("USDT", OPTIMISM, "1000");
-    renderForm([pol, usdt]);
-    set({ recipient: R, amount: "900" });
-    expect(form.pick.amounts.has(getTokenId(usdt))).toBe(false);
-    act(() => form.setAmountOf(getTokenId(pol), usdcUnits("500")));
-    expect([...form.added]).toEqual([getTokenId(usdt)]);
+    renderForm([usdt, token("ARB", ARBITRUM, "1000", { price: 0.42 })]);
+    set({ recipient: R, amount: "500" });
+    expect(form.isChecking).toBe(true);
+    expect(form.request).toBeNull();
+    expect(form.blockedReason).toBe("Checking what your tokens sell for…");
+    await waitFor(() => expect(sellQuote).toHaveBeenCalled());
+    await act(async () => answer({ amountIn: usdcUnits("530"), amountOut: usdcUnits("529") }));
+    await settled();
+    expect(form.request).not.toBeNull();
+    expect(sellQuote).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(sellQuote).mock.calls[0][0]).toMatchObject({
+      token: usdt.token,
+      out: { token: USDC[OPTIMISM] },
+      max: usdt.amount,
+    });
+  });
+
+  test("USDC, which is only bridged, is never asked for", () => {
+    renderForm([usdc(POLYGON, "1000"), usdc(BASE, "1000")]);
+    set({ recipient: R, amount: "1500" });
+    expect(form.request).not.toBeNull();
+    expect(sellQuote).not.toHaveBeenCalled();
+  });
+
+  test("on the network of the payment, it is sold for what is paid", async () => {
+    renderForm([token("DAI", BASE, "1000")]);
+    set({ recipient: R, amount: "500", token: { address: zeroAddress, decimals: 18, symbol: "ETH" } });
+    set({ amount: "0.1" });
+    await waitFor(() => expect(sellQuote).toHaveBeenCalled());
+    expect(vi.mocked(sellQuote).mock.lastCall?.[0].out.token).toBe(zeroAddress);
+  });
+
+  test("one that sells for half needs twice as much, and says why", async () => {
+    sellsFor = { RARE: 0.5 };
+    const rare = token("RARE", OPTIMISM, "2000");
+    renderForm([rare]);
+    set({ recipient: R, amount: "500" });
+    await settled();
+    expect(amountOf(rare)).toBe(usdcUnits("1010"));
+    expect(form.rows).toEqual([expect.objectContaining({ isLowLiquidity: true, usd: 505 })]);
+    expect(form.request).not.toBeNull();
+  });
+
+  test("worth enough on paper, but not when sold: it isn't enough", async () => {
+    sellsFor = { RARE: 0.5 };
+    renderForm([token("RARE", OPTIMISM, "600")]);
+    set({ recipient: R, amount: "500" });
+    await settled();
+    expect(form.request).toBeNull();
+    // 600 of them sell for 300, which counts as 297.029702.
+    expect(form.message).toMatch(/^You can send up to about 297/);
+  });
+
+  test("others that sell well go first", async () => {
+    sellsFor = { USDT: 0.5 };
+    const usdt = token("USDT", OPTIMISM, "5000");
+    const arb = token("ARB", ARBITRUM, "5000", { price: 0.42 });
+    renderForm([usdt, arb]);
+    set({ recipient: R, amount: "500" });
+    await settled();
+    expect([...form.pick.amounts.keys()]).toEqual([getTokenId(arb)]);
+    expect(form.unused.map(({ why }) => why)).toEqual(["Not needed"]);
+  });
+
+  test("one that nobody buys isn't counted", async () => {
+    sellsFor = { SCAM: 0 };
+    renderForm([token("SCAM", OPTIMISM, "5000"), usdc(POLYGON, "100")]);
+    set({ recipient: R, amount: "500" });
+    await settled();
+    expect(form.request).toBeNull();
+    expect(form.unused).toEqual([expect.objectContaining({ why: "Can't be sold" })]);
+  });
+
+  test("when it couldn't be asked, it says so, and can be tried again", async () => {
+    vi.mocked(sellQuote).mockRejectedValue(new Error("Request failed (429)"));
+    renderForm([token("USDT", OPTIMISM, "1000")]);
+    set({ recipient: R, amount: "500" });
+    await waitFor(() => expect(form.retryChecks).not.toBeNull(), { timeout: 4000 });
+    expect(form.request).toBeNull();
+    expect(form.message).toBe("We couldn't check what some of your tokens sell for.");
+    vi.mocked(sellQuote).mockImplementation(async ({ amount }) => ({ amountIn: amount, amountOut: amount }));
+    await act(async () => form.retryChecks?.());
+    await settled();
+    expect(form.request).not.toBeNull();
   });
 });
 
@@ -454,12 +553,10 @@ describe("the amount", () => {
 describe("what the app can't do", () => {
   test("short: 'You need 12.40 USDC more.'; impossible: 'You can send up to about 4,100 USDC.'", () => {
     const six = [W1, W2, A, B, R, SAFE.replace("5afe", "6afe") as Address];
-    const view = renderForm(
-      six.map((w) => usdc(BASE, "197.52", w)),
-      { connected: six },
-    );
+    const held = six.map((w) => usdc(BASE, "197.52", w));
+    const view = renderForm(held, { connected: six });
+    select(...held.slice(0, 5));
     set({ recipient: "0x000000000000000000000000000000000000dEaD", amount: "1000" });
-    // At most five tokens by themselves: the sixth is in the list.
     expect(form.message).toBe("You need 12.40 USDC more.");
     expect(form.isShort).toBe(true);
     expect(form.request).toBeNull();
@@ -613,16 +710,6 @@ describe("from a Safe", () => {
     expect([...form.pick.amounts.keys()]).toEqual([getTokenId(far)]);
   });
 
-  test("a ticked token still goes before what the app would pick on the payment's network", () => {
-    const near = token("DAI", BASE, "3000", { wallet: SAFE });
-    const far = usdc(POLYGON, "3000", SAFE);
-    renderForm([far, near], { scope: IN_SAFE, accounts: mapOf(safeOn(SAFE, [BASE, POLYGON])) });
-    set({ recipient: R });
-    act(() => form.toggle(getTokenId(far)));
-    set({ amount: "1000" });
-    expect([...form.pick.amounts.keys()]).toEqual([getTokenId(far)]);
-  });
-
   test("what is typed in a Safe isn't on the dashboard", () => {
     const held = usdc(BASE, "2000", SAFE);
     const accounts = mapOf(safeOn(SAFE, [BASE]));
@@ -684,7 +771,7 @@ describe("a Safe of the person receives", () => {
 });
 
 describe("fees", () => {
-  /** 500 USDC locked on Polygon, ETH on Arbitrum that runs out, USDC on Ethereum for the rest. */
+  /** USDC on Polygon, ETH on Arbitrum that runs out, USDC on Ethereum for the rest. */
   const setup = () => {
     const pol = usdc(POLYGON, "1000");
     const coin = eth(ARBITRUM, "0.5");
@@ -693,13 +780,13 @@ describe("fees", () => {
     return { pol, coin, onMainnet, tokens: [pol, coin, onMainnet] };
   };
 
-  test("fees rise while the form is open: the pick changes, locked tokens don't", async () => {
+  test("fees rise while the form is open: the pick changes, but no more is used than was entered", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const { pol, coin, onMainnet, tokens } = setup();
     renderForm(tokens);
     set({ recipient: R, amount: "2000" });
     await waitFor(() => expect(amountOf(coin)).toBe(parseUnits("0.49", 18)));
-    act(() => form.setAmountOf(getTokenId(pol), usdcUnits("500")));
+    limit(pol, "500");
     const before = amountOf(onMainnet) ?? 0n;
 
     reserve = { [ARBITRUM]: parseUnits("0.1", 18) };
@@ -789,11 +876,12 @@ describe("paying in a native coin", () => {
 });
 
 describe("the request", () => {
-  test("pays the exact amount from the holding wallet, with the picked tokens as sources", () => {
+  test("pays the exact amount from the holding wallet, with the picked tokens as sources", async () => {
     const inPlace = usdc(BASE, "1250.42", W1);
     const pol = usdc(POLYGON, "318.07", W2);
     renderForm([inPlace, pol, token("USDT", OPTIMISM, "640")]);
     set({ recipient: R, amount: "2,000.00" });
+    await settled();
     expect(form.holding).toBe(W1);
     expect(form.request).toMatchObject({
       kind: "payment",
