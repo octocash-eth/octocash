@@ -72,7 +72,7 @@ test("a wallet keeps its color when values change", () => {
   const colors = (s: typeof a) => Object.fromEntries(s.map((x) => [x.key, x.color]));
   expect(colors(a)).toEqual(colors(b));
   expect(colors(a)[wallet(1)]).toBe("#ff70ac");
-  expect(colors(a)[wallet(2)]).toBe("#533664");
+  expect(colors(a)[wallet(2)]).toBe("var(--slice-plum)");
 });
 
 test("a sixth wallet falls back to the other color", () => {

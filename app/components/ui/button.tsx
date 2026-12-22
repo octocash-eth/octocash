@@ -15,7 +15,7 @@ const buttonVariants = cva(
       variant: {
         default: `${defaultButtonStyles} bg-button-primary`,
         destructive: `${defaultButtonStyles} shadow-button-destructive bg-destructive border-destructive-shadow text-destructive-foreground hover:bg-destructive-hover hover:text-destructive-hover-foreground`,
-        outline: `${defaultButtonStyles} shadow-none`,
+        outline: `${defaultButtonStyles} shadow-none dark:border-outline dark:bg-card`,
         secondary: `${defaultButtonStyles} text-button-secondary-foreground bg-button-secondary hover:bg-accent hover:text-button-secondary-foreground`,
         ghost: `${defaultButtonStyles} bg-transparent border-transparent shadow-none active:shadow-none dark:hover:bg-accent/50 dark:hover:text-button-secondary-foreground`,
         link: `text-button-link-foreground hover:text-button-link-hover-foreground active:text-button-link-active-foreground`,

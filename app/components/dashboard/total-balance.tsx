@@ -1,4 +1,5 @@
 import { RefreshCw } from "lucide-react";
+import { Moon } from "~/components/site/sea-page";
 import { Button } from "~/components/ui/button";
 import { Skeleton } from "~/components/ui/skeleton";
 import { useFormatFiat } from "~/context/currency-provider";
@@ -25,8 +26,9 @@ export function TotalBalance({ total, isLoading, isRefreshing, onRefresh, isSafe
       <div
         data-slot="total-header"
         // It covers the width of the card, or of the page on mobile.
-        className="relative -mx-4 min-h-[124px] overflow-hidden bg-linear-to-b from-[#ffeef0] via-[#ffd0cf] via-42% to-[#dcb2ee] px-4 pt-4 pb-[18px] text-violet-500 dark:from-[#33104f] dark:via-[#6d2a70] dark:to-[#4a3a96] dark:text-white md:-mx-5 md:-mt-[18px] md:rounded-t-[13px] md:px-5 md:pt-[18px]"
+        className="relative -mx-4 min-h-[124px] overflow-hidden bg-linear-to-b from-[#ffeef0] via-[#ffd0cf] via-42% to-[#dcb2ee] px-4 pt-4 pb-[18px] text-violet-500 dark:from-[#2a0c4c] dark:via-[#43198a] dark:to-[#6a45d8] dark:text-white md:-mx-5 md:-mt-[18px] md:rounded-t-[13px] md:px-5 md:pt-[18px]"
       >
+        <Moon className="-top-3 right-[30px] size-[104px] md:right-8" />
         <img
           src="/decorations/octo-header.webp"
           alt=""
@@ -40,7 +42,7 @@ export function TotalBalance({ total, isLoading, isRefreshing, onRefresh, isSafe
             variant="outline"
             size="icon"
             // Small, but as easy to hit as a large one.
-            className="relative size-7 bg-white after:absolute after:-inset-2 dark:bg-background"
+            className="relative size-7 bg-white after:absolute after:-inset-2 dark:border-white/40 dark:bg-white/12 dark:text-white"
             aria-label="Refresh balances"
             onClick={onRefresh}
             disabled={isRefreshing}

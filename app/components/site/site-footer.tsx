@@ -69,14 +69,14 @@ export function SiteFooter() {
         decoding="async"
       />
       <img
-        src="/decorations/background-footer-dark.svg"
+        src="/decorations/background-footer-night.svg"
         alt=""
         width={1728}
         height={750}
         className="w-full h-full object-cover opacity-100 hidden dark:block"
       />
       {/* On mobile the bar at the bottom of the screen would cover the links. */}
-      <div className="relative px-4 sm:px-6 lg:px-8 pb-12 max-md:[body:has([data-slot=selection-bar],[data-slot=run-action-bar])_&]:pb-44 z-10 text-center bg-[#ecdfc1] dark:bg-[#624e20]">
+      <div className="relative px-4 sm:px-6 lg:px-8 pb-12 max-md:[body:has([data-slot=selection-bar],[data-slot=run-action-bar])_&]:pb-44 z-10 text-center bg-[#ecdfc1] dark:bg-[#2c1d59]">
         <p className="text-2xl md:text-3xl font-medium text-orange-900 dark:text-white">{FOOTER_CONTENT.copyright}</p>
         <div className="mt-4 flex justify-center gap-6">
           <Link

@@ -24,7 +24,7 @@ export function SearchField({ label, placeholder, value, onChange }: SearchField
         value={value}
         onChange={(event) => onChange(event.target.value)}
         // 16 px on mobile, or iOS zooms in on focus.
-        className="h-11 rounded-full border-neutral-400 text-ellipsis bg-background px-10 text-base md:h-10 md:text-sm dark:border-input"
+        className="h-11 rounded-full border-neutral-400 text-ellipsis bg-background px-10 text-base md:h-10 md:text-sm dark:border-outline dark:bg-card"
       />
       {value && (
         <Button

@@ -42,7 +42,7 @@ export function MobileTotal({
       {hasBreakdown && (
         <Button
           variant="link"
-          className="h-11 gap-1.5 px-0 text-pink-700 has-[>svg]:px-0 dark:text-pink-400"
+          className="h-11 gap-1.5 px-0 text-pink-700 has-[>svg]:px-0 dark:text-pink-300"
           aria-expanded={isOpen}
           aria-controls={isOpen ? breakdownId : undefined}
           onClick={() => setIsOpen(!isOpen)}

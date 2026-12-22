@@ -33,14 +33,14 @@ export function ModeSwitch({ mode, onChange }: ModeSwitchProps) {
   return (
     <fieldset
       aria-label="What do you want to do?"
-      className="mode-switch relative grid min-w-0 grid-cols-2 gap-1 rounded-full bg-muted p-1"
+      className="mode-switch relative grid min-w-0 grid-cols-2 gap-1 rounded-full bg-muted p-1 dark:bg-field dark:ring-1 dark:ring-border"
     >
       <span
         aria-hidden
         data-slot="mode-drop"
         data-side={mode === "consolidate" ? "left" : "right"}
         data-moved={hasMoved ? "" : undefined}
-        className="mode-drop absolute inset-y-1 rounded-[20px] bg-foreground"
+        className="mode-drop absolute inset-y-1 rounded-[20px] bg-drop"
       />
       {MODES.map(([value, label]) => {
         const isOn = mode === value;
@@ -52,7 +52,7 @@ export function ModeSwitch({ mode, onChange }: ModeSwitchProps) {
             onClick={() => change(value)}
             className={cn(
               "relative h-10 rounded-full px-1 text-sm font-medium whitespace-nowrap transition-colors duration-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring md:h-9",
-              isOn ? "text-background" : "text-foreground hover:bg-background/70",
+              isOn ? "text-background dark:text-white" : "text-foreground hover:bg-background/70 dark:hover:bg-muted",
             )}
           >
             {label}

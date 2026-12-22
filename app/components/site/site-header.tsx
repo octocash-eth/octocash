@@ -104,7 +104,7 @@ function Links({
             to={to}
             onClick={onLinkClick}
             aria-current={isActive ? "page" : undefined}
-            className={cn(linkClassName, isActive && "bg-pink-100 font-semibold dark:bg-violet-400")}
+            className={cn(linkClassName, isActive && "bg-pink-100 font-semibold dark:bg-muted")}
           >
             {label}
           </Link>
@@ -125,7 +125,7 @@ export function SiteHeader({ isInSafe = false }: { isInSafe?: boolean }) {
   return (
     <header
       className={cn(
-        "sticky top-0 z-50 w-full border-b bg-bar/92 px-4 py-3 backdrop-blur sm:px-6 lg:px-8 md:py-4",
+        "sticky top-0 z-50 w-full border-b bg-header/92 px-4 py-3 backdrop-blur sm:px-6 lg:px-8 md:py-4",
         // The light grey line of the homepage hardly shows on the blue of the sea.
         isAppPage ? "border-foreground/12" : "border-border/40",
       )}

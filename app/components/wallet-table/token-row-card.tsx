@@ -167,7 +167,7 @@ export function TokenRowCardSkeleton({ index }: { index: number }) {
       data-slot="token-card-skeleton"
       className="flex items-center gap-3 rounded-lg border border-border bg-card p-3 md:py-2.5"
     >
-      <div className="size-4 shrink-0 rounded-[4px] border border-neutral-400 opacity-50 dark:border-input dark:bg-input/30" />
+      <div className="size-4 shrink-0 rounded-[4px] border border-neutral-400 opacity-50 dark:border-input dark:bg-field" />
       <div className="relative shrink-0">
         <Skeleton className="size-11 rounded-full" />
         <div className="absolute -right-0.5 -bottom-0.5 rounded-full bg-card ring-2 ring-card">

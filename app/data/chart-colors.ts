@@ -14,12 +14,12 @@ export const CHAIN_COLORS: Record<number, string> = {
   [mainnet.id]: "#b940b9",
   [arbitrum.id]: "#80d2f7",
   [base.id]: "#ffcd5b",
-  [optimism.id]: "#533664",
-  [polygon.id]: "#6f577d",
+  [optimism.id]: "var(--slice-plum)",
+  [polygon.id]: "var(--slice-mauve)",
   [gnosis.id]: "#ff70ac",
   [unichain.id]: "#b5507a",
   [linea.id]: "#5b95af",
 };
 
 /** Assigned in address order; a sixth or later wallet falls back to OTHER_COLOR. */
-export const WALLET_COLORS = ["#ff70ac", "#533664", "#80d2f7", "#ffcd5b", "#b940b9"] as const;
+export const WALLET_COLORS = ["#ff70ac", "var(--slice-plum)", "#80d2f7", "#ffcd5b", "#b940b9"] as const;
