@@ -6,13 +6,7 @@
  */
 
 export type PlanningPhase =
-  | "gas-data"
-  | "wallets"
-  | "swap-quotes"
-  | "bridge-fees"
-  | "final-swaps"
-  | "gas-estimation"
-  | "gas-topups";
+  "gas-data" | "wallets" | "swap-quotes" | "bridge-fees" | "final-swaps" | "gas-estimation" | "gas-topups";
 
 export type OnPlanningProgress = (phase: PlanningPhase) => void;
 

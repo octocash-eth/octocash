@@ -18,14 +18,7 @@ import {
 } from "./types";
 
 export type HistoryStatus =
-  | "running"
-  | "ready-to-continue"
-  | "waiting-signatures"
-  | "paused"
-  | "partial"
-  | "not-sent"
-  | "unsure"
-  | "completed";
+  "running" | "ready-to-continue" | "waiting-signatures" | "paused" | "partial" | "not-sent" | "unsure" | "completed";
 
 export const STATUS_LABELS: Record<HistoryStatus, string> = {
   running: "In progress",

@@ -563,14 +563,14 @@ export const estimateAndSendTransaction = async (
     if (retryHints) {
       const hintedMax = retryHints.maxFeePerGas * 2n;
       const currentMax = fast.maxFeePerGas !== undefined ? fast.maxFeePerGas * 2n : 0n;
-      // biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.max throws on bigints
+      // Bigint operands; Math.max throws on bigints
       const bid = hintedMax > currentMax ? hintedMax : currentMax;
       // No hash was saved, so no fee either, and the current one is unknown: the wallet decides.
       maxFeePerGas = bid > 0n ? bid : undefined;
       if (retryHints.maxPriorityFeePerGas !== undefined || fast.maxPriorityFeePerGas !== undefined) {
         const hintedPri = (retryHints.maxPriorityFeePerGas ?? 0n) * 2n;
         const currentPri = (fast.maxPriorityFeePerGas ?? 0n) * 2n;
-        // biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.max throws on bigints
+        // Bigint operands; Math.max throws on bigints
         maxPriorityFeePerGas = hintedPri > currentPri ? hintedPri : currentPri;
       }
     }

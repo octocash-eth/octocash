@@ -447,8 +447,7 @@ export const hasRequest = (hashes: Hex[], one: Hex): boolean =>
 
 /** `executed`: all the requests of this Safe that the transaction executed, with `safeTxHash` as ours. */
 export type SafeExecution =
-  | { kind: "success" | "failure"; hash: Hex; safeTxHash?: Hex; executed?: Hex[] }
-  | { kind: "none" };
+  { kind: "success" | "failure"; hash: Hex; safeTxHash?: Hex; executed?: Hex[] } | { kind: "none" };
 
 /** First step back when looking for the block that used a Safe nonce; each next step is four times larger. */
 const NONCE_SEARCH_START = 1_000n;

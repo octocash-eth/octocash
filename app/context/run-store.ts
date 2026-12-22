@@ -8,14 +8,7 @@ import { type RunScope, runScope } from "~/lib/run-scope";
 import type { ConsolidationState } from "~/lib/types";
 
 export type RunPhase =
-  | "missing"
-  | "planning"
-  | "plan-error"
-  | "review"
-  | "running"
-  | "running-elsewhere"
-  | "paused"
-  | "done";
+  "missing" | "planning" | "plan-error" | "review" | "running" | "running-elsewhere" | "paused" | "done";
 
 export interface RunView {
   phase: RunPhase;

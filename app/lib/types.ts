@@ -27,8 +27,7 @@ export type TransactionType =
   | "gnosis-claim"; // executeSignatures on mainnet to release the Omnibridge token
 
 export type RouteEnding =
-  | { kind: "payout"; recipient: Address }
-  | { kind: "burn"; destinationChainId: number; mintRecipient: Address };
+  { kind: "payout"; recipient: Address } | { kind: "burn"; destinationChainId: number; mintRecipient: Address };
 
 export interface RouteStepData {
   mode: "allowance-holder" | "atomic"; // EOA vs Safe/smart batch
