@@ -3217,14 +3217,16 @@ describe("planConsolidation", () => {
       expect(types.filter((t) => t === "claim")).toHaveLength(1);
       expect(result).toHaveLength(7);
 
-      // The gnosis triple is contiguous and precedes the CCTP bridges.
-      const gnosisBridgeIdx = types.indexOf("gnosis-bridge");
-      expect(types.slice(gnosisBridgeIdx, gnosisBridgeIdx + 3)).toEqual([
-        "gnosis-bridge",
-        "gnosis-wait",
-        "gnosis-claim",
+      // Optimism doesn't wait for Gnosis. The mainnet bridge needs the claim, and the attestation both bridges.
+      expect(result.map((s: TransactionStep) => [s.type, s.chainId])).toEqual([
+        ["gnosis-bridge", 100],
+        ["bridge", 10],
+        ["gnosis-wait", 1],
+        ["gnosis-claim", 1],
+        ["bridge", 1],
+        ["attestation", 42161],
+        ["claim", 42161],
       ]);
-      expect(gnosisBridgeIdx + 2).toBeLessThan(types.indexOf("bridge"));
 
       const gnosisBridge = result.find((s: TransactionStep) => s.type === "gnosis-bridge") as TransactionStep;
       const gnosisClaim = result.find((s: TransactionStep) => s.type === "gnosis-claim") as TransactionStep;
@@ -3251,6 +3253,34 @@ describe("planConsolidation", () => {
       // CCTP is never quoted for Gnosis itself — only for Optimism and the mainnet hub.
       const feeSourceChains = vi.mocked(getBridgeFee).mock.calls.map((c) => c[1]);
       expect(feeSourceChains).not.toContain(100);
+    });
+
+    test("egress Gnosis + Optimism → mainnet: everything is bridged first, then both waits, then both claims", async () => {
+      const sourceTokens: TokenAmount[] = [
+        { token: WBTC_GNOSIS, amount: 50000n, chainId: 100, walletAddress: WALLET, symbol: "WBTC", decimals: 8 },
+        { token: USDC_OPTIMISM, amount: 20_000_000n, chainId: 10, walletAddress: WALLET, symbol: "USDC", decimals: 6 },
+      ];
+      const destinationToken = { token: USDC_ADDRESS, chainId: 1, walletAddress: WALLET, symbol: "USDC", decimals: 6 };
+      vi.mocked(getBridgeFee).mockResolvedValue(0n);
+      vi.mocked(getSwapQuote).mockImplementation(async (_input, output) => ({ ...output, amount: 50_000_000n }));
+
+      const result = await planConsolidation(sourceTokens, destinationToken, [WALLET]);
+
+      expect(result.map((s: TransactionStep) => s.type)).toEqual([
+        "swap",
+        "gnosis-bridge",
+        "bridge",
+        "gnosis-wait",
+        "attestation",
+        "gnosis-claim",
+        "claim",
+      ]);
+      expect(new Set(result.map((s: TransactionStep) => s.id)).size).toBe(result.length);
+      const [swap, gnosisBridge, bridge, gnosisWait, attestation, gnosisClaim, claim] = result;
+      const sources = (step: TransactionStep) => step.inputTokens.map((t) => t.provenance);
+      expect(sources(gnosisBridge)).toEqual([swap.id]);
+      expect([sources(gnosisWait), sources(gnosisClaim)]).toEqual([[gnosisBridge.id], [gnosisBridge.id]]);
+      expect([sources(attestation), sources(claim)]).toEqual([[bridge.id], [bridge.id]]);
     });
 
     test("ingress Base → Gnosis: CCTP converges on a mainnet hub, then the Omnibridge carries USDC.e home", async () => {

@@ -1937,6 +1937,32 @@ function createAttestationAndClaimSteps(
 }
 
 /**
+ * Sends everything that can already go before the first wait, so that the waits run at the same time: all swaps and
+ * bridges, then the waits, then their claims. What needs a claim comes after it, in the same way.
+ */
+function bridgeBeforeWaiting(steps: TransactionStep[]): TransactionStep[] {
+  const isWait = ({ type }: TransactionStep) => type === "attestation" || type === "gnosis-wait";
+  const isClaim = ({ type }: TransactionStep) => type === "claim" || type === "gnosis-claim";
+  // A claim has the same inputs as its wait, so it is never ready before it. Waits go first.
+  const rounds = [(step: TransactionStep) => !isWait(step) && !isClaim(step), isWait, isClaim];
+
+  const ordered: TransactionStep[] = [];
+  const left = new Map(steps.map((step) => [step.id, step]));
+  while (left.size > 0) {
+    const before = left.size;
+    for (const belongs of rounds) {
+      for (const step of [...left.values()]) {
+        if (!belongs(step) || step.inputTokens.some(({ provenance }) => provenance && left.has(provenance))) continue;
+        ordered.push(step);
+        left.delete(step.id);
+      }
+    }
+    if (left.size === before) throw new Error("PlanningError: Steps depend on each other");
+  }
+  return ordered;
+}
+
+/**
  * Creates the Gnosis egress leg (source Gnosis, destination elsewhere): per
  * Gnosis wallet one `gnosis-bridge` step relaying its bridgeable token into
  * the Omnibridge toward a single mainnet hub wallet, then exactly one
@@ -3255,6 +3281,8 @@ export async function planConsolidation(
   } else {
     ({ steps, tokens } = await createBridgeSteps(steps, tokens, intermediateToken, log));
     ({ steps, tokens } = createAttestationAndClaimSteps(steps, tokens, intermediateToken));
+    // The exit from Gnosis was planned as a whole, before the other bridges.
+    if (sourceHasGnosis) steps = bridgeBeforeWaiting(steps);
   }
 
   // Whether the intermediate wallet performs a CCTP claim on the destination

@@ -4280,6 +4280,62 @@ describe("gnosis omnibridge steps", () => {
     expect(executeOmnibridgeClaim).not.toHaveBeenCalled();
   });
 
+  test("both bridges go before either wait, and each claim gets the amount of its own bridge", async () => {
+    const USDC_OP = "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85" as Address;
+    const step = (
+      id: string,
+      type: TransactionStep["type"],
+      from: TokenAmount[],
+      to: TokenAmount,
+    ): TransactionStep => ({
+      id,
+      type,
+      status: "pending",
+      chainId: type === "gnosis-bridge" || type === "bridge" ? from[0].chainId : 1,
+      inputTokens: from as TransactionStep["inputTokens"],
+      outputToken: { ...to, provenance: id },
+    });
+    const onGnosis = makeToken(USDCE_GNOSIS, 1000000n, GNOSIS);
+    const onOptimism = makeToken(USDC_OP, 300000n, 10);
+    const exited = makeToken(USDC_MAINNET, 1000000n, 1, { provenance: "gb" });
+    const burned = makeToken(USDC_MAINNET, 300000n, 1, { provenance: "b" });
+    // Out of the order of their ids, as the planner gives them.
+    mockState.plan = [
+      step("gb", "gnosis-bridge", [onGnosis], exited),
+      step("b", "bridge", [onOptimism], burned),
+      step("gw", "gnosis-wait", [exited], exited),
+      step("a", "attestation", [burned], burned),
+      step("gc", "gnosis-claim", [exited], exited),
+      step("c", "claim", [burned], burned),
+    ];
+    vi.mocked(executeCCTPBurn).mockResolvedValue(["0xburn", 10]);
+    vi.mocked(executeCCTPMint).mockResolvedValue(["0xmint", []]);
+    const attestation = {
+      message: `0x${"00".repeat(32)}`,
+      attestation: `0x${"00".repeat(65)}`,
+      status: "complete",
+      decodedMessage: {
+        nonce: `0x${"00".repeat(32)}`,
+        destinationDomain: "0",
+        decodedMessageBody: { amount: "300000", feeExecuted: "100" },
+      },
+    } as Awaited<ReturnType<typeof retrieveAttestations>>[number];
+    // Reset: a test above leaves an answer that it never used.
+    vi.mocked(retrieveAttestations).mockReset().mockResolvedValue([attestation]);
+
+    const { finalValue: finalState } = await consumeGenerator(executeConsolidationPlan(mockState, mockWalletClient));
+
+    expect(finalState.status).toBe("completed");
+    const calledAt = (mock: unknown) => vi.mocked(mock as () => void).mock.invocationCallOrder[0];
+    expect(calledAt(executeCCTPBurn)).toBeLessThan(calledAt(retrieveOmnibridgeClaims));
+    expect(vi.mocked(retrieveOmnibridgeClaims).mock.calls[0][0]).toEqual(["0xgnosisburn"]);
+    expect(vi.mocked(retrieveAttestations).mock.calls[0][0]).toEqual([["0xburn", 10]]);
+    expect(vi.mocked(executeOmnibridgeClaim).mock.calls[0][0]).toEqual([makeClaim("1000000")]);
+    expect(vi.mocked(executeCCTPMint).mock.calls[0][0]).toEqual([attestation]);
+    expect(finalState.results.gc.actualOutput?.amount).toBe(1000000n);
+    expect(finalState.results.c.actualOutput?.amount).toBe(299900n);
+  });
+
   test("failed gnosis-bridge cascades skips through gnosis-wait and gnosis-claim", async () => {
     const bridge: TransactionStep = {
       id: "gb-1",
