@@ -33,7 +33,19 @@ vi.mock("./railgun", async (importOriginal) => ({
   isRailgunAddress: (address?: string) => typeof address === "string" && address.startsWith("0zk"),
   decodeRailgunAddress: () => ({}),
 }));
+vi.mock("./gas-zip", async (original) => ({
+  ...(await original<typeof import("./gas-zip")>()),
+  getGasZipChains: (await import("test/gas-funding-fixtures")).testGasChains,
+}));
 vi.mock("./gas-estimation", () => ({
+  fetchMaxFeePerGas: vi.fn().mockResolvedValue(10000000n),
+  estimateFundingGas: vi.fn().mockResolvedValue({
+    gasUnits: 30000n,
+    gasCostWei: 300000000000n,
+    maxFeePerGas: 10000000n,
+    nativeSymbol: "ETH",
+    source: "estimate-gas",
+  }),
   buildGasContext: vi.fn().mockResolvedValue({
     maxFeePerGas: { 1: 20000000000n, 10: 1000000n, 100: 1500000000n, 8453: 10000000n },
     nativeSymbol: { 1: "ETH", 10: "ETH", 100: "XDAI", 8453: "ETH" },
@@ -288,4 +300,85 @@ describe("planConsolidation with an ERC-4337 smart-wallet source", () => {
     expect(transfer2?.execution?.via).toBe("smart");
     expect(transfer2?.outputToken.walletAddress).toBe(STRANGER);
   });
+});
+test("a connected smart wallet cannot donate on a chain without deployment", async () => {
+  const { getNativeBalance } = await import("./gas");
+  vi.mocked(getNativeBalance).mockImplementation(async (c, a) =>
+    c.id === 10 && a.toLowerCase() === SMART.toLowerCase() ? 10n ** 18n : 0n,
+  );
+  await expect(
+    planConsolidation(
+      [erc20(USDC_OPTIMISM, 1000000n, 10, WALLET, "USDC")],
+      {
+        token: USDC_OPTIMISM,
+        chainId: 10,
+        walletAddress: "0x8888888888888888888888888888888888888888",
+        symbol: "USDC",
+        decimals: 6,
+      },
+      [WALLET, SMART],
+      undefined,
+      smartAccounts([1]),
+    ),
+  ).rejects.toThrow(/Your connected wallets can't cover the gas on/);
+});
+
+test("each smart donor reserves one account wrapper before allocating a transfer", async () => {
+  const { getNativeBalance } = await import("./gas");
+  let balance = 10n ** 18n;
+  vi.mocked(getNativeBalance).mockImplementation(async (c, a) => (c.id === 10 && a === SMART ? balance : 0n));
+  const plan = () =>
+    planConsolidation(
+      [erc20(USDC_OPTIMISM, 1000000n, 10, WALLET, "USDC")],
+      {
+        token: USDC_OPTIMISM,
+        chainId: 10,
+        walletAddress: "0x8888888888888888888888888888888888888888",
+        symbol: "USDC",
+        decimals: 6,
+      },
+      [WALLET, SMART],
+      undefined,
+      smartAccounts([10]),
+    );
+  const [send] = await plan();
+  expect(send.estimatedGas?.gasUnits).toBe(130000n);
+  expect(send.estimatedGas?.gasCostWei).toBe(1300000000000n);
+  balance = send.inputTokens[0].amount + 1300000000000n - 1n;
+  await expect(plan()).rejects.toThrow(/Your connected wallets can't cover the gas on/);
+});
+
+test("a small regular wallet cannot displace a solvent smart donor on the same chain", async () => {
+  const { getNativeBalance } = await import("./gas");
+  const { getGasRefuelQuote } = await import("./gas-refuel");
+  vi.mocked(getNativeBalance).mockImplementation(async (c, a) =>
+    c.id !== 137 ? 0n : a === SMART ? 10n ** 19n : 10n ** 16n,
+  );
+  vi.mocked(getGasRefuelQuote).mockImplementation(async (fromChainId, toChainId, _amount, from) => {
+    if (from !== SMART) throw new Error("deposit cap too small");
+    return {
+      provider: "gaszip",
+      fromChainId,
+      toChainId,
+      depositWei: 2n * 10n ** 18n,
+      expectedWei: 10n ** 14n,
+      minDeliveredWei: 10n ** 14n,
+      tx: { to: WALLET, data: "0x01", value: 2n * 10n ** 18n },
+    };
+  });
+  const [send] = await planConsolidation(
+    [erc20(USDC_OPTIMISM, 1000000n, 10, WALLET, "USDC")],
+    {
+      token: USDC_OPTIMISM,
+      chainId: 10,
+      walletAddress: "0x8888888888888888888888888888888888888888",
+      symbol: "USDC",
+      decimals: 6,
+    },
+    [WALLET, SMART],
+    undefined,
+    smartAccounts([137]),
+  );
+  expect(send.inputTokens[0].walletAddress).toBe(SMART);
+  expect(send.estimatedGas?.gasUnits).toBe(130000n);
 });

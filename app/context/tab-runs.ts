@@ -69,6 +69,7 @@ const NOT_THIS_SAFE = "Money can only be added from the Safe that pays.";
 /** How long a connected wallet gets to answer. */
 const WALLET_TIMEOUT_MS = 10_000;
 
+type ConfirmGas = (steps: TransactionStep[]) => Promise<boolean>;
 export interface RunActions {
   /** Plans a new run. Replaces an earlier draft that wasn't started. */
   openDraft(request: RunRequest): void;
@@ -96,7 +97,7 @@ export interface RunActions {
    * wallet, puts those steps before the payment, saves the run and goes on with it. A Safe's payment only takes money
    * from that Safe, an account's payment only from a connected wallet.
    */
-  addTopUp(id: string, source: TokenAmount): Promise<void>;
+  addTopUp(id: string, source: TokenAmount, confirmGas?: ConfirmGas): Promise<void>;
   /**
    * Ends a payment that hasn't gone out without paying: the money stays, and the run can't be resumed. Sends nothing.
    * When it has a request in a Safe, the executor first proves from the chain that this can't pay any more.
@@ -374,7 +375,11 @@ function createTabRuns(): TabRuns {
     return { isNew: true, run: { state, ...ownOf(id) }, execution, execute: execute ?? execution.executeOrResume };
   };
 
-  const prepareTopUp = async (id: string, source: TokenAmount): Promise<PreparedRun | null> => {
+  const prepareTopUp = async (
+    id: string,
+    source: TokenAmount,
+    confirmGas?: ConfirmGas,
+  ): Promise<PreparedRun | null> => {
     await waitForWallet();
     const state = findRecord(getRecords(), id);
     const payment = state && paymentStep(state);
@@ -431,6 +436,8 @@ function createTabRuns(): TabRuns {
         );
         return null;
       }
+      const deposits = steps.filter((step) => step.type === "gas-topup");
+      if (deposits.length && !(await confirmGas?.(deposits))) return null;
     } catch (error) {
       console.warn("[run] can't add to the payment", error);
       fail(id, error instanceof Error ? error.message.replace(/^PlanningError:\s*/, "") : FAILED);
@@ -539,7 +546,7 @@ function createTabRuns(): TabRuns {
       store.set({ startError: null });
       void engine.replan?.();
     },
-    addTopUp: (id, source) => perform(id, () => prepareTopUp(id, source)),
+    addTopUp: (id, source, confirmGas) => perform(id, () => prepareTopUp(id, source, confirmGas)),
     keepMoney: (id) =>
       perform(id, async () => {
         const state = findRecord(getRecords(), id);

@@ -1,21 +1,9 @@
-import type { Address, Chain, Hex } from "viem";
+import { type Address, type Chain, formatUnits, type Hex } from "viem";
 import { chains, transports } from "~/data/supported-chains";
 import { getNativeBalance } from "./gas";
 
-/**
- * Cross-chain native gas refuel, provider-agnostic. Delora's cross-chain
- * native→native routing is the sole active provider: Gas.zip (previously the
- * primary) is disabled — its quote API throttles mainnet-bound refuels hard
- * ("Quote: Chain Throttled"), failing plans that Delora serves fine. The
- * Gas.zip client (`gas-zip.ts`) is kept intact should it recover.
- *
- * Delivery is confirmed by watching the destination wallet's native balance
- * (see {@link waitForRefuelDelivery}) rather than a provider status API — the
- * balance is the ground truth, works identically for both providers, and
- * keeps the wait step functional even when a provider's backend is
- * unreachable. The `"gaszip"` provider tag remains in the types because
- * persisted `GasRefuelRecord`s from past runs may still carry it.
- */
+import { getDeloraRefuelQuote } from "./gas-delora";
+import { getGasZipRefuelQuote, type QuoteOptions } from "./gas-zip";
 
 /** A quoted refuel ready to send from the source wallet. */
 export interface GasRefuelQuote {
@@ -26,6 +14,8 @@ export interface GasRefuelQuote {
   depositWei: bigint;
   /** Native wei the provider expects to deliver on the destination. */
   expectedWei: bigint;
+  expiresAtMs?: number;
+  minimumApplied?: boolean;
   /** Landed threshold for the balance-based delivery wait. */
   minDeliveredWei: bigint;
   tx: { to: Address; data: Hex; value: bigint };
@@ -39,6 +29,9 @@ export interface GasRefuelQuote {
 export interface GasRefuelRecord {
   provider: "gaszip" | "delora";
   txHash: string;
+  stepId?: string;
+  requiredBalanceWei?: string;
+  depositWei?: string;
   fromChainId: number;
   toChainId: number;
   toAddress: Address;
@@ -49,33 +42,8 @@ export interface GasRefuelRecord {
 }
 
 /**
- * Minimum cross-chain top-up target for the Delora fallback, keyed by the
- * destination chain's native symbol. General-purpose bridges reject transfers
- * worth under ~$1 and a sub-$1 refuel gets eaten by fees, so the fallback
- * never quotes below this — the user just receives a little extra,
- * immediately usable, gas instead of a hard planning failure.
- */
-const MIN_DELORA_TARGET_WEI: Record<string, bigint> = {
-  ETH: 1_200_000_000_000_000n, // ~0.0012 ETH (≈ $1.8–5 across regimes)
-  POL: 8_000_000_000_000_000_000n, // ~8 POL (≈ $1.2–5 across regimes)
-  XDAI: 1_500_000_000_000_000_000n, // ~1.5 xDAI (≈ $1.50, stable)
-};
-
-/**
- * The native amount a Delora refuel to `toChainId` will actually be quoted
- * for — `targetOutputWei` raised to the per-chain minimum. Exported so
- * planning can skip funding candidates that obviously can't cover a top-up
- * without spending two quote requests per candidate to find out.
- */
-export function flooredDeloraTarget(toChainId: number, targetOutputWei: bigint): bigint {
-  const symbol = chains[toChainId as keyof typeof chains]?.nativeCurrency.symbol;
-  const floor = (symbol && MIN_DELORA_TARGET_WEI[symbol]) || 0n;
-  return targetOutputWei > floor ? targetOutputWei : floor;
-}
-
-/**
- * Quote a cross-chain gas refuel delivering at least `targetOutputWei` native
- * to `to` on `toChainId` via Delora.
+ * A deposit through Gas.zip. With `fallback`, through Delora when Gas.zip can't deliver it for at most
+ * `maxDepositWei`.
  */
 export async function getGasRefuelQuote(
   fromChainId: number,
@@ -83,21 +51,19 @@ export async function getGasRefuelQuote(
   targetOutputWei: bigint,
   from: Address,
   to: Address,
+  options?: QuoteOptions & { fallback?: boolean },
 ): Promise<GasRefuelQuote> {
-  // Lazy import keeps a clean one-way dependency: provider modules import the
-  // GasRefuelQuote type from here, this orchestrator imports their runtime.
-  const { getDeloraRefuelQuote } = await import("./delora");
   try {
-    return await getDeloraRefuelQuote(
-      fromChainId,
-      toChainId,
-      flooredDeloraTarget(toChainId, targetOutputWei),
-      from,
-      to,
-    );
+    return await getGasZipRefuelQuote(fromChainId, toChainId, targetOutputWei, from, to, options);
   } catch (error) {
-    const deloraReason = error instanceof Error ? error.message : String(error);
-    throw new Error(`GasRefuelError: No refuel route available. Delora: ${deloraReason}`);
+    if (options?.fallback && options.maxDepositWei !== undefined) {
+      try {
+        return await getDeloraRefuelQuote(fromChainId, toChainId, targetOutputWei, from, to, options.maxDepositWei);
+      } catch (fallbackError) {
+        console.warn("[gas] Delora can't deliver either", fromChainId, toChainId, fallbackError);
+      }
+    }
+    throw new Error(`GasRefuelError: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -120,7 +86,11 @@ export async function waitForRefuelDelivery(
   if (!chain) {
     throw new Error(`GasRefuelError: Unsupported destination chain ${refuel.toChainId}`);
   }
-  const threshold = BigInt(refuel.baselineWei) + BigInt(refuel.minDeliveredWei);
+  const threshold =
+    refuel.requiredBalanceWei !== undefined
+      ? BigInt(refuel.requiredBalanceWei)
+      : BigInt(refuel.baselineWei) + BigInt(refuel.minDeliveredWei);
+  let missing: bigint | undefined;
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
@@ -134,6 +104,7 @@ export async function waitForRefuelDelivery(
         onProgress?.(true);
         return;
       }
+      missing = threshold - balance;
       onProgress?.(false);
     } catch {
       // Transient RPC error — keep polling until the deadline.
@@ -141,5 +112,9 @@ export async function waitForRefuelDelivery(
     await new Promise((r) => setTimeout(r, pollIntervalMs));
   }
 
+  if (missing !== undefined)
+    throw new Error(
+      `GAS_TOPUP_TIMEOUT: Still short ${formatUnits(missing, chain.nativeCurrency.decimals)} ${chain.nativeCurrency.symbol} at ${refuel.toAddress} on ${chain.name}. Retry to keep waiting.`,
+    );
   throw new Error("GAS_TOPUP_TIMEOUT: Gas refuel delivery confirmation timed out");
 }

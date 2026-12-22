@@ -729,7 +729,7 @@ describe("an unsure gas top-up", () => {
       depositWei: 1000n,
       expectedWei: 1000n,
       minDeliveredWei: 900n,
-      tx: { to: ROUTER, data: "0xabcdef", value: 0n },
+      tx: { to: ROUTER, data: "0xabcdef", value: 1000n },
     } as never);
     sendTransaction.mockResolvedValueOnce(h(1));
     vi.mocked(waitForTransactionReceipt).mockImplementationOnce(timeout);

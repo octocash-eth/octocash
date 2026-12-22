@@ -650,7 +650,7 @@ describe("useConsolidationExecution", () => {
     ["attestation", { type: "attestation", chainId: 8453 }, "Waiting for Circle attestation…"],
     ["Omnibridge exit", { type: "gnosis-wait", chainId: 1 }, "Waiting for Omnibridge signatures…"],
     ["Omnibridge entry", { type: "gnosis-wait", chainId: 100 }, "Waiting for delivery on Gnosis…"],
-    ["gas", { type: "gas-topup-wait" }, "Delivering gas…"],
+    ["gas", { type: "gas-topup-wait" }, "Waiting for enough gas…"],
   ])("a wait step (%s) shows the line of its progress before the first event", async (_name, step, stage) => {
     const executing = createMockState({
       status: "executing",
@@ -668,7 +668,7 @@ describe("useConsolidationExecution", () => {
   });
 
   describe("after unmounting", () => {
-    test("the execution still reports and saves, and the gas polling stops without a trace", async () => {
+    test("the execution still reports and saves, and only the executor checks gas delivery", async () => {
       vi.useFakeTimers();
       try {
         const wait = createMockStep({
@@ -686,14 +686,7 @@ describe("useConsolidationExecution", () => {
           });
           yield completed;
         });
-        // The first balance arrives; the second is still being read when the hook unmounts.
-        let answer: (balance: bigint) => void = () => {};
-        mockGetNativeBalance.mockResolvedValueOnce(1n).mockReturnValue(
-          new Promise((resolve) => {
-            answer = resolve;
-          }),
-        );
-
+        mockGetNativeBalance.mockResolvedValueOnce(1n).mockResolvedValue(2n);
         const onChange = vi.fn();
         const { result, unmount } = renderHook(() => useConsolidationExecution({ state: createMockState(), onChange }));
         let ended = Promise.resolve();
@@ -701,7 +694,7 @@ describe("useConsolidationExecution", () => {
           ended = result.current.executeOrResume();
         });
         await act(() => vi.advanceTimersByTimeAsync(5_000));
-        expect(mockGetNativeBalance).toHaveBeenCalledTimes(2);
+        expect(mockGetNativeBalance).not.toHaveBeenCalled();
         expect(onChange).toHaveBeenLastCalledWith({
           liveProgress: { "step-1": expect.objectContaining({ stage: expect.any(String) }) },
         });
@@ -709,9 +702,9 @@ describe("useConsolidationExecution", () => {
         unmount();
         expect(vi.getTimerCount()).toBe(0);
         onChange.mockClear();
-        answer(5n);
+
         await vi.advanceTimersByTimeAsync(20_000);
-        expect(mockGetNativeBalance).toHaveBeenCalledTimes(2);
+        expect(mockGetNativeBalance).not.toHaveBeenCalled();
         expect(onChange).not.toHaveBeenCalled();
 
         finish();

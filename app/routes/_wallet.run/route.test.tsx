@@ -421,6 +421,40 @@ describe("review", () => {
     expect(screen.getByText("Everything arrived")).toBeInTheDocument();
   });
 
+  test("gas review separates deposit cap, shortfall, provider minimum and fees", () => {
+    const deposit = makeStep({
+      id: "deposit",
+      type: "gas-topup",
+      status: "pending",
+      chainId: ARB,
+      inputTokens: [{ ...eth, amount: 25000000000000n }],
+      outputToken: eth,
+      estimatedGas: gas,
+      gasTopUpDestinations: [{ chainId: BASE, address: WALLET, amountWei: "19000000000000" }],
+      gasFunding: {
+        maxDepositWei: "25000000000000",
+        expectedWei: "20000000000000",
+        requiredBalanceWei: "19000000000000",
+        destinationGasUnits: "1",
+        destinationNativeWei: "0",
+        sourceGasUnits: "1",
+        sourceNativeWei: "0",
+        minimumApplied: true,
+        estimatedProviderCostUsd: 0.02,
+      },
+    });
+    show(draft({ plan: [deposit, ...PLAN] }));
+    const details = text(steps()[0]);
+    for (const field of [
+      "Maximum deposit 0.000025 ETH",
+      "Shortfall 0.000019 ETH",
+      "Expected 0.00002 ETH",
+      "minimum deposit",
+      "Estimated provider cost",
+      "Estimated network fee 0.000004 ETH",
+    ])
+      expect(details).toContain(field);
+  });
   test("a gas top-up paid from a selected coin says which chain it was for", () => {
     const plan = [
       makeStep({
@@ -1361,6 +1395,21 @@ describe("payments", () => {
     expect(raise(EMPTY_FORM)).toMatchObject({ mode: "payment", payment: { extra: "3200000" } });
   });
 
+  test.each(["Cancel", "Approve and continue", "leave"])("additional gas review resolves on %s", async (choice) => {
+    balances.tokens = [usdt(439.01)];
+    run.view = { ...NOTHING, phase: "paused", state: short(), canSkip: false };
+    const { unmount } = render(page());
+    await userEvent.click(await screen.findByRole("button", { name: "Add 3.24 USDT from OP Mainnet" }));
+    const review = run.actions.addTopUp.mock.calls.at(-1)?.[2];
+    let answer: Promise<boolean> | undefined;
+    act(() => {
+      answer = review([makeStep({ id: "gas", type: "gas-topup", inputTokens: [eth], outputToken: eth })]);
+    });
+    expect(await screen.findByRole("dialog", { name: "Review additional gas" })).toBeInTheDocument();
+    if (choice === "leave") unmount();
+    else await userEvent.click(button(choice));
+    await expect(answer).resolves.toBe(choice === "Approve and continue");
+  });
   test("short: 'Nothing has been sent', 'Add 3.24 USDT from OP Mainnet' and 'Keep the money instead'", async () => {
     balances.tokens = [usdt(439.01)];
     show({ phase: "paused", state: short(), canSkip: false });
@@ -1372,7 +1421,11 @@ describe("payments", () => {
     expect(alert()).not.toHaveTextContent("Less arrived");
 
     await userEvent.click(await screen.findByRole("button", { name: "Add 3.24 USDT from OP Mainnet" }));
-    expect(run.actions.addTopUp).toHaveBeenCalledWith("run-1", { ...usdt(439.01), amount: 3_232_000n });
+    expect(run.actions.addTopUp).toHaveBeenCalledWith(
+      "run-1",
+      { ...usdt(439.01), amount: 3_232_000n },
+      expect.any(Function),
+    );
     await userEvent.click(button("Keep the money instead"));
     expect(run.actions.keepMoney).toHaveBeenCalledWith("run-1");
     expect(alertButtons()).toEqual(["Add 3.24 USDT from OP Mainnet", "Keep the money instead"]);

@@ -75,6 +75,7 @@ export const ERROR_MESSAGES: Record<ErrorCode, [string, string]> = {
     "Omnibridge transfer not confirmed in time",
     "The bridge may still be processing. Retry to keep waiting, or use Resume from History.",
   ],
+  [ERROR_CODES.GAS_FUNDING_REQUIRED]: ["More gas needed", "Add native currency and retry."],
   [ERROR_CODES.GAS_TOPUP_TIMEOUT]: [
     "Gas delivery timed out",
     "The gas refuel may still be processing. Retry to check again.",
@@ -386,7 +387,8 @@ export function createTransactionError(
 
   const errName = (error as { name?: string } | null | undefined)?.name;
   const errReason = (error as { reason?: unknown } | null | undefined)?.reason;
-  if (errName === "QuoteDriftError" && errReason === "settler-changed") {
+  if (errName === "GasFundingRequired") code = ERROR_CODES.GAS_FUNDING_REQUIRED;
+  else if (errName === "QuoteDriftError" && errReason === "settler-changed") {
     // The plan names a Settler the registry no longer points at: retrying the
     // step pauses again until the user plans again.
     code = ERROR_CODES.PLAN_OUTDATED;
@@ -511,7 +513,12 @@ export function createTransactionError(
   return {
     code,
     title,
-    message,
+    message:
+      code === ERROR_CODES.GAS_FUNDING_REQUIRED
+        ? errMessage
+        : code === ERROR_CODES.GAS_TOPUP_TIMEOUT && errMessage.startsWith("GAS_TOPUP_TIMEOUT: Still short")
+          ? errMessage.slice("GAS_TOPUP_TIMEOUT: ".length)
+          : message,
     details: error,
     recoverable,
     timestamp: Date.now(),

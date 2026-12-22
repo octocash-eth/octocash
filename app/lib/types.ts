@@ -19,7 +19,7 @@ export type TransactionType =
   | "attestation" // Wait for bridge attestation(s)
   | "claim" // Claim bridged tokens
   | "transfer" // Simple transfer (same token, same chain)
-  | "gas-topup" // Send native token (Gas.zip, Delora fallback) to refuel destination chains
+  | "gas-topup" // Send native token (Gas.zip) to refuel destination chains
   | "gas-topup-wait" // Wait for refuel delivery on destination chains
   | "shield" // Deposit ERC20 into Railgun, credited to a private 0zk address
   | "gnosis-bridge" // Omnibridge relay between Gnosis and mainnet (either direction; USDC or a direct-route token)
@@ -149,6 +149,18 @@ export interface TransactionStep {
   deliveryBaseline?: string;
 
   // Gas top-up specific (only for gas-topup and gas-topup-wait steps)
+  /** Immutable approval and non-gas obligations for one deposit, absent on legacy runs. */
+  gasFunding?: {
+    maxDepositWei: string;
+    expectedWei: string;
+    requiredBalanceWei: string;
+    destinationGasUnits: string;
+    destinationNativeWei: string;
+    sourceGasUnits: string;
+    sourceNativeWei: string;
+    minimumApplied: boolean;
+    estimatedProviderCostUsd: number;
+  };
   gasTopUpDestinations?: { chainId: number; address: Address; amountWei: string }[];
 
   // Shield specific (only for shield steps): the recipient 0zk address
@@ -198,6 +210,7 @@ export interface SendAttempt {
     isFinalCall: boolean;
     maxFeePerGas?: bigint;
     maxPriorityFeePerGas?: bigint;
+    gasDepositWei?: bigint; // actual transferred value for this hash, after quote refresh
     item?: number; // which gas deposit it was, for a top-up (see depositOrder)
     nonce?: number; // in `earlier`; in `sent` only when the wallet used another one than the attempt's
     cancelled?: boolean; // the user cancelled it in the wallet, so it can't be mined anymore
@@ -281,6 +294,7 @@ export interface SmartStepExecution {
  * chain-verifiable fallback anchor for resume/reconcile.
  */
 export interface SendCallsBundleRecord {
+  gasDepositWei?: bigint; // actual transferred value of a gas funding bundle
   id: string;
   chainId: number;
   account: Address;
@@ -556,6 +570,7 @@ export const ERROR_CODES = {
   PAYMENT_UNCERTAIN: "PAYMENT_UNCERTAIN",
   ATTESTATION_TIMEOUT: "ATTESTATION_TIMEOUT",
   OMNIBRIDGE_TIMEOUT: "OMNIBRIDGE_TIMEOUT",
+  GAS_FUNDING_REQUIRED: "GAS_FUNDING_REQUIRED",
   GAS_TOPUP_TIMEOUT: "GAS_TOPUP_TIMEOUT",
   SAFE_NOT_DEPLOYED: "SAFE_NOT_DEPLOYED",
   SMART_ACCOUNT_NOT_DEPLOYED: "SMART_ACCOUNT_NOT_DEPLOYED",

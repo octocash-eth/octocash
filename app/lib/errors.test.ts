@@ -548,6 +548,11 @@ describe("RunNotSavedError", () => {
     });
   });
 });
+it("preserves the manual gas shortfall on timeout", () => {
+  expect(createTransactionError(new Error("GAS_TOPUP_TIMEOUT: Still short 0.00002 ETH")).message).toContain(
+    "0.00002 ETH",
+  );
+});
 
 describe("isSurelyNotSent", () => {
   const coded = (code: number, message = "no") => Object.assign(new Error(message), { code });

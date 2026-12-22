@@ -20,9 +20,9 @@ interface RefuelProgress {
 export function refuelStageMessage(refuels: RefuelProgress[]): string {
   const pending = refuels.filter((r) => !r.delivered);
   if (pending.length === 0) {
-    return refuels.length > 0 ? "Gas delivered ✓" : "Delivering gas…";
+    return refuels.length > 0 ? "Enough gas available" : "Waiting for enough gas…";
   }
-  return `Delivering gas to ${pending.map((r) => chainNameOf(r.toChainId)).join(" + ")}…`;
+  return `Waiting for enough gas on ${pending.map((r) => chainNameOf(r.toChainId)).join(" + ")}…`;
 }
 
 /** While nothing is sent, because the network can still undo an earlier transaction. */

@@ -133,7 +133,7 @@ const publicClient = {
     if (!chain.isOwnUse) throw new Error("no such block");
     return { transactions: [{ hash: h(99), from: WALLET, to: CO_SIGNER, input: "0x", nonce: chain.latestNonce - 1 }] };
   }),
-  getTransaction: vi.fn(async (): Promise<{ to?: Address; input?: Hex }> => ({})),
+  getTransaction: vi.fn(async (): Promise<{ from?: Address; to?: Address; input?: Hex; value?: bigint }> => ({})),
   getBalance: vi.fn(async () => 2n ** 128n),
   getBlockNumber: vi.fn(async () => BigInt(chain.safeNonces.length - 1)),
   getLogs: vi.fn(async () => {
@@ -188,6 +188,16 @@ const topUp = (destinations: number[], overrides: Partial<TransactionStep> = {})
   outputToken: makeToken(zeroAddress, 10n, 1),
   gasTopUpDestinations: destinations.map((chainId) => ({ chainId, address: WALLET, amountWei: "5" })),
   ...overrides,
+});
+const paidRecord = (hash: Hex) => ({
+  provider: "gaszip" as const,
+  fromChainId: 1,
+  toChainId: 10,
+  toAddress: WALLET,
+  txHash: hash,
+  baselineWei: "0",
+  minDeliveredWei: "5",
+  depositWei: "5",
 });
 const topUpWait = (): TransactionStep => ({
   id: "wait-1",
@@ -1765,7 +1775,9 @@ describe("smart-wallet steps", () => {
       walletSendCalls.mockResolvedValueOnce({ id: "id-2" });
       waitForCallsStatus.mockResolvedValueOnce(sentOk(h(2)));
 
-      const { final } = await run(start("executing", { "topup-1": bundle }));
+      const saved = start("executing", { "topup-1": bundle });
+      saved.metadata = { ...saved.metadata, gasRefuels: [paidRecord(h(1))] };
+      const { final } = await run(saved);
 
       expect(final.status).toBe("completed");
       expect(asked()).toEqual(["0x0089"]);
@@ -2623,7 +2635,9 @@ describe("an unknown payment is never taken for one that wasn't made", () => {
         { ...SENT, hash: h(2), item: 0 },
       ];
       const paused = await run(
-        makeRun([topUp([10, 137], { status: "executing", attempt: { nonce: 5, startedAt: 1, item: 0, sent } })]),
+        makeRun([topUp([10, 137], { status: "executing", attempt: { nonce: 5, startedAt: 1, item: 0, sent } })], {
+          metadata: { gasRefuels: [paidRecord(h(2))] },
+        }),
       );
 
       const { final } = await sendAgain(paused.final);
@@ -3161,4 +3175,112 @@ describe("a run that can't be saved doesn't send", () => {
       expect(proposalOf(final)).toEqual(earlier);
     });
   });
+});
+
+test.each([undefined, "-1", "0", "1.5", 1, "11"])(
+  "legacy paid leg with invalid deposit %s cannot increase approval",
+  async (amount) => {
+    sendTransaction.mockResolvedValueOnce(h(1)).mockRejectedValueOnce(rejection()).mockResolvedValueOnce(h(2));
+    const first = await run(makeRun([topUp([10, 137]), topUpWait()], { status: "ready" }));
+    const second = await run(retry(first.final));
+    const legacy = second.final;
+    for (const r of legacy.metadata?.gasRefuels ?? []) r.depositWei = amount as string;
+    vi.mocked(getNativeBalance).mockResolvedValue(0n);
+    const third = await sendAgain(legacy);
+    expect(third.final.plan[0].error?.code).toBe("GAS_FUNDING_REQUIRED");
+    expect(sendTransaction).toHaveBeenCalledTimes(2);
+  },
+);
+test("local confirmed send on reload remains paid while the balance is short", async () => {
+  const saved = topUp([1], {
+    status: "executing",
+    attempt: attempt(5, [h(1), true]),
+    gasFunding: {
+      maxDepositWei: "10",
+      expectedWei: "10",
+      requiredBalanceWei: "10",
+      destinationGasUnits: "5",
+      destinationNativeWei: "0",
+      sourceGasUnits: "0",
+      sourceNativeWei: "0",
+      estimatedProviderCostUsd: 0,
+      minimumApplied: false,
+    },
+  });
+  mine(h(1));
+  chain.latestNonce = 6;
+  vi.mocked(getPublicClient).mockReturnValue({ ...publicClient, getGasPrice: async () => 2n } as never);
+  vi.mocked(getNativeBalance).mockResolvedValue(10n);
+  const first = await run(makeRun([saved]));
+  expect(first.final.plan[0].error?.code).toBe("GAS_FUNDING_REQUIRED");
+  vi.mocked(getNativeBalance).mockResolvedValue(20n);
+  expect((await run(retry(first.final))).final.status).toBe("completed");
+  expect(sendTransaction).not.toHaveBeenCalled();
+});
+
+test("manual legacy funding checks the full requirement even when the balance exceeds the gap", async () => {
+  sendTransaction.mockResolvedValueOnce(h(1)).mockRejectedValueOnce(rejection());
+  const first = await run(makeRun([topUp([10, 137]), topUpWait()], { status: "ready" }));
+  const second = await run(retry(first.final));
+  const legacy = second.final;
+  for (const r of legacy.metadata?.gasRefuels ?? []) delete r.depositWei;
+  legacy.plan.push(
+    swap({
+      chainId: 137,
+      inputTokens: [makeToken(zeroAddress, 80n, 137)],
+      estimatedGas: { gasUnits: 10n, maxFeePerGas: 1n, gasCostWei: 10n, nativeSymbol: "POL" },
+    }),
+  );
+  vi.mocked(getPublicClient).mockReturnValue({ ...publicClient, getGasPrice: async () => 1n } as never);
+  vi.mocked(getNativeBalance).mockResolvedValue(90n);
+  const third = await sendAgain(legacy);
+  expect(third.final.plan[0].error?.code).toBe("GAS_FUNDING_REQUIRED");
+  expect(sendTransaction).toHaveBeenCalledTimes(2);
+});
+test("a paid deposit whose hash the wallet never gave: its cost is read from the chain, and the rest is still sent", async () => {
+  sendTransaction.mockResolvedValueOnce(h(1)).mockRejectedValueOnce(rejection()).mockResolvedValueOnce(h(2));
+  const first = await run(makeRun([topUp([10, 137]), topUpWait()], { status: "ready" }));
+  const { final: unpriced } = await run(retry(first.final));
+  const depositWei = BigInt(unpriced.metadata?.gasRefuels?.[0]?.depositWei as string);
+  for (const refuel of unpriced.metadata?.gasRefuels ?? []) delete refuel.depositWei;
+  publicClient.getTransaction.mockImplementation(async () => ({
+    from: first.final.plan[0].inputTokens[0].walletAddress,
+    to: TARGET,
+    input: "0x",
+    value: depositWei,
+  }));
+
+  const { final } = await sendAgain(unpriced);
+
+  expect(final.status).toBe("completed");
+  expect(sendTransaction).toHaveBeenCalledTimes(3);
+});
+test("a reduced local deposit keeps its actual amount after a reload", async () => {
+  const ready = topUp([1], {
+    gasFunding: {
+      maxDepositWei: "10",
+      expectedWei: "10",
+      requiredBalanceWei: "10",
+      destinationGasUnits: "5",
+      destinationNativeWei: "0",
+      sourceGasUnits: "0",
+      sourceNativeWei: "0",
+      estimatedProviderCostUsd: 0,
+      minimumApplied: false,
+    },
+    gasTopUpDestinations: [{ chainId: 1, address: TARGET, amountWei: "10" }],
+  });
+  vi.mocked(getPublicClient).mockReturnValue({ ...publicClient, getGasPrice: async () => 1n } as never);
+  vi.mocked(getNativeBalance).mockImplementation(async (_chain, a) => (a === TARGET ? 3n : 10n ** 18n));
+  sendTransaction.mockResolvedValueOnce(h(1));
+  vi.mocked(waitForTransactionReceipt).mockRejectedValueOnce(new Error("Timed out while waiting"));
+  const first = await run(makeRun([ready], { status: "ready" }));
+  expect(sendTransaction).toHaveBeenCalledWith(expect.objectContaining({ value: 7n }));
+  mine(h(1));
+  chain.latestNonce = 6;
+  vi.mocked(getNativeBalance).mockResolvedValue(10n);
+  const { final } = await run(retry(first.final));
+  expect(final.results[ready.id].actualOutput?.amount).toBe(7n);
+  expect(final.plan[0].gasFunding?.maxDepositWei).toBe("10");
+  expect(sendTransaction).toHaveBeenCalledOnce();
 });

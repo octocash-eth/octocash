@@ -38,8 +38,27 @@ const isDestination: Check = (value) =>
   optional(isText)(value.railgunAddress);
 const isToken: Check = (value) => isObject(value) && isDestination(value) && isBigint(value.amount);
 
+// Invalid paid amounts are handled as unknown by the executor. Keep the
+// record and its hashes so recovery can still rule out a second transfer.
+const isDelivery: Check = (value) =>
+  isObject(value) &&
+  optional(isText)(value.stepId) &&
+  optional((wei) => typeof wei === "string" && /^[1-9]\d{0,77}$/.test(wei))(value.requiredBalanceWei);
 const isAttempt: Check = (value) =>
   isObject(value) && listOf(isObject)(value.sent) && optional(listOf(isObject))(value.earlier);
+const isFunding: Check = (value) =>
+  isObject(value) &&
+  [
+    "maxDepositWei",
+    "expectedWei",
+    "requiredBalanceWei",
+    "destinationGasUnits",
+    "destinationNativeWei",
+    "sourceGasUnits",
+    "sourceNativeWei",
+  ].every((key) => typeof value[key] === "string" && /^\d{1,78}$/.test(value[key])) &&
+  typeof value.minimumApplied === "boolean" &&
+  Number.isFinite(value.estimatedProviderCostUsd);
 const areTries: Check = optional(listOf((each) => isObject(each) && listOf(isText)(each.hashes)));
 const isStep: Check = (value) =>
   isObject(value) &&
@@ -54,6 +73,7 @@ const isStep: Check = (value) =>
   optional(isBigint)(value.uncutOutput) &&
   optional(isText)(value.transactionHash) &&
   optional(isAttempt)(value.attempt) &&
+  optional(isFunding)(value.gasFunding) &&
   areTries(value.earlierTries) &&
   optional(listOf(isObject))(value.gasTopUpDestinations);
 const isResult: Check = (value) =>
@@ -103,6 +123,7 @@ export function checkedRecord(saved: ConsolidationState): ConsolidationState {
     state.plan.every(({ id }: TransactionStep) => optional(isResult)(state.results[id])),
     "the result of a step",
   );
+  need(optional(listOf(isDelivery))(state.metadata?.gasRefuels), "gas delivery");
   need(optional(isPayment)(state.payment), "the payment");
   return state;
 }

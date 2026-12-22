@@ -1,5 +1,5 @@
 import { ChevronLeft, Loader2 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { useAccount } from "wagmi";
 import { homeOf, usedText, useOtherRun } from "~/components/run/run-layout";
@@ -8,8 +8,11 @@ import { type PaymentActions, paymentText } from "~/components/run/run-payment";
 import { RunPaused, RunProgress } from "~/components/run/run-progress";
 import { RunResult, resultTitle } from "~/components/run/run-result";
 import { RunReview } from "~/components/run/run-review";
+import { GasDepositDetails } from "~/components/run/run-steps";
 import { RunSafeBar } from "~/components/run/safe-bar";
 import { SiteHeader } from "~/components/site";
+import { Button } from "~/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "~/components/ui/dialog";
 import { useFormatFiat } from "~/context/currency-provider";
 import { type RunView, useRun, useRunActions } from "~/context/run-provider";
 import { ownDestination } from "~/context/tab-runs";
@@ -23,7 +26,7 @@ import { snapshotPrices } from "~/lib/run-record";
 import { runScope } from "~/lib/run-scope";
 import { currentPhase, runTotals } from "~/lib/run-totals";
 import { isOver, type SafeWait, safeRequestOf, waitTitle } from "~/lib/safe-wait";
-import type { ConsolidationState } from "~/lib/types";
+import type { ConsolidationState, TransactionStep } from "~/lib/types";
 import { generateMeta } from "~/utils/meta";
 
 export function meta() {
@@ -143,8 +146,30 @@ function Run({ id, view, state, wait }: RunProps) {
   const home = homeOf(state);
   const { phase } = view;
   const isPayment = state?.payment !== undefined;
+  const [deposits, setDeposits] = useState<TransactionStep[]>([]);
+  const pending = useRef<((approved: boolean) => void) | null>(null);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      pending.current?.(false);
+      pending.current = null;
+    };
+  }, []);
+  const reviewDeposits = (steps: TransactionStep[]) =>
+    new Promise<boolean>((resolve) => {
+      if (!mounted.current || pending.current) return resolve(false);
+      pending.current = resolve;
+      setDeposits(steps);
+    });
+  const answer = (approved: boolean) => {
+    pending.current?.(approved);
+    pending.current = null;
+    setDeposits([]);
+  };
   const payment: PaymentActions = {
-    addTopUp: (source) => void actions.addTopUp(id, source),
+    addTopUp: (source) => void actions.addTopUp(id, source, reviewDeposits),
     keepMoney: () => void actions.keepMoney(id),
     sendAgain: () => void actions.sendPaymentAgain(id),
     confirmPaid: (hash) => actions.confirmPaid(id, hash),
@@ -187,6 +212,28 @@ function Run({ id, view, state, wait }: RunProps) {
         {title}
       </h1>
       {content}
+      <Dialog
+        open={deposits.length > 0}
+        onOpenChange={(open) => {
+          if (!open) answer(false);
+        }}
+      >
+        <DialogContent className="max-h-[85vh] overflow-y-auto">
+          <DialogTitle>Review additional gas</DialogTitle>
+          <DialogDescription>
+            Adding funds to this payment requires new gas deposits. Your previous limits stay the same.
+          </DialogDescription>
+          {deposits.map((step) => (
+            <GasDepositDetails key={step.id} step={step} />
+          ))}
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => answer(false)}>
+              Cancel
+            </Button>
+            <Button onClick={() => answer(true)}>Approve and continue</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 

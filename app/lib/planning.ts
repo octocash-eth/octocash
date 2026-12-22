@@ -11,9 +11,8 @@ import {
   controlledOn,
   deployedOn,
   EIP7702_DELEGATION_PREFIX,
-  executorFor,
   isSafeAccount,
-  stepGasPayer,
+  SMART_EXEC_BASE_GAS,
 } from "./accounts";
 import { deloraPriceKey, fetchDeloraPrices } from "./api/delora";
 import { getBridgeFee } from "./cctp";
@@ -37,7 +36,8 @@ import {
   type SimOp,
   simulateRouteSteps,
 } from "./gas-estimation";
-import { flooredDeloraTarget, getGasRefuelQuote } from "./gas-refuel";
+import { planGasFunding } from "./gas-funding";
+import { gapKey, gasRequirements, plannedResults } from "./gas-requirements";
 import { getOmnibridgeMinPerTx, type OmnibridgeTokenPair, resolveOmnibridgeTokenPair } from "./omnibridge";
 import { gatheredAmount, PaymentShortfallError } from "./payment";
 import type { OnPlanningProgress } from "./planning-progress";
@@ -57,7 +57,7 @@ import {
   type TokenRace,
 } from "./swap-race";
 import { groupTokensByChainAndWallet } from "./tokens";
-import type { DestinationToken, RouteEnding, RouteStepData, StepResult, TokenAmount, TransactionStep } from "./types";
+import type { DestinationToken, RouteEnding, RouteStepData, TokenAmount, TransactionStep } from "./types";
 import { isUnroutableTokenError } from "./unroutable";
 
 const SUPPORTED_CHAINS = Object.keys(chains).map(Number);
@@ -65,7 +65,7 @@ const SUPPORTED_CHAINS = Object.keys(chains).map(Number);
 /**
  * Per-(chain, wallet) deficit of native gas. Collected during planning instead of
  * throwing, so a `gas-topup` step can be prepended to refuel the wallet from
- * another source (Gas.zip/Delora refuel or same-chain native transfer).
+ * another source (Gas.zip refuel or same-chain native transfer).
  */
 type GasGap = { chainId: number; walletAddress: Address; deficitWei: bigint };
 type GasGaps = Map<string, GasGap>;
@@ -77,21 +77,20 @@ type GasGaps = Map<string, GasGap>;
  */
 type NativeBalances = Map<string, bigint>;
 
-function gapKey(chainId: number, walletAddress: Address): string {
-  return `${chainId}:${getAddress(walletAddress)}`;
-}
-
 /** Native coin a wallet already holds for something else, such as a paused payment, which a plan must not touch. */
 export type HeldNative = { chainId: number; walletAddress: Address; wei: bigint };
 
 /** The balance cache, with what is held taken off: planning sees only the rest. */
-async function balancesWithout(held: readonly HeldNative[] | undefined): Promise<NativeBalances> {
+async function balancesWithout(held: readonly HeldNative[] | undefined) {
+  const uncovered = new Map<string, bigint>();
   const balances: NativeBalances = new Map();
   for (const { chainId, walletAddress, wei } of held ?? []) {
     const balance = await getCachedNativeBalance(balances, chainId, walletAddress);
-    balances.set(gapKey(chainId, walletAddress), balance > wei ? balance - wei : 0n);
+    const key = gapKey(chainId, walletAddress);
+    if (balance < wei) uncovered.set(key, (uncovered.get(key) ?? 0n) + wei - balance);
+    balances.set(key, balance > wei ? balance - wei : 0n);
   }
-  return balances;
+  return { balances, uncovered };
 }
 
 /** What a top-up source may not spend: its own needs, plus what it holds for something else. */
@@ -134,13 +133,6 @@ async function getCachedNativeBalance(balances: NativeBalances, chainId: number,
   return balance;
 }
 
-/** Each step's planned output as if it had succeeded, for {@link gatheredAmount} while planning. */
-function plannedResults(steps: TransactionStep[]): Record<string, StepResult> {
-  return Object.fromEntries(
-    steps.map((s) => [s.id, { stepId: s.id, status: "success", chainId: s.chainId, actualOutput: s.outputToken }]),
-  );
-}
-
 /**
  * Computes the final gas gaps from the drafted plan's *measured* per-step
  * estimates, superseding the budget-based deficits sketched while drafting.
@@ -152,67 +144,25 @@ function plannedResults(steps: TransactionStep[]): Record<string, StepResult> {
  * balance covers that is not a gap, even if the budget math said otherwise;
  * a wallet whose measured cost exceeds the budget gets the bigger top-up it
  * actually needs. Must run after {@link attachGasEstimates} and before
- * {@link createGasTopUpSteps}.
+ * {@link planGasFunding}.
  */
 async function reconcileGasGaps(
   steps: TransactionStep[],
   balances: NativeBalances,
+  uncovered: Map<string, bigint>,
   log: (...args: unknown[]) => void,
   accounts?: AccountsMap,
-): Promise<{ gaps: GasGaps; requirements: Map<string, bigint>; gasOnly: Map<string, bigint> }> {
+): Promise<{
+  gaps: GasGaps;
+  units: Map<string, bigint>;
+  requirements: Map<string, bigint>;
+  gasOnly: Map<string, bigint>;
+}> {
   const gaps: GasGaps = new Map();
-  // Gas is charged to whoever SIGNS the step: the wallet itself for EOAs, the
-  // owner EOA for Safe steps (execTransaction's msg.sender pays). Native
-  // *value* always comes from the step wallet's own balance, so for Safe
-  // steps the two are tracked under different keys.
-  const groups = new Map<string, { chainId: number; wallet: Address; gasWei: bigint; nativeSpendWei: bigint }>();
-
-  const groupFor = (chainId: number, wallet: Address) => {
-    const key = gapKey(chainId, wallet);
-    let group = groups.get(key);
-    if (!group) {
-      group = { chainId, wallet: getAddress(wallet) as Address, gasWei: 0n, nativeSpendWei: 0n };
-      groups.set(key, group);
-    }
-    return group;
-  };
-
-  for (const step of steps) {
-    if (
-      step.type === "attestation" ||
-      step.type === "gas-topup" ||
-      step.type === "gas-topup-wait" ||
-      step.type === "gnosis-wait"
-    )
-      continue;
-    const wallet = step.inputTokens[0]?.walletAddress;
-    if (!wallet) continue;
-    const gasPayer = stepGasPayer(step, accounts);
-    groupFor(step.chainId, gasPayer).gasWei += step.estimatedGas?.gasCostWei ?? 0n;
-    if (step.exactAmount !== undefined) {
-      // A payment spends its exact amount, not its inputs: what arrives in the plan pays first, the wallet's own
-      // balance only the rest.
-      if (isAddressEqual(step.outputToken.token, zeroAddress)) {
-        const inPlace = step.inputTokens.reduce((sum, t) => (t.provenance === undefined ? sum + t.amount : sum), 0n);
-        const arriving = gatheredAmount(step, plannedResults(steps), steps) - inPlace;
-        if (step.exactAmount > arriving) groupFor(step.chainId, wallet).nativeSpendWei += step.exactAmount - arriving;
-      }
-      continue;
-    }
-    for (const input of step.inputTokens) {
-      if (
-        isAddressEqual(input.token, zeroAddress) &&
-        input.provenance === undefined &&
-        isAddressEqual(input.walletAddress, wallet)
-      ) {
-        groupFor(step.chainId, wallet).nativeSpendWei += input.amount;
-      }
-    }
-  }
-
+  const { groups, units } = gasRequirements(steps, accounts);
   for (const group of groups.values()) {
     const balance = await getCachedNativeBalance(balances, group.chainId, group.wallet);
-    const required = group.gasWei + group.nativeSpendWei;
+    const required = group.gasWei + group.nativeSpendWei + (uncovered.get(gapKey(group.chainId, group.wallet)) ?? 0n);
     if (balance >= required) continue;
 
     if (isSafeAccount(accounts, group.wallet)) {
@@ -240,7 +190,7 @@ async function reconcileGasGaps(
     requirements.set(key, group.gasWei + group.nativeSpendWei);
     gasOnly.set(key, group.gasWei);
   }
-  return { gaps, requirements, gasOnly };
+  return { gaps, requirements, gasOnly, units };
 }
 
 /**
@@ -2660,301 +2610,6 @@ function createShieldStep(
   return { steps, tokens: [shieldOutput] };
 }
 
-/**
- * Builds gas-topup (and optional gas-topup-wait) steps that refuel wallets which
- * couldn't cover their own gas during pipeline construction.
- *
- * Funding source preference:
- *   1. Destination wallet on the destination chain (if it has enough native beyond its own needs). Left out when it
- *      isn't connected: it can't sign.
- *   2. Otherwise the richest source across ALL supported chains × executor wallets.
- *   A candidate only spends what `firm` leaves over: its gas in a consolidation (native it moves is shrunk by the
- *   executor at run time), all it needs on that chain in a payment plan (reconcileGasGaps' requirements).
- *
- * Per gap, we get a refuel quote (Gas.zip, Delora fallback) sized to deliver exactly
- * the deficit (cross-chain),
- * or schedule a same-chain native transfer (when source and gap share a chain).
- *
- * @returns Empty array when there are no gaps; one or two steps otherwise.
- */
-async function createGasTopUpSteps(
-  gaps: GasGaps,
-  firm: Map<string, bigint>,
-  intermediateWallet: Address | undefined,
-  destinationToken: DestinationToken,
-  executorAddresses: Set<Address>,
-  log: (...args: unknown[]) => void,
-  accounts?: AccountsMap,
-): Promise<TransactionStep[]> {
-  if (gaps.size === 0) return [];
-
-  const gapEntries = [...gaps.values()];
-
-  // Try a sequence of source candidates in priority order. For each candidate we
-  // get the actual refuel quotes (they include provider fees and cross-token rates)
-  // and accept the candidate only if its usable balance covers the total deposit.
-  const destChainId = destinationToken.chainId;
-  const destChain = chains[destChainId as keyof typeof chains];
-  const candidates: { chainId: number; address: Address; balance: bigint; label: string }[] = [];
-
-  // A Safe can't fund top-ups: the gas-topup step sends native via a plain
-  // EOA transaction, and routing it through an N-of-M round isn't worth it.
-  if (destChain && intermediateWallet && !isSafeAccount(accounts, intermediateWallet)) {
-    const destBalance = await getNativeBalance(
-      destChain,
-      intermediateWallet,
-      transports?.[destChainId as keyof typeof transports],
-    );
-    candidates.push({
-      chainId: destChainId,
-      address: getAddress(intermediateWallet) as Address,
-      balance: destBalance,
-      label: `destination wallet ${intermediateWallet} on ${destChain.name}`,
-    });
-  }
-
-  // Build the full fallback candidate set from on-chain native balances. We
-  // sort non-L1 pairs by USD value of the native balance — comparing raw wei
-  // across chains is wrong because natives have wildly different prices and
-  // decimals: e.g. 5 POL (5e18 wei ≈ $1) would otherwise outrank 0.5 ETH
-  // (5e17 wei ≈ $1500). Mainnet pairs sort to the bottom regardless, because
-  // bridging gas *out of* L1 is expensive. When Delora has no price for a chain
-  // (or the fetch fails), that pair gets `usd = 0` and tie-breaks by raw
-  // balance, matching the previous behavior so the sort never makes things
-  // worse.
-  const executorPairs = [...executorAddresses].flatMap((addr) =>
-    SUPPORTED_CHAINS.map((c) => [c, addr] as [number, Address]),
-  );
-  const fallbackBalances = (
-    await Promise.all(
-      executorPairs.map(async ([chainId, address]) => {
-        const chain = chains[chainId as keyof typeof chains];
-        if (!chain) return null;
-        const balance = await getNativeBalance(chain, address, transports?.[chainId as keyof typeof transports]);
-        return balance > 0n ? { chainId, address: getAddress(address) as Address, balance, chain } : null;
-      }),
-    )
-  ).filter(<T>(x: T | null): x is T => x !== null);
-
-  const uniqueChains = [...new Set(fallbackBalances.map((b) => b.chainId))];
-  const priceMap = await fetchDeloraPrices(uniqueChains.map((chainId) => ({ chainId, token: zeroAddress })));
-
-  const sortedFallbacks = fallbackBalances
-    .map((b) => {
-      const priceUsd = priceMap.get(deloraPriceKey(b.chainId, zeroAddress)) ?? 0;
-      const usd = priceUsd * Number(formatUnits(b.balance, b.chain.nativeCurrency.decimals));
-      return { ...b, usd, isMainnet: b.chainId === mainnet.id };
-    })
-    .sort((a, b) => {
-      if (a.isMainnet !== b.isMainnet) return a.isMainnet ? 1 : -1;
-      if (a.usd !== b.usd) return b.usd - a.usd;
-      return a.balance > b.balance ? -1 : a.balance < b.balance ? 1 : 0;
-    });
-
-  for (const fallback of sortedFallbacks) {
-    const isDup = candidates.some((c) => c.chainId === fallback.chainId && isAddressEqual(c.address, fallback.address));
-    if (isDup) continue;
-    candidates.push({
-      chainId: fallback.chainId,
-      address: fallback.address,
-      balance: fallback.balance,
-      label: `richest source ${fallback.address} on ${fallback.chain.name}`,
-    });
-  }
-
-  if (candidates.length === 0) {
-    throw new Error("PlanningError: No wallet with native balance found to fund gas top-up");
-  }
-
-  let resolved: {
-    source: { chainId: number; address: Address; balance: bigint };
-    sourceChain: (typeof chains)[keyof typeof chains];
-    destinations: { chainId: number; address: Address; amountWei: string; depositRequired: bigint }[];
-    totalDeposit: bigint;
-  } | null = null;
-  let lastError: Error | null = null;
-
-  for (const candidate of candidates) {
-    const sourceChain = chains[candidate.chainId as keyof typeof chains];
-    if (!sourceChain) continue;
-
-    // Only what the candidate doesn't need itself on that chain (see `firm`).
-    const sourceOwnNeed = firm.get(gapKey(candidate.chainId, candidate.address)) ?? 0n;
-    const sourceUsableBalance = candidate.balance > sourceOwnNeed ? candidate.balance - sourceOwnNeed : 0n;
-
-    // Cheap lower bound BEFORE any quotes: a cross-chain refuel is never
-    // quoted below the destination chain's Delora floor, and the deposit
-    // always exceeds the delivered amount. When source and destination share
-    // a native currency that floor is directly comparable to the candidate's
-    // balance, so a dust candidate is skipped without spending two quote
-    // requests per gap to learn what the floor already told us. Pairs with
-    // different natives (e.g. POL→ETH) aren't comparable and still quote.
-    const sourceSymbol = sourceChain.nativeCurrency.symbol;
-    let comparableDepositFloor = 0n;
-    for (const gap of gapEntries) {
-      if (gap.chainId === candidate.chainId) {
-        if (!isAddressEqual(gap.walletAddress, candidate.address)) comparableDepositFloor += gap.deficitWei;
-        continue;
-      }
-      const gapChain = chains[gap.chainId as keyof typeof chains];
-      if (gapChain && gapChain.nativeCurrency.symbol === sourceSymbol) {
-        comparableDepositFloor += flooredDeloraTarget(gap.chainId, gap.deficitWei);
-      }
-    }
-    if (sourceUsableBalance < comparableDepositFloor) {
-      log(
-        `🔍 [DEBUG] Gas top-up: ${candidate.label} can't reach the refuel floor (${comparableDepositFloor.toString()} wei), skipping without quoting`,
-      );
-      lastError = new Error(
-        `PlanningError: Insufficient funds for gas top-up. Wallet ${candidate.address} on ${sourceChain.name} cannot cover the minimum refuel amount.`,
-      );
-      continue;
-    }
-
-    const destinations: { chainId: number; address: Address; amountWei: string; depositRequired: bigint }[] = [];
-
-    let candidateError: Error | null = null;
-    for (const gap of gapEntries) {
-      if (gap.chainId === candidate.chainId && isAddressEqual(gap.walletAddress, candidate.address)) {
-        continue;
-      }
-
-      if (gap.chainId === candidate.chainId) {
-        destinations.push({
-          chainId: gap.chainId,
-          address: gap.walletAddress,
-          amountWei: gap.deficitWei.toString(),
-          depositRequired: gap.deficitWei,
-        });
-        continue;
-      }
-
-      try {
-        const quote = await getGasRefuelQuote(
-          candidate.chainId,
-          gap.chainId,
-          gap.deficitWei,
-          candidate.address,
-          gap.walletAddress,
-        );
-        destinations.push({
-          chainId: gap.chainId,
-          address: gap.walletAddress,
-          amountWei: gap.deficitWei.toString(),
-          depositRequired: quote.depositWei,
-        });
-      } catch (error) {
-        const gapChain = chains[gap.chainId as keyof typeof chains];
-        const chainName = gapChain ? (gapChain as { name: string }).name : String(gap.chainId);
-        candidateError = new Error(
-          `PlanningError: You don't have enough gas on ${chainName} and no gas refuel route (Gas.zip or Delora) is available right now. Please try again later or manually top up gas on that network. (${error instanceof Error ? error.message : String(error)})`,
-        );
-        break;
-      }
-    }
-
-    if (candidateError) {
-      lastError = candidateError;
-      continue;
-    }
-
-    if (destinations.length === 0) {
-      // All gaps were for the candidate itself. The candidate can't fund its own
-      // deficit (the gap exists precisely because it lacks the funds), so try the
-      // next candidate.
-      log(`🔍 [DEBUG] Gas top-up: ${candidate.label} can only fund itself, trying next candidate`);
-      continue;
-    }
-
-    const totalDeposit = destinations.reduce((sum, d) => sum + d.depositRequired, 0n);
-
-    if (sourceUsableBalance < totalDeposit) {
-      const symbol = sourceChain.nativeCurrency.symbol;
-      const decimals = sourceChain.nativeCurrency.decimals;
-      const balanceFormatted = formatUnits(sourceUsableBalance, decimals);
-      const neededFormatted = formatUnits(totalDeposit, decimals);
-      lastError = new Error(
-        `PlanningError: Insufficient funds for gas top-up. Wallet ${candidate.address} on ${sourceChain.name} has ${balanceFormatted} ${symbol} available but needs ${neededFormatted} ${symbol}.`,
-      );
-      log(`🔍 [DEBUG] Gas top-up: ${candidate.label} can't cover total deposit, trying next candidate`);
-      continue;
-    }
-
-    log(`🔍 [DEBUG] Gas top-up: funding from ${candidate.label}`);
-    resolved = {
-      source: { chainId: candidate.chainId, address: candidate.address, balance: candidate.balance },
-      sourceChain,
-      destinations,
-      totalDeposit,
-    };
-    break;
-  }
-
-  if (!resolved) {
-    throw lastError ?? new Error("PlanningError: No funding source available for gas top-up");
-  }
-
-  const { source, sourceChain, destinations, totalDeposit } = resolved;
-
-  const gasTopUpStepId = "step-gas-topup";
-  const gasTopUpWaitStepId = "step-gas-topup-wait";
-
-  const inputToken: TokenAmount = {
-    token: zeroAddress,
-    amount: totalDeposit,
-    chainId: source.chainId,
-    walletAddress: source.address,
-    symbol: sourceChain.nativeCurrency.symbol,
-    decimals: sourceChain.nativeCurrency.decimals,
-  };
-
-  const outputToken: TokenAmount = {
-    ...inputToken,
-    provenance: gasTopUpStepId,
-  };
-
-  const gasTopUpDestinations = destinations.map((d) => ({
-    chainId: d.chainId,
-    address: d.address,
-    amountWei: d.amountWei,
-  }));
-
-  const gasTopUpStep: TransactionStep = {
-    id: gasTopUpStepId,
-    type: "gas-topup",
-    status: "pending",
-    chainId: source.chainId,
-    inputTokens: [inputToken],
-    outputToken,
-    gasTopUpDestinations,
-  };
-
-  const hasCrossChain = destinations.some((d) => d.chainId !== source.chainId);
-
-  if (!hasCrossChain) {
-    log(
-      `🔍 [DEBUG] Gas top-up: created 1 step (same-chain only) for ${destinations.length} destinations, total deposit: ${totalDeposit.toString()} wei`,
-    );
-    return [gasTopUpStep];
-  }
-
-  const gasTopUpWaitStep: TransactionStep = {
-    id: gasTopUpWaitStepId,
-    type: "gas-topup-wait",
-    status: "pending",
-    chainId: source.chainId,
-    inputTokens: [outputToken],
-    outputToken: { ...outputToken, provenance: gasTopUpWaitStepId },
-    gasTopUpDestinations,
-  };
-
-  log(
-    `🔍 [DEBUG] Gas top-up: created steps for ${destinations.length} destinations, total deposit: ${totalDeposit.toString()} wei`,
-  );
-
-  return [gasTopUpStep, gasTopUpWaitStep];
-}
-
 /** Step types whose calls the step wallet itself signs (Safe path candidates). */
 const SAFE_EXECUTABLE_TYPES = new Set<TransactionStep["type"]>([
   "swap",
@@ -2973,13 +2628,6 @@ const SAFE_EXECUTABLE_TYPES = new Set<TransactionStep["type"]>([
  */
 const SAFE_EXEC_BASE_GAS = 45_000n;
 const SAFE_EXEC_PER_SIGNATURE_GAS = 8_000n;
-
-/**
- * ERC-4337 wrapper overhead (EntryPoint handleOps + account signature
- * verification) on top of the measured inner-call gas, once per bundle.
- * Conservative; the wallet re-estimates at send time.
- */
-const SMART_EXEC_BASE_GAS = 100_000n;
 
 /**
  * Tags steps whose input wallet is a Safe or an ERC-4337 smart wallet with
@@ -3191,7 +2839,7 @@ async function planTransferOnly(
   const transferOp: OperationType = destIsNative ? "transfer-native" : "transfer-erc20";
   onProgress?.("gas-data");
   const gasCtx = await buildGasContext([destChainId]);
-  const balances = await balancesWithout(held);
+  const { balances, uncovered } = await balancesWithout(held);
   const steps: TransactionStep[] = [];
 
   // One transfer step per source row (mirrors createSwapsAndTransfers). Group
@@ -3266,7 +2914,7 @@ async function planTransferOnly(
   onProgress?.("gas-estimation");
   await attachGasEstimates(steps, gasCtx);
   addExecutionGasOverhead(steps);
-  let { gaps, requirements, gasOnly } = await reconcileGasGaps(steps, balances, log, accounts);
+  let { gaps, requirements, gasOnly, units } = await reconcileGasGaps(steps, balances, uncovered, log, accounts);
 
   // Same preference as planConsolidation: a funded connected EOA submits the
   // Safe's execTransaction before any refuel is considered.
@@ -3274,32 +2922,22 @@ async function planTransferOnly(
     gaps.size > 0 &&
     (await assignSafeExecutors(steps, gaps, requirements, connectedWallets, accounts, balances, log))
   ) {
-    ({ gaps, requirements, gasOnly } = await reconcileGasGaps(steps, balances, log, accounts));
+    ({ gaps, requirements, gasOnly, units } = await reconcileGasGaps(steps, balances, uncovered, log, accounts));
   }
 
   let finalSteps = steps;
   if (gaps.size > 0) {
     onProgress?.("gas-topups");
-    const executorAddresses = new Set<Address>();
-    // The receiver can be anyone. It only pays for gas when it, or the owner of a Safe, is connected.
-    const destinationExecutor = executorFor(accounts, destinationToken.walletAddress);
-    const canDestinationPay = connectedWallets.some((wallet) => isAddressEqual(wallet, destinationExecutor));
-    if (canDestinationPay) executorAddresses.add(getAddress(destinationExecutor) as Address);
-    for (const step of steps) {
-      if (step.inputTokens[0]?.walletAddress) {
-        executorAddresses.add(getAddress(stepGasPayer(step, accounts)) as Address);
-      }
-    }
-    const gasTopUpSteps = await createGasTopUpSteps(
+    const gasTopUpSteps = await planGasFunding({
       gaps,
-      withHeld(gasOnly, held),
-      canDestinationPay ? destinationToken.walletAddress : undefined,
-      destinationToken,
-      executorAddresses,
-      log,
+      units,
+      gasOnly,
+      requirements: withHeld(requirements, held),
+      firm: withHeld(gasOnly, held),
+      connectedWallets,
+      gasCtx,
       accounts,
-    );
-    await attachGasEstimates(gasTopUpSteps, gasCtx);
+    });
     finalSteps = [...gasTopUpSteps, ...steps];
   }
 
@@ -3500,7 +3138,7 @@ export async function planConsolidation(
 
   // Native balances observed while drafting (reused by reconcileGasGaps) and
   // planning-side simulation artifacts (Delora quote calldata per swap step).
-  const balances = await balancesWithout(held);
+  const { balances, uncovered } = await balancesWithout(held);
   const artifacts = emptyPlanArtifacts();
 
   // Find a suitable intermediate wallet using gas estimation
@@ -3739,7 +3377,7 @@ export async function planConsolidation(
     }
   }
 
-  let { gaps, requirements, gasOnly } = await reconcileGasGaps(steps, balances, log, accounts);
+  let { gaps, requirements, gasOnly, units } = await reconcileGasGaps(steps, balances, uncovered, log, accounts);
 
   // A Safe gas payer with a gap first tries a separate executor: another
   // connected EOA that already has gas submits execTransaction instead of
@@ -3750,35 +3388,22 @@ export async function planConsolidation(
     gaps.size > 0 &&
     (await assignSafeExecutors(steps, gaps, requirements, connectedWallets, accounts, balances, log))
   ) {
-    ({ gaps, requirements, gasOnly } = await reconcileGasGaps(steps, balances, log, accounts));
+    ({ gaps, requirements, gasOnly, units } = await reconcileGasGaps(steps, balances, uncovered, log, accounts));
   }
 
-  // If any (chain, gas payer) can't cover its own gas, prepend a gas-topup
-  // step funded preferentially from the destination wallet, falling back to
-  // the richest executor balance across all supported chains. Safe steps'
-  // gas payer is a real EOA (owner or stamped executor, same address
-  // everywhere), so top-ups never target or draw from a Safe.
-  const executorAddresses = new Set<Address>();
-  executorAddresses.add(getAddress(executorFor(accounts, intermediateWallet)) as Address);
-  for (const step of steps) {
-    if (step.inputTokens[0]?.walletAddress) {
-      executorAddresses.add(getAddress(stepGasPayer(step, accounts)) as Address);
-    }
-  }
-  if (gaps.size > 0) onProgress?.("gas-topups");
-  const gasTopUpSteps = await createGasTopUpSteps(
-    gaps,
-    // A payment plan never funds top-ups from coin it moves: any of it may be what reaches the payment.
-    withHeld(payment ? requirements : gasOnly, held),
-    intermediateWallet,
-    destinationToken,
-    executorAddresses,
-    log,
-    accounts,
-  );
-  if (gasTopUpSteps.length > 0) {
-    await attachGasEstimates(gasTopUpSteps, gasCtx, artifacts);
-    steps = [...gasTopUpSteps, ...steps];
+  if (gaps.size > 0) {
+    onProgress?.("gas-topups");
+    const funding = await planGasFunding({
+      gaps,
+      units,
+      gasOnly,
+      requirements: withHeld(requirements, held),
+      firm: withHeld(payment ? requirements : gasOnly, held),
+      connectedWallets,
+      gasCtx,
+      accounts,
+    });
+    steps = [...funding, ...steps];
   }
 
   assertAccountChainConsistency(steps, accounts);

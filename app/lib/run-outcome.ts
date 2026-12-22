@@ -415,6 +415,10 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
     const shown = { ...step, inputTokens: shownInputs as TransactionStep["inputTokens"] };
 
     const actual = state.results[step.id]?.actualOutput?.amount;
+    if (isDone && step.type === "gas-topup" && actual !== undefined) {
+      shown.inputTokens = [{ ...step.inputTokens[0], amount: actual }];
+      if (actual === 0n) common.paysGas = false;
+    }
     let output: bigint | undefined;
     if (!isCut) output = actual ?? step.outputToken.amount;
     // The executor falls back on the planned amount when it can't read the real one, and that was for all inputs.
@@ -680,7 +684,9 @@ export function moneyPlace(state: ConsolidationState): MoneyPlace | null {
     if (first.inputTokens.length === 0) return unnotedPlace(state, first);
     const isGas = first.type === "gas-topup-wait";
     const from = state.plan.filter((other) =>
-      isGas ? other.type === "gas-topup" : first.inputTokens.some((input) => input.provenance === other.id),
+      isGas && !first.inputTokens[0]?.provenance
+        ? other.type === "gas-topup"
+        : first.inputTokens.some((input) => input.provenance === other.id),
     );
     const to = isGas ? (first.gasTopUpDestinations ?? []).map(({ chainId }) => chainId) : [first.outputToken.chainId];
     return {

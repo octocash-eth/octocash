@@ -919,3 +919,12 @@ describe("gas-estimation", () => {
     });
   });
 });
+test("reserves local transfer gas and estimates actual cross-chain calldata", async () => {
+  const { estimateFundingGas } = await import("./gas-estimation");
+  const call = { to: zeroAddress, data: "0x" as const, value: 45n };
+  expect((await estimateFundingGas(10, zeroAddress, call, 2n)).gasCostWei).toBe(54600n);
+  const client = makeMockClient();
+  client.estimateGas.mockResolvedValue(40000n);
+  mockGetPublicClient.mockReturnValue(client as unknown as ReturnType<typeof getPublicClient>);
+  expect((await estimateFundingGas(10, zeroAddress, { ...call, data: "0x010037" }, 2n)).gasCostWei).toBe(104000n);
+});

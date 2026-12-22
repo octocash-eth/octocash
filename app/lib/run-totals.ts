@@ -152,7 +152,7 @@ const VERBS: Record<TransactionStep["type"], [will: string, doing: string, did: 
   transfer: ["Send", "Sending", "Sent"],
   shield: ["Shield", "Shielding", "Shielded"],
   "gas-topup": ["Top up gas with", "Topping up gas with", "Topped up gas with"],
-  "gas-topup-wait": ["Wait for gas", "Waiting for gas", "Gas delivered"],
+  "gas-topup-wait": ["Wait for gas", "Waiting for gas", "Enough gas available"],
 };
 
 /** "a + b + c" */
@@ -212,6 +212,16 @@ export function stepWords(
     case "shield":
       return { what: [verb, inputWord(totalInput(step)), "into Railgun"], where: here };
     case "gas-topup":
+      if (tense === "did" && totalInput(step).amount === 0n)
+        return { what: ["Already funded"], where: ["on", ...gasChains] };
+      if (step.gasFunding && tense !== "did")
+        return {
+          what: [tense === "will" ? "Top up gas" : "Topping up gas"],
+          where:
+            step.chainId === step.gasTopUpDestinations?.[0]?.chainId
+              ? here
+              : ["from", { chainId: step.chainId }, "to", ...gasChains],
+        };
       return {
         what: [verb, inputWord(totalInput(step))],
         where: ["from", { chainId: step.chainId }, "to", ...gasChains],

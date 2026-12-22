@@ -59,10 +59,7 @@ export const GAS_BUDGETS: Record<OperationType, bigint> = {
   "cctp-claim": 300_000n,
   "transfer-native": 21_000n,
   "transfer-erc20": 65_000n,
-  // Single cross-chain refuel leg (Gas.zip deposit or Delora route; same-chain
-  // native transfers accounted
-  // generously). Same-chain legs only consume ~21k but using a single conservative
-  // budget keeps step gas estimation simple.
+  // Conservative fallback if the actual Gas.zip deposit cannot be estimated.
   "gas-topup-leg": 300_000n,
   // Railgun shield(): commitment hashing + merkle-tree insertion on-chain.
   // Observed single-ERC20 shields run ~350–500k; budget conservatively.
@@ -1368,7 +1365,7 @@ function getStepOperations(step: TransactionStep): OperationType[] {
     case "gas-topup": {
       const destinations = step.gasTopUpDestinations ?? [];
       // One leg per destination (same-chain transfer or cross-chain refuel).
-      return destinations.map(() => "gas-topup-leg" as OperationType);
+      return destinations.map((d) => (d.chainId === step.chainId ? "transfer-native" : "gas-topup-leg"));
     }
     case "gas-topup-wait":
       return [];
@@ -1376,5 +1373,22 @@ function getStepOperations(step: TransactionStep): OperationType[] {
       return ["erc20-approval", "shield"];
     default:
       return [];
+  }
+}
+
+/** Reserve gas for the actual deposit, including a recipient contract's receive hook. */
+export async function estimateFundingGas(
+  chainId: number,
+  account: Address,
+  call: { to: Address; data: Hex; value: bigint },
+  fee: bigint,
+): Promise<StepGasEstimate> {
+  const op = call.data === "0x" ? "transfer-native" : "gas-topup-leg";
+  const symbol = getNativeSymbol(chainId);
+  try {
+    const units = await getPublicClient(chainId).estimateGas({ account, ...call });
+    return assembleStepEstimate([{ op, units, source: "estimate-gas" }], fee, symbol);
+  } catch {
+    return assembleStepEstimate([{ op, units: GAS_BUDGETS[op], source: "budget" }], fee, symbol);
   }
 }

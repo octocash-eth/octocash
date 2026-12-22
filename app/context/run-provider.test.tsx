@@ -3,7 +3,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { parse, stringify } from "superjson";
 import { hash, safePayment, safeRun, waitingRun, YOU } from "test/safe-records";
 import { DAI_ADDRESS, makeToken, USDC_ETHEREUM, WALLET } from "test/test-helpers";
-import type { Address, Hex } from "viem";
+import { type Address, type Hex, zeroAddress } from "viem";
 import { estimateGas, getTransactionCount, waitForTransactionReceipt } from "viem/actions";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { RunBar } from "~/components/run/run-bar";
@@ -1485,6 +1485,29 @@ describe("a payment that paused", () => {
     expect(readRecords()["run-1"]).toEqual(short());
   });
 
+  test.each([false, true])("review of additional deposits controls saving and starting (%s)", async (approve) => {
+    const run = holdExecution();
+    const source = makeToken(DAI_ADDRESS, 20n, 1, { symbol: "DAI" });
+    const swap = transfer({
+      id: "s",
+      type: "swap",
+      inputTokens: [source],
+      outputToken: { ...usdc(19n), provenance: "s" },
+    });
+    const deposit = transfer({ id: "gas", type: "gas-topup", inputTokens: [makeToken(zeroAddress, 100n, 1)] });
+    mockPlan.mockResolvedValue([deposit, swap]);
+    writeRecord(short());
+    await renderApp();
+    const review = vi.fn(async () => approve);
+    if (approve) await call(() => actions.addTopUp("run-1", source, review));
+    else await act(() => actions.addTopUp("run-1", source, review));
+    expect(review).toHaveBeenCalledWith([deposit]);
+    expect(mockExecute).toHaveBeenCalledTimes(approve ? 1 : 0);
+    if (approve) {
+      expect(readRecords()["run-1"].plan.map((s) => s.id)).toContain("topup-1-gas");
+      await run.end("completed");
+    } else expect(readRecords()["run-1"]).toEqual(short());
+  });
   test("addTopUp plans that token alone into the holding wallet, puts it before the payment, saves, then runs", async () => {
     const run = holdExecution();
     const source = makeToken(DAI_ADDRESS, 20n, 1, { symbol: "DAI" });

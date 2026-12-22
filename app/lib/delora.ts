@@ -54,7 +54,7 @@ const deloraQuoteUrl = () => `${deloraBaseUrl()}/v1/quotes`;
  * (sender, chain pair, amount, currencies, fee), so any input change misses.
  *
  * Only planning opts in ({@link getSwapQuoteWithLegs}); execution paths
- * ({@link buildDeloraCalls}, {@link getDeloraRefuelQuote}) always fetch fresh
+ * ({@link buildDeloraCalls}) always fetch fresh
  * calldata. The TTL is short — plan estimates may lag the market by up to a
  * minute, but execution re-quotes and the drift check in execution.ts pauses
  * on divergence beyond {@link SLIPPAGE_LIMIT}.
@@ -87,11 +87,11 @@ export const SLIPPAGE_LIMIT = 0.005;
  * `code` and `message` fields — `isUnroutableTokenError` in planning.ts and
  * the `ExternalAPIError:` classification both match on that message text.
  */
-async function fetchSwapQuote(
+export async function fetchSwapQuote(
   input: Pick<TokenAmount, "token" | "amount" | "chainId" | "walletAddress">,
   outputToken: Pick<TokenAmount, "token" | "chainId">,
   receiverAddress?: Address,
-  options?: { cache?: boolean },
+  options?: { cache?: boolean; withoutFee?: boolean; signal?: AbortSignal },
 ): Promise<{ quote: DeloraQuote; fetchedAt: number }> {
   const url = new URL(deloraQuoteUrl());
   url.searchParams.set("senderAddress", input.walletAddress);
@@ -104,7 +104,7 @@ async function fetchSwapQuote(
     url.searchParams.set("receiverAddress", receiverAddress);
   }
   url.searchParams.set("slippage", String(SLIPPAGE_LIMIT));
-  if (OCTOCASH_SWAP_FEE > 0) {
+  if (OCTOCASH_SWAP_FEE > 0 && !options?.withoutFee) {
     url.searchParams.set("integrator", DELORA_INTEGRATOR);
     url.searchParams.set("fee", String(OCTOCASH_SWAP_FEE));
   }
@@ -120,6 +120,7 @@ async function fetchSwapQuote(
 
   const res = await fetch(cacheKey, {
     headers: deloraHeaders({ accept: "application/json" }),
+    signal: options?.signal,
   });
   if (!res.ok) {
     const text = await res.text();
@@ -513,64 +514,6 @@ export async function getSwapQuote(
 ): Promise<TokenAmount> {
   const { output } = await getSwapQuoteWithLegs(input, outputToken);
   return output;
-}
-
-/**
- * Get a Delora cross-chain native→native quote targeting a specific output on
- * the destination chain — the fallback gas-refuel route when Gas.zip can't
- * serve a chain pair. Same two-step probe as the Gas.zip path: quote with
- * `amount = target` to learn the rate, then re-quote with a 20% buffer
- * (same-token) or a proportionally scaled input (cross-token, e.g. ETH→POL).
- *
- * The returned `minDeliveredWei` is the quote's on-chain `minOutputAmount`
- * floor, which the balance-based delivery wait uses as its landed threshold.
- */
-export async function getDeloraRefuelQuote(
-  fromChainId: number,
-  toChainId: number,
-  targetOutputWei: bigint,
-  from: Address,
-  to: Address,
-): Promise<import("./gas-refuel").GasRefuelQuote> {
-  const quoteAt = async (amount: bigint) => {
-    const { quote } = await fetchSwapQuote(
-      { token: zeroAddress, amount, chainId: fromChainId, walletAddress: from },
-      { token: zeroAddress, chainId: toChainId },
-      to,
-    );
-    return quote;
-  };
-
-  const probe = await quoteAt(targetOutputWei);
-  const probeOut = BigInt(probe.outputAmount);
-  if (probeOut <= 0n) {
-    throw new Error("DeloraRefuelError: probe quote returned no output");
-  }
-  const ratio = (probeOut * 100n) / targetOutputWei;
-
-  const depositWei =
-    ratio >= 90n && ratio <= 110n
-      ? (targetOutputWei * 120n) / 100n
-      : (targetOutputWei * targetOutputWei * 120n) / (probeOut * 100n);
-
-  const quote = await quoteAt(depositWei);
-  // The tx value is what the source wallet actually spends — prefer it over
-  // our requested amount in case Delora prices fees into the call value.
-  const txValue = BigInt(quote.calldata.value ?? "0x0");
-
-  return {
-    provider: "delora",
-    fromChainId,
-    toChainId,
-    depositWei: txValue > 0n ? txValue : depositWei,
-    expectedWei: BigInt(quote.outputAmount),
-    minDeliveredWei: BigInt(quote.minOutputAmount ?? quote.outputAmount),
-    tx: {
-      to: quote.calldata.to,
-      data: quote.calldata.data,
-      value: txValue,
-    },
-  };
 }
 
 /** Whether a quote failure is Delora's HTTP 429 / RATE_LIMIT rejection. */

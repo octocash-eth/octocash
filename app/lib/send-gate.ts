@@ -607,6 +607,8 @@ export interface StepGateOptions {
   callKeys?: () => string[] | undefined;
   counted?: () => Hex[];
   onWait?: (chainId: number) => void;
+  /** Looks at what can change while the gate waits, such as a quote that expires. A throw sends and saves nothing. */
+  assertReady?: () => void;
 }
 
 /**
@@ -680,6 +682,7 @@ export function stepGate(step: TransactionStep, state: ConsolidationState, optio
       const { nonce, hints } = await wait(() => (isClaim([call]) ? decideClaim(way, who()) : decide(who(), way)));
       await price?.(hints);
       const isReplacement = hints !== undefined;
+      options.assertReady?.();
       onBeforeSend({ nonce, from, calls: [call], part, isReplacement });
       isRefused = false;
       hasReplaced = isReplacement && !movesMoney(call);
@@ -694,6 +697,7 @@ export function stepGate(step: TransactionStep, state: ConsolidationState, optio
       const part = partOf([...calls, ...callsAfter]);
       if (isClaim(calls)) assertMemory(who());
       else await wait(() => decide(who(), { how: "calls", chainId, sender: from, part }));
+      options.assertReady?.();
       onBeforeSend({ from, calls, part });
       return issuePermission({ kind: "calls", chainId, wallet: from, calls });
     },

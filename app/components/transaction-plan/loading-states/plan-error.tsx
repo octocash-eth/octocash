@@ -41,7 +41,7 @@ export function PlanError({ error, onRetry, autoRetry = false, attemptNumber }: 
       <AlertTitle>Planning Error</AlertTitle>
       <AlertDescription>
         <ScrollArea className="max-h-[300px] w-full">
-          <p className="whitespace-pre-wrap break-words pr-3">{error}</p>
+          <p className="whitespace-pre-wrap break-words pr-3">{error.replace(/^PlanningError:\s*/, "")}</p>
         </ScrollArea>
       </AlertDescription>
       {onRetry !== undefined && (

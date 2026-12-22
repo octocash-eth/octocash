@@ -42,7 +42,19 @@ vi.mock("./railgun", async (importOriginal) => ({
   isRailgunAddress: (address?: string) => typeof address === "string" && address.startsWith("0zk"),
   decodeRailgunAddress: () => ({}),
 }));
+vi.mock("./gas-zip", async (original) => ({
+  ...(await original<typeof import("./gas-zip")>()),
+  getGasZipChains: (await import("test/gas-funding-fixtures")).testGasChains,
+}));
 vi.mock("./gas-estimation", () => ({
+  fetchMaxFeePerGas: vi.fn().mockResolvedValue(10000000n),
+  estimateFundingGas: vi.fn().mockResolvedValue({
+    gasUnits: 30000n,
+    gasCostWei: 300000000000n,
+    maxFeePerGas: 10000000n,
+    nativeSymbol: "ETH",
+    source: "estimate-gas",
+  }),
   buildGasContext: vi.fn().mockResolvedValue({
     maxFeePerGas: { 1: 20000000000n, 10: 1000000n, 100: 1500000000n, 8453: 10000000n },
     nativeSymbol: { 1: "ETH", 10: "ETH", 100: "XDAI", 8453: "ETH" },

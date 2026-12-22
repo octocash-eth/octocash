@@ -145,7 +145,13 @@ export interface AttemptHooks {
   /** The wallet gave an id for the calls it was asked to send. */
   onBundleSent?: (a: { id: string }) => void;
   /** As soon as the wallet returns a hash, before any waiting. */
-  onSent?: (a: { hash: Hex; isFinalCall: boolean; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint }) => void;
+  onSent?: (a: {
+    hash: Hex;
+    gasDepositWei?: bigint;
+    isFinalCall: boolean;
+    maxFeePerGas?: bigint;
+    maxPriorityFeePerGas?: bigint;
+  }) => void;
   /** The network refused it because its nonce was used. `refused` is the nonce in the refusal. It may still be ours. */
   onRefused?: (a: { refused?: number }) => void;
   /** A node shows it at this nonce, before it is mined. */
@@ -471,7 +477,18 @@ export const estimateAndSendTransaction = async (
     value?: bigint;
     chain: Chain;
   },
-  { ownHints, isFinalCall, callsAfter }: { ownHints?: RetryHints; isFinalCall: boolean; callsAfter?: SentCall[] },
+  {
+    ownHints,
+    isFinalCall,
+    callsAfter,
+    checkCost,
+  }: {
+    ownHints?: RetryHints;
+    isFinalCall: boolean;
+    callsAfter?: SentCall[];
+    /** Gets the worst-case cost at the final fee, and the balance it was read with. A throw keeps the wallet from being asked. */
+    checkCost?: (cost: bigint | undefined, balance: bigint | undefined) => void;
+  },
 ): Promise<{
   hash: Hex;
   nonce?: number;
@@ -568,8 +585,8 @@ export const estimateAndSendTransaction = async (
     // next-block base + priority) before giving up. Runs AFTER the replacement
     // doubling above so retries never sign an unaffordable bid either.
     const sentValue = params.value ?? 0n;
+    let balance: bigint | undefined;
     if (sentValue > 0n && gas !== undefined && maxFeePerGas !== undefined) {
-      let balance: bigint | undefined;
       try {
         balance = await retryOnRateLimit(() =>
           getPublicClient(params.chain.id).getBalance({ address: params.account }),
@@ -583,6 +600,7 @@ export const estimateAndSendTransaction = async (
         const affordableFeeWei = balance > sentValue ? balance - sentValue : 0n;
         const cappedFee = affordableFeeWei / gas;
         if (minViableFeePerGas === undefined || cappedFee < minViableFeePerGas) {
+          checkCost?.(sentValue + gas * maxFeePerGas, balance);
           throw new SendCallsError(
             `Insufficient funds for gas: sending ${sentValue} wei leaves ${affordableFeeWei} wei for fees, ` +
               `but the transaction needs ${gas} gas at ≥${minViableFeePerGas ?? maxFeePerGas} wei/gas to be included.`,
@@ -597,6 +615,7 @@ export const estimateAndSendTransaction = async (
         }
       }
     }
+    checkCost?.(gas !== undefined && maxFeePerGas !== undefined ? sentValue + gas * maxFeePerGas : undefined, balance);
   };
 
   const { to, value, data, chain } = params;

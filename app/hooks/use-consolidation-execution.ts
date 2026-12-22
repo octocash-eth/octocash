@@ -1,16 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Account, Address, Chain, Hex, HttpTransport, WalletClient } from "viem";
+import type { Account, Chain, Hex, HttpTransport, WalletClient } from "viem";
 import { mainnet } from "viem/chains";
 import { useWalletClient } from "wagmi";
-import { chains } from "~/data/supported-chains";
 import { answerTo } from "~/lib/errors";
 import { type ExecuteOptions, executeConsolidationPlan, type StepProgressEvent } from "~/lib/execution";
-import { getNativeBalance } from "~/lib/gas";
 import type { GoOnAnyway } from "~/lib/open-sends";
 import { WAIT_STEPS } from "~/lib/run-record";
 import {
   attestationStageMessage,
-  chainNameOf,
   omnibridgeStageMessage,
   refuelStageMessage,
   safeStageMessage,
@@ -27,9 +24,9 @@ import { useConsolidationRecords } from "./use-consolidation-records";
 export interface StepLiveProgress {
   /** When the wait step entered `executing` (drives the elapsed timer). */
   startedAt: number;
-  /** Primary line, e.g. "Delivering gas to Base…" / "1 of 2 owners have signed". */
+  /** Primary line, e.g. "Waiting for enough gas on Base…" / "1 of 2 owners have signed". */
   stage: string;
-  /** Optional secondary note, e.g. "Gas received on Base ✓". */
+  /** Optional secondary note. */
   note?: string;
 }
 
@@ -363,70 +360,6 @@ export function useConsolidationExecution({
     [runChanged],
   );
   const skipFailedStep = useCallback(() => runChanged(withSkip), [runChanged]);
-
-  // Independent on-chain "gas arrived" note: while a gas-topup-wait step is
-  // executing, poll each destination's native balance and surface it as the
-  // step's generic `note`. The executor's own balance-based delivery wait
-  // stays the source of truth for step completion — this only enriches the
-  // displayed copy (any balance increase, even below the delivery threshold).
-  // destKey + stepId key the effect so it re-runs only when the active step /
-  // destinations change.
-  const activeWaitStep =
-    state?.status === "executing"
-      ? state.plan.find((s) => s.type === "gas-topup-wait" && s.status === "executing")
-      : undefined;
-  const waitStepId = activeWaitStep?.id;
-  const destKey = (activeWaitStep?.gasTopUpDestinations ?? [])
-    .map((d) => `${d.chainId}:${d.address}`)
-    .sort()
-    .join("|");
-
-  useEffect(() => {
-    if (!destKey || !waitStepId) return;
-
-    const dests = destKey.split("|").map((s) => {
-      const [c, a] = s.split(":");
-      return { chainId: Number(c), address: a as Address };
-    });
-
-    let cancelled = false;
-    const baseline = new Map<string, bigint>();
-    const arrived = new Set<number>();
-
-    const tick = async () => {
-      await Promise.all(
-        dests.map(async ({ chainId, address }) => {
-          const chain = chains[chainId as keyof typeof chains];
-          if (!chain) return;
-          try {
-            const balance = await getNativeBalance(chain as Chain, address);
-            if (cancelled || arrived.has(chainId)) return;
-            const k = `${chainId}:${address}`;
-            if (!baseline.has(k)) {
-              baseline.set(k, balance);
-              return;
-            }
-            if (balance > (baseline.get(k) ?? 0n)) {
-              arrived.add(chainId);
-              const note = `Gas received on ${[...arrived].map(chainNameOf).join(" + ")} ✓`;
-              updateProgress((prev) =>
-                prev[waitStepId] ? { ...prev, [waitStepId]: { ...prev[waitStepId], note } } : prev,
-              );
-            }
-          } catch {
-            // Transient RPC error — ignore and retry on the next tick.
-          }
-        }),
-      );
-    };
-
-    void tick();
-    const id = setInterval(() => void tick(), 5_000);
-    return () => {
-      cancelled = true;
-      clearInterval(id);
-    };
-  }, [destKey, waitStepId]);
 
   return {
     state,

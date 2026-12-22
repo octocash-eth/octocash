@@ -701,6 +701,12 @@ describe("damaged fields", () => {
   });
 
   const others: [name: string, record: ConsolidationState, change: Change][] = [
+    [
+      "a negative gas delivery threshold",
+      savedRun(),
+      (r) => (r.metadata = { gasRefuels: [{ requiredBalanceWei: "-1" }] }),
+    ],
+    ["a non-string gas step ID", savedRun(), (r) => (r.metadata = { gasRefuels: [{ stepId: 5 }] })],
     ["a source without an amount", savedRun(), (r) => delete r.sourceTokens[0].amount],
     ["a step's input without an amount", savedRun(), (r) => delete burn(r).inputTokens[0].amount],
     ["a step's output without an amount", savedRun(), (r) => delete burn(r).outputToken.amount],

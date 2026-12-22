@@ -48,11 +48,9 @@ export default function TermsOfService() {
             (CCTPv2).
           </p>
           <p>
-            When any wallet involved in the consolidation — whether on a source chain or the destination chain — does
-            not hold sufficient native gas to execute its share of the consolidation, the Service may route a small
-            native-token top-up to that wallet through Gas.zip, a gas refuel bridge purpose-built for delivering small
-            amounts of native gas across chains. When Gas.zip cannot serve a chain pair, the top-up falls back to
-            Delora&apos;s cross-chain routing.
+            When a wallet lacks native gas, the Service may propose a transfer from another connected wallet on the same
+            chain or a cross-chain deposit through Gas.zip, or through Delora when Gas.zip can&apos;t deliver. If no
+            route is available, you can fund the wallet yourself and retry.
           </p>
           <p>
             You may also optionally route consolidated funds to a private Railgun address by shielding an ERC20 token
@@ -116,7 +114,8 @@ export default function TermsOfService() {
               <strong>Zerion</strong> — portfolio data provider used to discover which tokens your wallets hold;
             </li>
             <li>
-              <strong>Delora</strong> — a token routing and swap protocol used for token swaps;
+              <strong>Delora</strong> — a token routing and swap protocol used for token swaps, and for cross-chain
+              native gas top-ups when Gas.zip can&apos;t deliver them;
             </li>
             <li>
               <strong>0x Settler</strong> — a swap settlement contract used to execute token swaps on routes Octocash
@@ -132,8 +131,7 @@ export default function TermsOfService() {
             </li>
             <li>
               <strong>Gas.zip</strong> — a gas refuel bridge used to route cross-chain native gas top-ups when a source
-              or destination wallet lacks gas; when Gas.zip cannot serve a chain pair, the top-up is routed through
-              Delora&apos;s cross-chain routing instead;
+              or destination wallet lacks gas.
             </li>
             <li>
               <strong>Fermyon Cloud</strong> — hosts token icon assets served by the Service.
@@ -164,10 +162,9 @@ export default function TermsOfService() {
               only when you consolidate to a private Railgun (0zk) destination;
             </li>
             <li>
-              <strong>Gas top-up bridge fees</strong> — when a source or destination wallet lacks native gas, an
-              additional fee charged by the refuel provider (Gas.zip, or Delora and its underlying bridge when Gas.zip
-              is unavailable) applies to the top-up amount. This fee is only incurred when a top-up is required and is
-              shown before you approve the transaction.
+              <strong>Gas top-up bridge fees</strong> — when a source or destination wallet lacks native gas, Gas.zip or
+              Delora may charge a fee for a cross-chain top-up. The estimated cost is shown before approval. Same-chain
+              transfers only require network gas.
             </li>
           </ul>
           <p>

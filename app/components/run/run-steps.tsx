@@ -186,6 +186,7 @@ function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrap
         <span className="ml-1.5 inline-flex max-w-full flex-wrap items-center gap-x-1 align-bottom text-muted-foreground max-sm:ml-0">
           <Words words={where} isPlace />
         </span>
+        {step.gasFunding && !isDone && step.status !== "skipped" && <GasDepositDetails step={step} />}
         {mayBeSent && step.status === "skipped" && (
           <p className="text-[13px] text-muted-foreground">Skipped. We can't tell if this was sent.</p>
         )}
@@ -349,5 +350,35 @@ function SafeQueueLink({ step }: { step: TransactionStep }) {
         </a>
       </p>
     )
+  );
+}
+
+/** Use exact native amounts so a small shortfall never rounds down to zero. */
+export function GasDepositDetails({ step }: { step: TransactionStep }) {
+  const fiat = useFormatFiat();
+  const funding = step.gasFunding;
+  const dest = step.gasTopUpDestinations?.[0];
+  const currency = supportedChains.find((c) => c.id === dest?.chainId)?.nativeCurrency;
+  if (!funding || !dest || !currency) return null;
+  const source = step.inputTokens[0];
+  const local = step.chainId === dest.chainId;
+  const amount = (raw: string) => `${formatExactAmount(BigInt(raw), currency.decimals)} ${currency.symbol}`;
+  const sent = (raw: string | bigint) => `${formatExactAmount(BigInt(raw), source.decimals)} ${source.symbol}`;
+  return (
+    <div className="mt-1 grid gap-0.5 break-words text-[13px] leading-5 text-muted-foreground tabular-nums">
+      <p>
+        Maximum deposit {sent(funding.maxDepositWei)} from {formatAddress(source.walletAddress)} on{" "}
+        {getChainName(step.chainId)}
+      </p>
+      <p>
+        Shortfall {amount(dest.amountWei)} · Expected {amount(funding.expectedWei)} at {formatAddress(dest.address)} on{" "}
+        {getChainName(dest.chainId)}
+      </p>
+      {funding.minimumApplied && <p>The service has a minimum deposit. The extra gas stays in the receiving wallet.</p>}
+      <p>
+        {step.estimatedGas && <>Estimated network fee {sent(step.estimatedGas.gasCostWei)}</>}
+        {!local && <> · Estimated provider cost {fiat(funding.estimatedProviderCostUsd, 4)} (included)</>}
+      </p>
+    </div>
   );
 }

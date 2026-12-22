@@ -24,7 +24,19 @@ vi.mock("./gas-refuel", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./gas-refuel")>()),
   getGasRefuelQuote: vi.fn(),
 }));
+vi.mock("./gas-zip", async (original) => ({
+  ...(await original<typeof import("./gas-zip")>()),
+  getGasZipChains: (await import("test/gas-funding-fixtures")).testGasChains,
+}));
 vi.mock("./gas-estimation", () => ({
+  fetchMaxFeePerGas: vi.fn().mockResolvedValue(10000000n),
+  estimateFundingGas: vi.fn().mockResolvedValue({
+    gasUnits: 30000n,
+    gasCostWei: 300000000000n,
+    maxFeePerGas: 10000000n,
+    nativeSymbol: "ETH",
+    source: "estimate-gas",
+  }),
   buildGasContext: vi.fn().mockResolvedValue({
     maxFeePerGas: { 1: 20000000000n, 10: 1000000n, 137: 50000000000n, 8453: 10000000n, 42161: 100000000n },
     nativeSymbol: { 1: "ETH", 10: "ETH", 137: "POL", 8453: "ETH", 42161: "ETH" },
@@ -463,7 +475,7 @@ describe("gas top-ups never spend what a wallet needs itself", () => {
     ];
 
     await expect(plan(sources, usdcOnBase(), pay(2000_000000n), [WALLET, Y])).rejects.toThrow(
-      /Insufficient funds for gas top-up/,
+      /Your connected wallets can't cover the gas on/,
     );
 
     // With POL on Polygon, that pays the top-up instead.
@@ -484,7 +496,9 @@ describe("gas top-ups never spend what a wallet needs itself", () => {
       token(USDC_ARBITRUM, 600_000000n, ARBITRUM, "USDC", 6, Y),
     ];
 
-    await expect(plan(sources, ethOnBase, pay(ETH), [WALLET, Y])).rejects.toThrow(/Insufficient funds for gas top-up/);
+    await expect(plan(sources, ethOnBase, pay(ETH), [WALLET, Y])).rejects.toThrow(
+      /Your connected wallets can't cover the gas on/,
+    );
   });
   test("a consolidation still funds top-ups from native coin it moves, keeping its own gas", async () => {
     // Consolidate to USDC on Base. A selects all its 0.05 ETH on Arbitrum; B has USDC on Optimism and no ETH; no
@@ -532,7 +546,7 @@ describe("gas top-ups never spend what a wallet needs itself", () => {
         pay(745_000000n),
         [A, Y],
       ),
-    ).rejects.toThrow(/Insufficient funds for gas top-up/);
+    ).rejects.toThrow(/Your connected wallets can't cover the gas on/);
   });
 
   test("a top-up for a paused payment never refuels from what the holding wallet holds for it", async () => {
@@ -549,7 +563,7 @@ describe("gas top-ups never spend what a wallet needs itself", () => {
     expect((await topUp())[0]).toMatchObject({ type: "gas-topup", chainId: BASE });
     await expect(
       topUp([{ chainId: BASE, walletAddress: WALLET, wei: 990_000_000_000_000_000n + FEE }]),
-    ).rejects.toThrow(/Insufficient funds for gas top-up/);
+    ).rejects.toThrow(/Your connected wallets can't cover the gas on/);
 
     // A 2,000 USDC payment: W keeps the payment's gas on Base. 0.00205 ETH less the claim's 0.0001 covers the
     // deposit, less the payment's 0.0001 too it doesn't.
@@ -568,7 +582,7 @@ describe("gas top-ups never spend what a wallet needs itself", () => {
       );
     expect((await toUsdc())[0]).toMatchObject({ type: "gas-topup", chainId: BASE });
     await expect(toUsdc([{ chainId: BASE, walletAddress: WALLET, wei: FEE }])).rejects.toThrow(
-      /Insufficient funds for gas top-up/,
+      /Your connected wallets can't cover the gas on/,
     );
     // POL on Polygon pays it then.
     balances(2_050_000_000_000_000n, 10n * ETH);
@@ -577,4 +591,22 @@ describe("gas top-ups never spend what a wallet needs itself", () => {
       chainId: 137,
     });
   });
+});
+test("a held reserve above today's balance is counted in the deposit once", async () => {
+  const donor = "0x7777777777777777777777777777777777777777";
+  vi.mocked(getNativeBalance).mockImplementation(async (c, a) =>
+    c.id === BASE ? (a === donor ? 10n ** 18n : 10n) : 0n,
+  );
+  const steps = await planConsolidation(
+    [token(USDC_BASE, 1000000n, BASE, "USDC", 6)],
+    usdcOnBase(donor),
+    [WALLET, donor],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    [{ chainId: BASE, walletAddress: WALLET, wei: 30n }],
+  );
+  expect(steps[0].gasFunding?.maxDepositWei).toBe("100000000000020");
 });

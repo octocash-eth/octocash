@@ -472,6 +472,27 @@ describe("moneyPlace", () => {
     });
   const error = (code: string) => ({ code, title: "", message: "", recoverable: true, timestamp: 1 }) as never;
 
+  test("a timed out deposit is linked to its own source only", () => {
+    const token = makeToken(zeroAddress, 100n, ARB, { symbol: "ETH", decimals: 18 });
+    const send = step("sent", {
+      type: "gas-topup",
+      status: "success",
+      chainId: ARB,
+      inputTokens: [token],
+      outputToken: token,
+    });
+    const wait = step("wait", {
+      type: "gas-topup-wait",
+      status: "failed",
+      error: error("GAS_TOPUP_TIMEOUT"),
+      inputTokens: [{ ...token, provenance: "sent" }],
+      outputToken: token,
+      gasTopUpDestinations: [{ chainId: BASE, address: WALLET, amountWei: "99" }],
+    });
+    expect(moneyPlace(paused([{ ...send, id: "other", chainId: OP }, send, wait]))).toMatchObject({
+      fromChainIds: [ARB],
+    });
+  });
   test("a step that sent nothing: the money is still in its wallet", () => {
     const stopped = burnRoute({ status: "failed", error: error("USER_REJECTED") });
     expect(moneyPlace(paused([stopped]))).toEqual({
@@ -865,4 +886,19 @@ describe("a claim that the first version saved without inputs", () => {
     expect(usdValue({ ...state, prices: ALL_PRICES }, usdcOf(0))).toBe(0);
     expect(runTotals(state).receivedUsd).toBeUndefined();
   });
+});
+test("an already funded wallet charges no top-up deposit or network fee", () => {
+  const token = makeToken(zeroAddress, 100n, ARB, { symbol: "ETH", decimals: 18 });
+  const state = makeState({
+    status: "completed",
+    sourceTokens: [token],
+    destinationToken: usdc(BASE, 0),
+    plan: [
+      step("gas", { type: "gas-topup", status: "success", chainId: ARB, inputTokens: [token], outputToken: token }),
+    ],
+    results: { gas: { stepId: "gas", chainId: ARB, status: "success", actualOutput: { ...token, amount: 0n } } },
+  });
+  const row = runOutcome(state).steps.get("gas");
+  expect(row?.paysGas).toBe(false);
+  expect(row?.step.inputTokens[0].amount).toBe(0n);
 });

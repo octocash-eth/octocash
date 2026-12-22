@@ -1,80 +1,91 @@
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { GASZIP_DIRECT_DEPOSIT, getGasZipRefuelQuote } from "./gas-zip";
 
-const WALLET = "0x1111111111111111111111111111111111111111" as const;
-const RECIPIENT = "0x2222222222222222222222222222222222222222" as const;
-
-const fetchMock = vi.fn();
-vi.stubGlobal("fetch", fetchMock);
-
-const quoteResponse = (expected: number, calldata = "0x010203") => ({
-  ok: true,
-  json: async () => ({
-    quotes: [{ chain: 10, expected, gas: 1, speed: 10, usd: 1 }],
+const from = "0x1111111111111111111111111111111111111111";
+const to = "0x2222222222222222222222222222222222222222";
+const calldata = `0x02${to.slice(2)}0037`;
+const chain = (chain: number, short: number, price = 2000) => ({
+  chain,
+  short,
+  price,
+  decimals: 18,
+  inbound: true,
+  minInboundNative: 1,
+  minOutboundNative: 1,
+  maxInboundNative: 1e19,
+  maxOutboundNative: 1e19,
+});
+const api = vi.fn();
+const answer = (expected: number, overrides = {}) =>
+  Response.json({
+    quotes: [{ chain: 10, expected }],
     calldata,
-    expires: Date.now() + 60_000,
-  }),
-});
-
+    expires: Math.floor(Date.now() / 1000) + 60,
+    ...overrides,
+  });
+const request = (target: bigint, maxDepositWei?: bigint) =>
+  getGasZipRefuelQuote(8453, 10, target, from, to, { maxDepositWei });
+let chains: ReturnType<typeof chain>[];
 beforeEach(() => {
-  fetchMock.mockReset();
+  chains = [chain(8453, 54), chain(10, 55), chain(137, 17, 0.2)];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string) => (url.endsWith("/chains") ? Response.json({ chains }) : api(url))),
+  );
+  api.mockReset();
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
-describe("getGasZipRefuelQuote", () => {
-  test("same-token pair: probes, then re-quotes with a 20% buffer", async () => {
-    // Probe at target 1e15 returns ~parity, final quote delivers the buffer.
-    fetchMock
-      .mockResolvedValueOnce(quoteResponse(1_000_000_000_000_000))
-      .mockResolvedValueOnce(quoteResponse(1_180_000_000_000_000, "0xfeed"));
-
-    const quote = await getGasZipRefuelQuote(1, 10, 1_000_000_000_000_000n, WALLET, RECIPIENT);
-
-    expect(quote.provider).toBe("gaszip");
-    expect(quote.depositWei).toBe(1_200_000_000_000_000n); // target × 1.2
-    expect(quote.expectedWei).toBe(1_180_000_000_000_000n);
-    expect(quote.minDeliveredWei).toBe((1_180_000_000_000_000n * 80n) / 100n);
-    expect(quote.tx).toEqual({ to: GASZIP_DIRECT_DEPOSIT, data: "0xfeed", value: 1_200_000_000_000_000n });
-
-    // Second request carries the buffered deposit in the URL path.
-    expect(fetchMock.mock.calls[1][0]).toContain("/quotes/1/1200000000000000/10");
-    expect(fetchMock.mock.calls[1][0]).toContain(`from=${WALLET}`);
-    expect(fetchMock.mock.calls[1][0]).toContain(`to=${RECIPIENT}`);
-  });
-
-  test("cross-token pair: scales the deposit by the probed rate", async () => {
-    // ETH→POL-style: probing 8e18 target delivers only 2e18 (rate 0.25) —
-    // the deposit must scale to target²×1.2/probeOut = 38.4e18.
-    fetchMock.mockResolvedValueOnce(quoteResponse(2e18)).mockResolvedValueOnce(quoteResponse(9e18));
-
-    const quote = await getGasZipRefuelQuote(1, 10, 8_000_000_000_000_000_000n, WALLET, RECIPIENT);
-
-    expect(quote.depositWei).toBe(38_400_000_000_000_000_000n);
-    expect(fetchMock.mock.calls[1][0]).toContain("/quotes/1/38400000000000000000/10");
-  });
-
-  test("throws GasZipError on per-chain route errors", async () => {
-    fetchMock.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({ quotes: [{ chain: 10, error: "unsupported" }], calldata: "0x" }),
-    });
-
-    await expect(getGasZipRefuelQuote(1, 10, 10n ** 15n, WALLET, RECIPIENT)).rejects.toThrow(/GasZipError.*10/);
-  });
-
-  test("throws GasZipError on HTTP failure", async () => {
-    fetchMock.mockResolvedValueOnce({ ok: false, status: 500, text: async () => "boom" });
-
-    await expect(getGasZipRefuelQuote(1, 10, 10n ** 15n, WALLET, RECIPIENT)).rejects.toThrow(
-      /GasZipError: Quote failed \(500\)/,
-    );
-  });
-
-  test("throws when the quote has no calldata", async () => {
-    fetchMock.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({ quotes: [{ chain: 10, expected: 1e15 }] }),
-    });
-
-    await expect(getGasZipRefuelQuote(1, 10, 10n ** 15n, WALLET, RECIPIENT)).rejects.toThrow(/no deposit calldata/);
-  });
+test("pays only the rounded-up shortfall on Base to OP", async () => {
+  api.mockResolvedValueOnce(answer(19984803255185)).mockResolvedValueOnce(answer(20000000000001));
+  const quote = await request(20000000000000n);
+  expect(quote.tx).toEqual({ to: GASZIP_DIRECT_DEPOSIT, data: calldata, value: 20015208300649n });
+  expect(quote.minDeliveredWei).toBe(20000000000000n);
+});
+test("converts POL to ETH before probing and respects minimums", async () => {
+  chains[0].minInboundNative = 200000000000000;
+  api.mockResolvedValueOnce(answer(0, { calldata: "0x010011", quotes: [{ chain: 137, expected: 2e18 }] }));
+  const quote = await getGasZipRefuelQuote(8453, 137, 10n ** 18n, from, from);
+  expect(quote.depositWei).toBe(200000000000000n);
+  expect(quote.minimumApplied).toBe(true);
+});
+test("converts 1 POL at $0.20 to ETH at $2000", async () => {
+  api.mockResolvedValueOnce(answer(0, { calldata: "0x010011", quotes: [{ chain: 137, expected: 1e18 }] }));
+  expect((await getGasZipRefuelQuote(8453, 137, 10n ** 18n, from, from)).depositWei).toBe(100000000000000n);
+});
+test("cannot round a short JSON integer up to the target", async () => {
+  api.mockResolvedValueOnce(
+    new Response((await answer(123).text()).replace('"expected":123', '"expected":9007199254740995')),
+  );
+  await expect(request(9007199254740996n, 9007199254740996n)).rejects.toThrow(/insufficient|cap/i);
+});
+test.each([
+  { calldata: "0x010037" },
+  { calldata: `${calldata.slice(0, -2)}36` },
+  { expires: 1 },
+  { quotes: [{ chain: 1, expected: 999 }] },
+  { error: "throttled" },
+  { quotes: [] },
+])("refuses bad quote %j", async (o) => {
+  api.mockImplementation(() => answer(100, o));
+  await expect(request(100n)).rejects.toThrow(/GasZipError/);
+});
+test("stops when the cap cannot cover delivery", async () => {
+  api.mockImplementation(() => answer(99));
+  await expect(request(100n, 101n)).rejects.toThrow(/cap/);
+  expect(api).toHaveBeenCalledTimes(2);
+});
+test("bounds repeated underdelivery", async () => {
+  api.mockImplementation(() => answer(99));
+  await expect(request(100n)).rejects.toThrow(/insufficient/i);
+  expect(api).toHaveBeenCalledTimes(3);
+});
+test("rejects invalid price and excessive output before quoting", async () => {
+  chains[1].price = 0;
+  await expect(request(100n)).rejects.toThrow(/GasZipError/);
+  chains[1].price = 2000;
+  await expect(request(10n ** 20n)).rejects.toThrow(/GasZipError/);
+  expect(api).not.toHaveBeenCalled();
 });

@@ -21,6 +21,13 @@ import type { TransactionStep } from "./types";
  */
 export const EIP7702_DELEGATION_PREFIX = "0xef0100";
 
+/**
+ * ERC-4337 wrapper overhead (EntryPoint handleOps + account signature
+ * verification) on top of the measured inner-call gas, once per bundle.
+ * Conservative; the wallet re-estimates at send time.
+ */
+export const SMART_EXEC_BASE_GAS = 100_000n;
+
 /** A Safe's verified deployment on one chain, per that chain's Transaction Service. */
 export interface SafeChainDeployment {
   chainId: number;

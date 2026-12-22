@@ -20,26 +20,26 @@ test("settlingMessage says what it waits for, without a count", () => {
 
 describe("refuelStageMessage", () => {
   test("no refuels yet → generic delivering", () => {
-    expect(refuelStageMessage([])).toBe("Delivering gas…");
+    expect(refuelStageMessage([])).toBe("Waiting for enough gas…");
   });
 
   test("pending refuel names the destination chain", () => {
-    expect(refuelStageMessage([refuel(1, 8453, false)])).toMatch(/^Delivering gas to .+…$/);
+    expect(refuelStageMessage([refuel(1, 8453, false)])).toMatch(/^Waiting for enough gas on .+…$/);
   });
 
   test("laggard destinations drive the message across refuels", () => {
     // One leg landed, another still in flight — only the pending one is named.
     const msg = refuelStageMessage([refuel(1, 8453, true), refuel(1, 10, false)]);
-    expect(msg).toBe("Delivering gas to OP Mainnet…");
+    expect(msg).toBe("Waiting for enough gas on OP Mainnet…");
   });
 
   test("multiple pending destinations are joined", () => {
     const msg = refuelStageMessage([refuel(1, 8453, false), refuel(1, 10, false)]);
-    expect(msg).toBe("Delivering gas to Base + OP Mainnet…");
+    expect(msg).toBe("Waiting for enough gas on Base + OP Mainnet…");
   });
 
   test("all delivered → confirmation copy", () => {
-    expect(refuelStageMessage([refuel(1, 8453, true), refuel(1, 10, true)])).toBe("Gas delivered ✓");
+    expect(refuelStageMessage([refuel(1, 8453, true), refuel(1, 10, true)])).toBe("Enough gas available");
   });
 });
 

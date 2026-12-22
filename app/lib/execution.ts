@@ -52,6 +52,7 @@ import {
 } from "./errors";
 import { assertBlockFinal, NotFinalError, whenFinal } from "./finality";
 import { getNativeBalance } from "./gas";
+import { assertFunded, assertLegacyFunded, GasFundingRequired, refreshFunding } from "./gas-affordability";
 import {
   estimateChainGasCosts,
   fetchMaxFeePerGas,
@@ -396,6 +397,10 @@ function notePaid(state: ConsolidationState): void {
   if (state.payment.outcome !== "paid") state.payment = { ...state.payment, outcome: "paid" };
 }
 
+function isLocalFunding(step: TransactionStep) {
+  return step.gasFunding !== undefined && step.gasTopUpDestinations?.[0]?.chainId === step.chainId;
+}
+
 /**
  * Execute consolidation plan with dependency tracking and error handling (T014)
  * Yields state after each significant change for progress tracking and persistence.
@@ -527,6 +532,13 @@ export async function* executeConsolidationPlan(
       );
     } catch (error) {
       earlier = { kind: "failed", error };
+    }
+    if (earlier.kind === "settled" && isLocalFunding(step)) {
+      try {
+        await assertFunded(step);
+      } catch (error) {
+        earlier = { kind: "failed", error };
+      }
     }
     if (earlier.kind === "failed") {
       await describeUnsure(earlier.error, members, workingState);
@@ -801,6 +813,15 @@ export async function* executeConsolidationPlan(
         }
       }
       if (outcome?.kind === "success") {
+        if (isLocalFunding(executingStep)) {
+          try {
+            await assertFunded(executingStep);
+          } catch (error) {
+            pauseOnEarlierSend(workingState, i, [executingStep], error);
+            yield structuredClone(workingState);
+            return;
+          }
+        }
         await applyStepResults(workingState, [outcome.result], opts);
         yield structuredClone(workingState);
         continue;
@@ -871,6 +892,11 @@ export async function* executeConsolidationPlan(
         ? finished[0]
         : await executeStep(executingStep, workingState, walletClient, opts, submitted);
 
+      if (isLocalFunding(executingStep) && result.transactionHash) {
+        executingStep.transactionHash = result.transactionHash;
+        opts?.onInterimState?.(structuredClone(workingState));
+        await assertFunded(executingStep);
+      }
       // Success - create new step reference with success status. Clear any
       // retryHints and attempt, so a fresh failure starts the replacement
       // cycle anew.
@@ -1899,6 +1925,21 @@ async function tryReconcileFromChain(
         },
       };
     }
+    case "gas-topup": {
+      const value =
+        step.attempt?.sent.find((sent) => sent.hash === hash)?.gasDepositWei ??
+        state.metadata?.smart?.bundles?.[bundleKey(step)]?.gasDepositWei;
+      return {
+        kind: "success",
+        result: {
+          stepId: step.id,
+          status: "success",
+          chainId: step.chainId,
+          transactionHash: hash,
+          actualOutput: { ...step.outputToken, amount: value ?? step.outputToken.amount, provenance: step.id },
+        },
+      };
+    }
     default:
       return {
         kind: "success",
@@ -2588,6 +2629,7 @@ function buildSmartStepHooks(
   state: ConsolidationState,
   opts?: ExecuteOptions,
   item?: number,
+  gasDepositWei?: bigint,
 ): SmartStepHooks {
   const batchId = bundleKey(step, item);
   const stepIds = state.plan
@@ -2597,6 +2639,7 @@ function buildSmartStepHooks(
   return {
     getBundle: () => state.metadata?.smart?.bundles?.[batchId],
     persistBundle: (bundle: SendCallsBundleRecord) => {
+      if (gasDepositWei !== undefined) bundle = { ...bundle, gasDepositWei };
       const record = bundle.status === "failed" ? { ...bundle, proven: true } : bundle;
       state.metadata = {
         ...state.metadata,
@@ -2704,7 +2747,7 @@ const buildGate = (
   state: ConsolidationState,
   walletClient: WalletClient<HttpTransport, Chain, Account>,
   opts?: ExecuteOptions,
-  more: Pick<StepGateOptions, "item" | "callKeys" | "counted"> = {},
+  more: Pick<StepGateOptions, "item" | "callKeys" | "counted" | "assertReady"> = {},
 ): SendGate =>
   stepGate(step, state, {
     ...more,
@@ -3076,17 +3119,6 @@ async function executeStep(
       const paid =
         order.length === 1 ? new Map<number, Hex | undefined>() : await paidDeposits(step, state, step.retryHints);
 
-      // Get fresh refuel quotes (Gas.zip, Delora fallback) only for
-      // cross-chain destinations — target-output quoting so cross-token pairs
-      // like ETH→POL are priced correctly.
-      const quotes = await Promise.all(
-        order.map((dest, item) =>
-          dest.chainId === sourceChainId || paid.has(item)
-            ? undefined
-            : getGasRefuelQuote(sourceChainId, dest.chainId, BigInt(dest.amountWei), sourceAddress, dest.address),
-        ),
-      );
-
       const txClient = walletClient;
       try {
         await txClient.switchChain({ id: sourceChainId });
@@ -3094,6 +3126,18 @@ async function executeStep(
         await txClient.addChain({ chain: sourceChain });
       }
 
+      // Each funding step has its own deposits: what the others sent stays in the run's record.
+      const othersRefuels = (state.metadata?.gasRefuels ?? []).filter(({ stepId }) => stepId && stepId !== step.id);
+      const funding = step.gasFunding ? await refreshFunding(step, state) : undefined;
+      if (funding?.deficitWei === 0n) {
+        return {
+          stepId: step.id,
+          status: "success",
+          chainId: step.chainId,
+          actualOutput: { ...step.outputToken, amount: 0n, provenance: step.id },
+          metadataPatch: { gasRefuels: othersRefuels },
+        };
+      }
       const gasRefuels: GasRefuelRecord[] = [];
       for (const [item, hash] of paid) {
         // Saved with the hash or bundle id. A same-chain deposit has none, nor
@@ -3107,6 +3151,28 @@ async function executeStep(
           );
         if (saved) gasRefuels.push({ ...saved, txHash: hash ?? saved.txHash });
       }
+      // Older plans approved only the aggregate. Deduct confirmed calls before
+      // quoting anything else. An unknown prior spend leaves no usable approval.
+      let remaining = step.inputTokens[0].amount;
+      for (const [item, hash] of paid) {
+        const dest = order[item];
+        let cost =
+          dest.chainId === sourceChainId
+            ? dest.amountWei
+            : gasRefuels.find((r) => r.toChainId === dest.chainId && isAddressEqual(r.toAddress, dest.address))
+                ?.depositWei;
+        // The wallet never gave its hash when it said "nonce too low", so nothing was saved with it. The transaction
+        // itself says what it paid, unless something wrapped it.
+        if (cost === undefined && hash && !sourceIsSmart) {
+          const tx = await retryOnRateLimit(() => getPublicClient(sourceChainId).getTransaction({ hash }));
+          if (tx.from && isAddressEqual(tx.from, sourceAddress)) cost = String(tx.value);
+        }
+        if (typeof cost !== "string" || !/^[1-9]\d{0,77}$/.test(cost) || BigInt(cost) > remaining) {
+          remaining = 0n;
+          break;
+        }
+        remaining -= BigInt(cost);
+      }
       // The saved nonce belongs to the deposit that was asked for last.
       const hintedItem = step.attempt?.item ?? order.findIndex((_, item) => !paid.has(item));
       let totalValue = 0n;
@@ -3115,18 +3181,23 @@ async function executeStep(
       // The refuel record is saved together with the hash (or bundle id), so a
       // resumed run knows what to wait for.
       const keepRefuel = (refuel: GasRefuelRecord) => {
-        state.metadata = { ...state.metadata, gasRefuels: [...gasRefuels, refuel] };
+        state.metadata = { ...state.metadata, gasRefuels: [...othersRefuels, ...gasRefuels, refuel] };
       };
       const send = async (
         item: number,
         call: { to: Address; data: Hex; value: bigint },
         refuel?: Omit<GasRefuelRecord, "txHash">,
+        expiresAtMs?: number,
       ): Promise<void> => {
         const isFinalCall = item === order.length - 1;
         const retryHints = item === hintedItem ? step.retryHints : undefined;
         const gate = buildGate(step, state, walletClient, opts, {
           item: order.length > 1 ? item : undefined,
           counted: () => [...paid.values()].filter((hash) => hash !== undefined),
+          assertReady: () => {
+            if (expiresAtMs !== undefined && expiresAtMs <= Date.now())
+              throw new GasFundingRequired(order[item], funding?.deficitWei ?? BigInt(order[item].amountWei));
+          },
         });
         totalValue += call.value;
 
@@ -3135,7 +3206,10 @@ async function executeStep(
           const before = state.metadata?.gasRefuels;
           if (refuel) keepRefuel({ ...refuel, txHash: "" });
           try {
-            const smart = buildSmartStepHooks(step, state, opts, item);
+            // Smart wallets estimate their own wrapper, so the reserve is checked here, after the quote.
+            if (funding && (await getNativeBalance(sourceChain, sourceAddress)) < funding.reservedWei + call.value)
+              throw new GasFundingRequired(order[item], funding.deficitWei);
+            const smart = buildSmartStepHooks(step, state, opts, item, call.value);
             const sendDeposit = prepareStepSendCalls(walletClient, step, state, { ...hooks, smart, gate });
             hash = (await sendDeposit("gas-topup", sourceChainId, sourceAddress, [call]))[0] as Hex;
           } catch (error) {
@@ -3151,11 +3225,25 @@ async function executeStep(
               ...gate,
               onSent: (sent) => {
                 if (refuel) keepRefuel({ ...refuel, txHash: sent.hash });
-                gate.onSent?.(sent);
+                gate.onSent?.({ ...sent, gasDepositWei: call.value });
               },
             },
             { account: sourceAddress, ...call, chain: sourceChain },
-            { ownHints: retryHints, isFinalCall },
+            {
+              ownHints: retryHints,
+              isFinalCall,
+              checkCost: funding
+                ? (cost, balance) => {
+                    if (
+                      cost === undefined ||
+                      balance === undefined ||
+                      cost > funding.sendBudgetWei ||
+                      cost + funding.protectedWei > balance
+                    )
+                      throw new GasFundingRequired(order[item], funding.deficitWei);
+                  }
+                : undefined,
+            },
           );
           const { receipt, hash: mined } = await waitAndCheck(
             sent.hash,
@@ -3177,7 +3265,7 @@ async function executeStep(
         firstTxHash ??= hash;
         if (refuel) {
           gasRefuels.push({ ...refuel, txHash: hash });
-          state.metadata = { ...state.metadata, gasRefuels: [...gasRefuels] };
+          state.metadata = { ...state.metadata, gasRefuels: [...othersRefuels, ...gasRefuels] };
         }
       };
 
@@ -3185,30 +3273,60 @@ async function executeStep(
       // destination. Same-chain destinations get a simple native transfer.
       for (const [item, dest] of order.entries()) {
         if (paid.has(item)) continue;
-        const quote = quotes[item];
-        if (!quote) {
-          await send(item, { to: dest.address, data: "0x", value: BigInt(dest.amountWei) });
+        const target = funding?.deficitWei ?? BigInt(dest.amountWei);
+        const limit = funding?.availableWei ?? remaining;
+        if (!funding && remaining <= 0n && paid.size > 0) {
+          await assertLegacyFunded(dest, state);
           continue;
         }
-
-        // Record the destination's balance BEFORE depositing: the wait step
-        // confirms delivery when the balance clears baseline + minDelivered,
-        // independent of any provider status API.
-        const destChain = chains[dest.chainId as keyof typeof chains] as Chain;
-        const baseline = await getNativeBalance(
-          destChain,
-          dest.address,
-          transports?.[dest.chainId as keyof typeof transports],
-        );
-
-        await send(item, quote.tx, {
-          provider: quote.provider,
-          fromChainId: sourceChainId,
-          toChainId: dest.chainId,
-          toAddress: dest.address,
-          baselineWei: baseline.toString(),
-          minDeliveredWei: quote.minDeliveredWei.toString(),
+        if (dest.chainId === sourceChainId) {
+          if (target > limit) throw new GasFundingRequired(dest, target);
+          await send(item, { to: dest.address, data: "0x", value: target });
+          remaining -= target;
+          continue;
+        }
+        const baseline = funding
+          ? funding.requiredBalanceWei - target
+          : await getNativeBalance(
+              chains[dest.chainId as keyof typeof chains],
+              dest.address,
+              transports?.[dest.chainId as keyof typeof transports],
+            );
+        const quote = await getGasRefuelQuote(sourceChainId, dest.chainId, target, sourceAddress, dest.address, {
+          maxDepositWei: limit,
+          fallback: true,
+        }).catch((error) => {
+          if (!funding) throw error;
+          throw new GasFundingRequired(dest, target);
         });
+        if (
+          quote.tx.value <= 0n ||
+          quote.tx.value > limit ||
+          quote.tx.value !== quote.depositWei ||
+          (funding &&
+            (quote.fromChainId !== sourceChainId ||
+              quote.toChainId !== dest.chainId ||
+              quote.expectedWei < target ||
+              quote.expiresAtMs === undefined ||
+              quote.expiresAtMs <= Date.now()))
+        )
+          throw new GasFundingRequired(dest, target);
+        await send(
+          item,
+          quote.tx,
+          {
+            provider: quote.provider,
+            fromChainId: sourceChainId,
+            toChainId: dest.chainId,
+            toAddress: dest.address,
+            baselineWei: String(baseline),
+            depositWei: String(quote.depositWei),
+            minDeliveredWei: String(funding ? target : quote.minDeliveredWei),
+            ...(funding ? { stepId: step.id, requiredBalanceWei: String(funding.requiredBalanceWei) } : {}),
+          },
+          quote.expiresAtMs,
+        );
+        remaining -= quote.depositWei;
       }
 
       return {
@@ -3222,7 +3340,7 @@ async function executeStep(
           provenance: step.id,
         },
         transactionHash: firstTxHash as Hex,
-        metadataPatch: { gasRefuels },
+        metadataPatch: { gasRefuels: [...othersRefuels, ...gasRefuels] },
       };
     }
 
@@ -3443,26 +3561,32 @@ async function executeStep(
     }
 
     case "gas-topup-wait": {
-      const refuels = state.metadata?.gasRefuels;
+      const parent = state.plan.find((s) => s.id === step.inputTokens[0]?.provenance);
+      const refuels = state.metadata?.gasRefuels?.filter((r) =>
+        parent?.gasFunding ? r.stepId === parent.id : !r.stepId,
+      );
 
-      // If all destinations were same-chain, there are no refuels to wait for
-      if (refuels && refuels.length > 0) {
-        await Promise.all(
-          refuels.map((r) =>
-            waitForRefuelDelivery(r, undefined, undefined, (delivered) =>
-              opts?.onStepProgress?.({
-                kind: "refuel",
-                stepId: step.id,
-                txHash: r.txHash,
-                fromChainId: r.fromChainId,
-                toChainId: r.toChainId,
-                delivered,
-              }),
-            ),
-          ),
-        );
-      }
+      const report = (record: GasRefuelRecord, delivered: boolean) =>
+        opts?.onStepProgress?.({
+          kind: "refuel",
+          stepId: step.id,
+          txHash: record.txHash,
+          fromChainId: record.fromChainId,
+          toChainId: record.toChainId,
+          delivered,
+        });
 
+      // A single record reaching its saved threshold doesn't establish that
+      // all wallets can still pay at today's fee rate.
+      await Promise.all(
+        (refuels ?? []).map((r) =>
+          waitForRefuelDelivery(r, undefined, undefined, (delivered) => {
+            if (!delivered) report(r, false);
+          }),
+        ),
+      );
+      if (parent?.gasFunding) await assertFunded(parent);
+      for (const record of refuels ?? []) report(record, true);
       return {
         stepId: step.id,
         status: "success",
