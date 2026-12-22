@@ -57,7 +57,7 @@
     "superjson": "^2.2.7",
     "tailwind-merge": "^3.7.3",
     "use-local-storage-state": "^20.0.0",
-    "viem": "^2.58.14",
+    "viem": "^2.58.15",
     "wagmi": "^3.7.12"
   },
   "devDependencies": {
@@ -82,7 +82,7 @@
     "tailwindcss": "^4.3.5",
     "tw-animate-css": "^1.5.0",
     "typescript": "^7.1.2",
-    "vite": "^8.4.4",
+    "vite": "^8.4.5",
     "vitest": "^5.1.2"
   },
   "patchedDependencies": {
