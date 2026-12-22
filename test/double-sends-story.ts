@@ -9,12 +9,16 @@ import {
   type Account,
   type Address,
   type Chain,
-  ExecutionRevertedError,
+  concatHex,
   encodeFunctionData,
   erc20Abi,
+  ExecutionRevertedError,
+  hashTypedData,
   type Hex,
   type HttpTransport,
-  hashTypedData,
+  isAddressEqual,
+  numberToHex,
+  parseEventLogs,
   type WalletClient,
   zeroAddress,
 } from "viem";
@@ -85,6 +89,7 @@ import {
 import { paymentMayBeOut, paymentPause, withAlreadyPaid, withKeptMoney, withSendAgain } from "~/lib/payment-topup";
 import { getPublicClient } from "~/lib/public-client";
 import { runOutcome } from "~/lib/run-outcome";
+import { lookUpStep, stepsToLookUp } from "~/lib/look-up";
 import { mayBePosted } from "~/lib/safe";
 import { safeExecutionHooks } from "~/lib/send-fate";
 import { claimGate } from "~/lib/send-gate";
@@ -216,6 +221,14 @@ const SAYS_BOTH: Record<string, RegExp> = {
 };
 
 /** What the wallet and the service do with a request. In the random sequences that is up to chance. */
+interface LogQuery {
+  address: Address;
+  /** Only when it looks for transfers. */
+  args?: { from?: Address; to?: Address; sender?: Address };
+  fromBlock: bigint;
+  toBlock: bigint;
+}
+
 export interface Will {
   rejects: boolean;
   /** The tab closes while the wallet is asked: with `neverSends` before it sent anything, otherwise after. */
@@ -1128,6 +1141,7 @@ export class Story {
         const number = BigInt(
           named ?? blockNumber ?? (blockTag === "safe" || blockTag === "finalized" ? chain.final : chain.latest),
         );
+        if (!chain.blocks[Number(number)]) throw new Error("the node is behind: no such block");
         const transactions = chain.blocks[Number(number)].txs
           .filter(isHere)
           .map((tx) => ({ ...tx, from: realOf(tx.from), input: tx.data }));
@@ -1151,12 +1165,40 @@ export class Story {
         const found = findMined(hash);
         const tx = found?.tx ?? chain.waiting.find((one) => one.hash === hash && one.isVisible && isHere(one));
         if (!tx) throw notFound("TransactionNotFoundError");
-        return { ...tx, from: realOf(tx.from), input: tx.data, blockNumber: found ? BigInt(found.block) : null };
+        const calls = tx.bundle?.calls.map(({ value = 0n, data = "0x" }) => concatHex([numberToHex(value, { size: 32 }), data]));
+        return { ...tx, from: realOf(tx.from), input: calls ? concatHex(calls) : tx.data, blockNumber: found ? BigInt(found.block) : null };
       },
-      getLogs: async ({ fromBlock }: { fromBlock: bigint }) =>
-        network === FAR_CHAIN
+      getLogs: async ({ address, args, fromBlock, toBlock }: LogQuery) => {
+        if (args?.sender) {
+          asked("logs");
+          const wallet = this.hereOf(args.sender, network);
+          return chain.blocks.flatMap(({ txs }, block) =>
+            txs
+              .filter((tx) => isHere(tx) && tx.bundle?.account === wallet && block >= Number(fromBlock))
+              .map((tx) => ({
+                transactionHash: tx.hash,
+                blockNumber: BigInt(block),
+                args: { success: tx.status === "success" },
+              })),
+          );
+        }
+        if (args) {
+          asked("logs");
+          const blocks = chain.blocks.map(({ txs }, block) => ({ txs, block }));
+          return blocks.slice(Number(fromBlock), Number(toBlock) + 1).flatMap(({ txs, block }) =>
+            txs.filter(isHere).flatMap((tx) =>
+              parseEventLogs({ abi: erc20Abi, eventName: "Transfer", logs: this.receiptOf(tx, block).logs as never })
+                .filter((log) => isAddressEqual(log.address, address))
+                .filter((log) => !args.from || isAddressEqual(log.args.from, args.from))
+                .filter((log) => !args.to || isAddressEqual(log.args.to, args.to))
+                .map((log) => ({ ...log, blockNumber: BigInt(block), transactionHash: tx.hash })),
+            ),
+          );
+        }
+        return network === FAR_CHAIN
           ? []
-          : chain.blocks[Number(fromBlock)].txs.flatMap(({ logs }) => logs.filter(({ address }) => address === SAFE)),
+          : chain.blocks[Number(fromBlock)].txs.flatMap(({ logs }) => logs.filter((log) => log.address === SAFE));
+      },
       readContract: async (call: {
         address: Address;
         functionName: string;
@@ -2213,6 +2255,49 @@ export class Story {
     }
   }
 
+  /** The page of each ended run asks the chain what became of its steps. That is only for show, so it asks no wallet. */
+  async lookUp() {
+    for (const state of this.runs.values()) {
+      for (const step of stepsToLookUp(state)) {
+        const { asked } = this;
+        const answer = await lookUpStep(step, state, async () => (this.random.chance(0.5) ? this.wallet : undefined))
+          // The page looks again when a node is down.
+          .catch((error: Error) => ({ kind: /is down|is behind|no such block|no block \d|not found/.test(error.message) ? "down" : `${error.message} ${error.stack}` }) as never);
+        if (answer.kind.length > 9) this.problem(`looking up ${step.id} broke: ${answer.kind}`);
+        if (this.asked !== asked) this.problem(`looking up ${step.id} asked a wallet`);
+        this.answers[answer.kind] = (this.answers[answer.kind] ?? 0) + 1;
+        const wishes = wishesOfStep(step);
+        if (answer.kind === "sent" && !wishes.every((wish) => this.chain.everMoved.has(wish))) {
+          this.problem(`${step.id} of ${state.id} is shown as sent, but it never moved`);
+        }
+        // Several runs for the same can't be told apart.
+        const ran = [...this.wishesOf.values()].filter((one) => one.wishes.some((wish) => wishes.includes(wish))).length;
+        const moved = (wish: number) => this.chain.everMoved.has(wish);
+        if (answer.kind === "part" && ran === 1 && !this.hasLag && answer.moved.length !== wishes.filter(moved).length &&
+          // Of a deposit that nothing remembers, only its receiver tells, and the model has no Gas.zip.
+          !(this.isDamaged && answer.moved.length < wishes.length)
+        ) {
+          const isUndone = wishes.some((wish) => moved(wish) && !this.chain.moves().some((one) => one.wish === wish));
+          if (!isUndone) this.problem(`${step.id} of ${state.id} is shown as partly sent, but ${wishes.filter(moved)} moved`);
+        }
+        // In a run of its own, without lag, the chain has it or it hasn't.
+        const isThere = wishes.every((wish) => this.chain.moves().some((one) => one.wish === wish));
+        if (answer.kind === "waiting" && isThere && ran === 1 && !this.hasLag) {
+          this.problem(`${step.id} of ${state.id} is shown as not sent yet, but it moved`);
+        }
+        if (answer.kind !== "not-sent") continue;
+        // Shown only when it is final, so whatever this run sent for it counts, also what failed or lost its nonce.
+        for (const wish of wishes) {
+          const own = this.issued.filter((one) => one.run === state.id && one.wishes.includes(wish));
+          this.claims.push({ run: state.id, wish, hashes: own.map(({ hash }) => hash), said: "the chain shows it wasn't sent" });
+        }
+      }
+    }
+  }
+  readonly answers: Record<string, number> = {};
+  /** Whether somebody has the pages of ended runs open. */
+  isLooking = false;
+
   async tell() {
     const { random } = this;
     this.install();
@@ -2226,6 +2311,7 @@ export class Story {
       if (random.chance(0.05)) this.clearHistory();
       if (this.isMixed && random.chance(0.1)) await this.claimFromHistory();
       if (random.chance(0.6)) this.down.clear();
+      if (this.isLooking) await this.lookUp();
     }
     this.finish();
   }
@@ -2244,10 +2330,10 @@ afterEach(() => {
  * Many more: `SEEDS=20000 bun run test:unit --run app/lib/double-sends-random-1.test.ts`. Also `FROM=` for the first
  * and `MIXED=1` for mixed ones. One of them again, with what happened: `SEED=123`. Only the first file listens to these.
  */
-export function randomStories(from: number, to: number, isMixed: boolean) {
+export function randomStories(from: number, to: number, isMixed: boolean, isLooking = false) {
   const { SEED, SEEDS, FROM, MIXED } = process.env;
   const isChosen = SEED !== undefined || SEEDS !== undefined || FROM !== undefined || MIXED !== undefined;
-  const isFirst = from === 1 && !isMixed;
+  const isFirst = from === 1 && !isMixed && !isLooking;
   let [first, last, mixed] = [from, to, isMixed];
   if (isChosen) {
     first = Number(SEED ?? FROM ?? 1);
@@ -2256,14 +2342,17 @@ export function randomStories(from: number, to: number, isMixed: boolean) {
   }
 
   test.skipIf(isChosen && !isFirst)(
-    `no money moves twice unless the person chose it: ${mixed ? "mixed " : ""}seeds ${first} to ${last}`,
+    `no money moves twice unless the person chose it${isLooking ? ", with looks" : ""}: ${mixed ? "mixed " : ""}seeds ${first} to ${last}`,
     { timeout: 0 },
     async () => {
       const problems: string[] = [];
+      const answers: Record<string, number> = {};
       for (let seed = first; seed <= last; seed++) {
         const story = new Story(seed, undefined, mixed);
+        story.isLooking = isLooking;
         try {
           await story.tell();
+          for (const [kind, count] of Object.entries(story.answers)) answers[kind] = (answers[kind] ?? 0) + count;
           if (SEED !== undefined) process.stdout.write(`${story.log.join("\n")}\n`);
         } catch (error) {
           problems.push(
@@ -2275,6 +2364,8 @@ export function randomStories(from: number, to: number, isMixed: boolean) {
       }
       const summary = problems.map((text) => text.split("\n")[0]).join("\n");
       expect(problems.length, `${problems.length} of ${last - first + 1}\n${summary}\n\n${problems[0] ?? ""}`).toBe(0);
+      // Otherwise the looks prove nothing.
+      if (isLooking) for (const kind of ["sent", "not-sent", "waiting", "part"]) expect(answers[kind]).toBeGreaterThan(0);
     },
   );
 }

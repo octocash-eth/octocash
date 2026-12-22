@@ -6,7 +6,7 @@ import { RunReview } from "~/components/run/run-review";
 import { SiteHeader } from "~/components/site";
 import { SolidArrow } from "~/components/ui/solid-arrow";
 import { priceKey } from "~/lib/run-record";
-import type { ConsolidationState, TokenAmount, TransactionStep } from "~/lib/types";
+import type { ConsolidationState, StepAnswer, TokenAmount, TransactionStep } from "~/lib/types";
 import { generateMeta } from "~/utils/meta";
 
 export function meta() {
@@ -969,7 +969,80 @@ const paymentState: ConsolidationState = {
     }),
   ],
 };
+/** A skipped step that may have been sent, with each thing that the chain can say about it. */
+const LOOKS: StepAnswer[] = [
+  { kind: "sent", hash: `0x${"ab".repeat(32)}`, isFinal: true },
+  { kind: "not-sent" },
+  { kind: "checking" },
+  { kind: "waiting" },
+  { kind: "part", moved: [{ token: USDC_ETHEREUM, amount: 60_000000n }] },
+];
+const lookedUpState: ConsolidationState = {
+  ...reviewState,
+  id: "looked-up",
+  status: "partial",
+  answers: Object.fromEntries(LOOKS.map((answer) => [answer.kind, answer])),
+  plan: LOOKS.map((answer, index) => ({
+    ...pending({
+      id: answer.kind,
+      type: "swap",
+      chainId: 1,
+      inputTokens: [{ ...sold[index], chainId: 1 }],
+      outputToken: usdc(1, USDC_ETHEREUM, 100 * (index + 1)),
+    }),
+    status: "skipped" as const,
+    error: { code: "TIMEOUT", title: "Transaction took too long", message: "" } as TransactionStep["error"],
+  })),
+};
+/** Tokens of which only a part was, or will be, moved. */
+const partsPlan = [
+  pending({
+    id: "stays",
+    type: "swap",
+    chainId: 1,
+    inputTokens: [{ ...sold[1], chainId: 1, amount: (sold[1].amount * 2n) / 3n }],
+    outputToken: usdc(1, USDC_ETHEREUM, 207),
+  }),
+  pending({
+    id: "part",
+    type: "swap",
+    chainId: 1,
+    inputTokens: [{ ...sold[0], chainId: 1 }],
+    outputToken: usdc(1, USDC_ETHEREUM, 900),
+  }),
+];
+const partsReview: ConsolidationState = {
+  ...reviewState,
+  id: "parts-review",
+  plan: partsPlan,
+  sourceTokens: [
+    { ...sold[1], chainId: 1 },
+    { ...sold[0], chainId: 1 },
+  ],
+};
+const partsDone: ConsolidationState = {
+  ...partsReview,
+  id: "parts-done",
+  status: "partial",
+  answers: { part: { kind: "part", moved: [{ token: sold[0].token, amount: sold[0].amount / 2n }] } },
+  plan: [
+    { ...partsPlan[0], status: "success" },
+    {
+      ...partsPlan[1],
+      status: "skipped",
+      error: { code: "TIMEOUT", title: "", message: "" } as TransactionStep["error"],
+    },
+  ],
+};
 mockScenarios.push(
+  { id: "parts-review", title: "Review of parts", description: "A part stays", state: partsReview },
+  {
+    id: "parts-done",
+    title: "Parts, after the run",
+    description: "A part stayed, a part isn't sent",
+    state: partsDone,
+  },
+  { id: "looked-up", title: "Skipped steps, looked up", description: "One for each answer", state: lookedUpState },
   { id: "review", title: "Review", description: "Eight tokens, before the start", state: reviewState },
   { id: "review-payment", title: "Review of a payment", description: "To someone else", state: paymentState },
 );
@@ -980,7 +1053,7 @@ function MockRun({ state: mock }: { state: ConsolidationState }) {
     ...mock,
     // The scenarios only have a plan; what enters it from outside is what was selected.
     sourceTokens:
-      mock.status === "ready"
+      mock.status === "ready" || mock.id === partsDone.id
         ? mock.sourceTokens
         : mock.plan.flatMap((step) => step.inputTokens).filter((input) => input.provenance === undefined),
     destinationIsOwn: true,

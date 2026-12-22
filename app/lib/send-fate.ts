@@ -124,9 +124,7 @@ async function isApproval({ chainId, hashes }: OpenSend): Promise<boolean> {
 }
 
 /** `since`: when it can first have sent something. With `isLook` nobody hears the answer, so nothing is noted. */
-type Owner = Pick<OpenSend, "runId" | "stepIds"> & { since: number; isLook?: boolean };
-
-const ownerOfSend = ({ runId, stepIds, askedAt }: OpenSend): Owner => ({ runId, stepIds, since: askedAt });
+export type Owner = Pick<OpenSend, "runId" | "stepIds"> & { since: number; isLook?: boolean };
 
 /** A damaged record in History has no steps, or some that can't be read. */
 const stepsOf = (state: ConsolidationState): TransactionStep[] =>
@@ -344,10 +342,12 @@ export function hasNearer(
   );
 }
 
-export async function settleSend(
-  found: OpenSend,
-  walletClient?: WalletClient<HttpTransport, Chain, Account>,
-): Promise<SendFate> {
+/** All that is needed of a smart wallet here, so nothing can be sent with it. */
+export type SendWallet = Pick<WalletClient<HttpTransport, Chain, Account>, "getCallsStatus">;
+
+/** `isLook`: only to show it, so what it finds doesn't count for `found` from then on. */
+export async function settleSend(found: OpenSend, walletClient?: SendWallet, isLook = false): Promise<SendFate> {
+  const ownerOfSend = ({ runId, stepIds, askedAt }: OpenSend): Owner => ({ runId, stepIds, since: askedAt, isLook });
   const { chainId, wallet, safe } = found;
   try {
     if (found.isSmart) return await settleSmartSend(found, walletClient);
@@ -437,10 +437,7 @@ export async function settleSend(
 }
 
 /** Only the wallet itself knows what became of its calls. */
-async function settleSmartSend(
-  send: OpenSend,
-  walletClient?: WalletClient<HttpTransport, Chain, Account>,
-): Promise<SendFate> {
+async function settleSmartSend(send: OpenSend, walletClient?: SendWallet): Promise<SendFate> {
   if (!send.bundleId || !walletClient) return { kind: "unknown", send };
   const { status, receipts = [] } = await walletClient.getCallsStatus({ id: send.bundleId });
   const last = receipts.at(-1);

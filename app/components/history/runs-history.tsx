@@ -22,6 +22,7 @@ import {
 import { useActiveRun } from "~/context/run-provider";
 import { useConsolidationRecords } from "~/hooks/use-consolidation-records";
 import { useHistoryEntries } from "~/hooks/use-history-entries";
+import { useLookedUpEntries } from "~/hooks/use-looked-up";
 import type { HistoryEntry } from "~/lib/history-entry";
 import { currentRunLock } from "~/lib/run-lock";
 import { type RunScope, runScope, scopeKey } from "~/lib/run-scope";
@@ -52,7 +53,8 @@ export function RunsHistory({ scope, headingLevel: Heading }: RunsHistoryProps) 
   const title = useRef<HTMLHeadingElement>(null);
   const all = useHistoryEntries();
   const key = scopeKey(scope);
-  const entries = useMemo(() => all.filter((entry) => scopeKeyOf(entry.state) === key), [all, key]);
+  const own = useMemo(() => all.filter((entry) => scopeKeyOf(entry.state) === key), [all, key]);
+  const entries = useLookedUpEntries(own);
   // Only what this list shows is deleted. A record that can't be read at all is the main History's.
   const otherIds = useMemo(
     () =>

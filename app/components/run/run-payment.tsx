@@ -7,6 +7,7 @@ import { Button } from "~/components/ui/button";
 import { supportedChains } from "~/data/supported-chains";
 import { formatPaymentAmount } from "~/hooks/use-payment-form";
 import { useTopUpSuggestion } from "~/hooks/use-top-up-suggestion";
+import { lookTitle } from "~/lib/look-words";
 import { formatExactAmount, gatheredAmount, paymentNeed, paymentStep } from "~/lib/payment";
 import { missingText, paymentMayBeOut, withKeptMoney } from "~/lib/payment-topup";
 import { runOutcome } from "~/lib/run-outcome";
@@ -431,7 +432,7 @@ export function paymentResultTitle(state: ConsolidationState): string {
   const fate = payment?.fate;
   if (payment && steps.get(payment.step.id)?.undone) return "The network undid this payment";
   if (fate === "done") return `Sent ${paymentText(state)}`;
-  return fate === "unsure" ? "We can't tell if this payment was sent" : "Not sent";
+  return fate === "unsure" && payment ? lookTitle(steps.get(payment.step.id)?.look, "this payment") : "Not sent";
 }
 
 /** Where to see the payment on the chain, once it went out. */

@@ -1,4 +1,4 @@
-import { zeroAddress } from "viem";
+import { isAddressEqual, zeroAddress } from "viem";
 import { gnosis } from "viem/chains";
 import { isSmartAccount, toAccountsMap } from "./accounts";
 import { allSends, isPosted, mayTryLand, type OpenSend, openSends, undoneIn } from "./open-sends";
@@ -11,6 +11,7 @@ import {
   type ConsolidationState,
   ERROR_CODES,
   type SendAttempt,
+  type StepAnswer,
   type TokenAmount,
   type TransactionStep,
 } from "./types";
@@ -52,10 +53,14 @@ export interface PaymentOutcome {
  */
 export type StepFate = "done" | "open" | "not-sent" | "short" | "unsure";
 
+export type Look = Exclude<StepAnswer["kind"], "sent" | "not-sent">;
+
 export interface StepOutcome {
   fate: StepFate;
   /** It may have been sent, also when it can still be tried again. */
   mayBeSent: boolean;
+  /** How far looking it up came, for one that nobody can tell about. Absent when nobody looks. */
+  look?: Look;
   /** It was done, and the network undid that: it may still go through (`open`), or something else took its place. */
   undone?: "open" | "lost";
   /** Where to look, also when the step isn't done. */
@@ -82,6 +87,8 @@ export interface SourceOutcome {
   forFeesElsewhere: bigint;
   feeChainIds: number[];
   unsure: bigint;
+  /** About what is `unsure`. */
+  look?: Look;
   short: bigint;
   /** It isn't known whether what is kept is still in the wallet. */
   isPlaceUnknown?: true;
@@ -110,6 +117,7 @@ export type Leftover = {
   | {
       /** Was to go into a skipped step that may have been sent. For a claim with the chain it left. */ kind: "unsure";
       fromChainId?: number;
+      look?: Look;
     }
   | { /** Was to go into a step that was skipped because the wallet held less. */ kind: "short" }
 );
@@ -359,9 +367,12 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
 
   for (const step of plan) {
     const undone = step.status === "success" ? undoneIn(state.id, step.id) : undefined;
-    const isDone = step.status === "success" && !undone;
+    const answer = state.answers?.[step.id];
+    const sent = answer?.kind === "sent" ? answer : undefined;
+    const isDone = (step.status === "success" && !undone) || sent !== undefined;
     const mayBeSent =
       !isDone &&
+      answer?.kind !== "not-sent" &&
       undone !== "lost" &&
       step.status !== "executing" &&
       (!isSurelyUnsent(state, step) || wentThroughLater(state, step));
@@ -375,7 +386,7 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
       ? "done"
       : !isLeftOut
         ? "open"
-        : mayBeSent || (isOver && step.status === "executing")
+        : mayBeSent || (isOver && step.status === "executing" && answer?.kind !== "not-sent")
           ? "unsure"
           : isShort(step)
             ? "short"
@@ -385,8 +396,10 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
       fate,
       ...(undone ? { undone } : {}),
       mayBeSent: isUnsure,
+      ...(isUnsure ? lookIn(answer) : {}),
       // The approval before a payment that was never made isn't what this step did.
-      hash: isDone || isUnsure || step.status === "executing" ? hashOf(state, step) : sentHash(state, step),
+      hash:
+        sent?.hash ?? (isDone || isUnsure || step.status === "executing" ? hashOf(state, step) : sentHash(state, step)),
       paysGas:
         !WAIT_STEPS.has(step.type) &&
         (isDone || fate === "open" || isUnsure || step.attempt !== undefined || sentHash(state, step) !== undefined),
@@ -414,13 +427,14 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
     });
     const shown = { ...step, inputTokens: shownInputs as TransactionStep["inputTokens"] };
 
-    const actual = state.results[step.id]?.actualOutput?.amount;
+    const actual = sent ? sent.output : state.results[step.id]?.actualOutput?.amount;
     if (isDone && step.type === "gas-topup" && actual !== undefined) {
       shown.inputTokens = [{ ...step.inputTokens[0], amount: actual }];
       if (actual === 0n) common.paysGas = false;
     }
     let output: bigint | undefined;
-    if (!isCut) output = actual ?? step.outputToken.amount;
+    if (sent) output = actual;
+    else if (!isCut) output = actual ?? step.outputToken.amount;
     // The executor falls back on the planned amount when it can't read the real one, and that was for all inputs.
     else if (actual !== undefined && actual !== step.uncutOutput) output = actual;
     else if (step.inputTokens.length > 0 && givesItsInputs(shown) && areInputsKnown) output = total(shownInputs);
@@ -440,7 +454,9 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
   for (const source of sources) {
     received += source.there;
     for (const kind of ["kept", "unsure", "short"] as const) {
-      if (source[kind] > 0n) leftovers.push({ kind, token: { ...source.token, amount: source[kind] } });
+      if (source[kind] === 0n) continue;
+      const token = { ...source.token, amount: source[kind] };
+      leftovers.push(kind === "unsure" ? { kind, token, ...lookOf([source]) } : { kind, token });
     }
   }
 
@@ -457,9 +473,16 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
 
     const unknown = isOutputKnown ? {} : ({ isAmountUnknown: true } as const);
     const fates = takers.map((taker) => steps.get(taker.id)?.fate);
+    const looks = lookOf(takers.flatMap((taker) => steps.get(taker.id) ?? []));
     const hasArrived = pay ? false : destinationToken.railgunAddress ? step.type === "shield" : isAtDestination(token);
     if (fates.includes("unsure"))
-      leftovers.push({ kind: "unsure", token, ...(isAcross ? { fromChainId: step.chainId } : {}), ...unknown });
+      leftovers.push({
+        kind: "unsure",
+        token,
+        ...(isAcross ? { fromChainId: step.chainId } : {}),
+        ...unknown,
+        ...looks,
+      });
     else if (isAcross && step.type === "gnosis-bridge" && token.chainId === gnosis.id)
       leftovers.push({ kind: "arriving", token, fromChainId: step.chainId, ...unknown });
     else if (isAcross) leftovers.push({ kind: "in-bridge", token, fromChainId: step.chainId, ...unknown });
@@ -536,6 +559,15 @@ function paymentOutcome(
   return { step: pay, fate, isEstimate, ...(stays >= 0n ? { stays } : {}) };
 }
 
+const lookIn = (answer: StepAnswer | undefined): { look?: Look } =>
+  !answer || answer.kind === "sent" || answer.kind === "not-sent" ? {} : { look: answer.kind };
+
+/** About several at once: what isn't known yet comes first. */
+function lookOf(all: { look?: Look }[]): { look?: Look } {
+  const look = (["checking", "part", "waiting"] as const).find((one) => all.some((item) => item.look === one));
+  return look ? { look } : {};
+}
+
 /** Where each part of the selected tokens went. */
 function divideSources(
   state: ConsolidationState,
@@ -544,7 +576,7 @@ function divideSources(
   isAtDestination: (token: TokenAmount) => boolean,
 ): SourceOutcome[] {
   const { sourceTokens, plan } = state;
-  type Part = Exclude<keyof SourceOutcome, "token" | "feeChainIds" | "isPlaceUnknown">;
+  type Part = Exclude<keyof SourceOutcome, "token" | "feeChainIds" | "isPlaceUnknown" | "look">;
   const PART: Record<StepFate, Part> = {
     done: "used",
     open: "used",
@@ -553,7 +585,7 @@ function divideSources(
     unsure: "unsure",
   };
   const keyOf = (token: TokenAmount) => `${priceKey(token)}:${token.walletAddress.toLowerCase()}`;
-  const demands = new Map<string, { part: Part; amount: bigint; chainIds?: number[] }[]>();
+  const demands = new Map<string, { part: Part; amount: bigint; chainIds?: number[]; look?: Look }[]>();
   const gasPayers = new Set<string>();
   // First what moves, then the gas for other chains: that can come from what wasn't selected. The other steps that
   // aren't moving ones (waits, attestations) only take what a step before them made, and never send.
@@ -565,10 +597,24 @@ function divideSources(
       // A top-up that may have been sent may also still be in the wallet.
       const isGas = !isMoving && outcome.fate !== "unsure";
       const chainIds = isGas ? (step.gasTopUpDestinations ?? []).map(({ chainId }) => chainId) : undefined;
+      const answer = state.answers?.[step.id];
+      const moved = outcome.fate === "unsure" && answer?.kind === "part" ? answer.moved.map((one) => ({ ...one })) : [];
       for (const input of step.inputTokens) {
+        const left = moved.find(({ token }) => isAddressEqual(token, input.token));
+        const isAllGone = left !== undefined && left.amount >= input.amount;
+        const gone = isAllGone ? input.amount : (left?.amount ?? 0n);
+        if (left) left.amount -= gone;
         if (input.provenance !== undefined) continue;
         const queue = demands.get(keyOf(input)) ?? [];
-        queue.push({ part: isGas ? "forFeesElsewhere" : PART[outcome.fate], amount: input.amount, chainIds });
+        if (gone > 0n) queue.push({ part: "used", amount: gone });
+        if (gone < input.amount) {
+          queue.push({
+            part: isGas ? "forFeesElsewhere" : PART[outcome.fate],
+            amount: input.amount - gone,
+            chainIds,
+            look: outcome.look === "part" ? "waiting" : outcome.look,
+          });
+        }
         demands.set(keyOf(input), queue);
       }
     }
@@ -598,6 +644,7 @@ function divideSources(
       const part = isCovered ? demand.amount : rest;
       if (part === 0n) continue;
       outcome[demand.part] += part;
+      if (demand.part === "unsure") Object.assign(outcome, lookOf([outcome, demand]));
       demand.amount -= part;
       rest -= part;
       if (demand.chainIds) outcome.feeChainIds = [...new Set([...outcome.feeChainIds, ...demand.chainIds])];
@@ -634,6 +681,7 @@ function mergeSources(outcomes: SourceOutcome[], keyOf: (token: TokenAmount) => 
       forFeesElsewhere: first.forFeesElsewhere + outcome.forFeesElsewhere,
       feeChainIds: [...new Set([...first.feeChainIds, ...outcome.feeChainIds])],
       unsure: first.unsure + outcome.unsure,
+      ...lookOf([first, outcome]),
       short: first.short + outcome.short,
     });
   }

@@ -18,6 +18,7 @@ import { useFormatFiat } from "~/context/currency-provider";
 import { safeAppQueueUrl } from "~/data/safe-contracts";
 import { supportedChains } from "~/data/supported-chains";
 import type { LiveProgress, StepLiveProgress } from "~/hooks/use-consolidation-execution";
+import { lookLabel, lookLine } from "~/lib/look-words";
 import { formatExactAmount } from "~/lib/payment";
 import { runOutcome, type StepOutcome } from "~/lib/run-outcome";
 import { type StepTense, type StepWord, stepFeeUsd, stepWords } from "~/lib/run-totals";
@@ -43,7 +44,7 @@ const INTERRUPTED = { label: "Interrupted", Icon: CirclePause, className: "text-
 
 /** Not a cross: that would say that it failed. */
 const UNSURE = {
-  label: "Not sure if it was sent",
+  label: "May have been sent",
   Icon: TriangleAlert,
   className: "text-yellow-900 dark:text-yellow-500",
 };
@@ -141,10 +142,13 @@ function signatureMark(state: ConsolidationState, index: number): string | null 
 }
 
 function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrapsLink }: StepRowProps) {
-  const { step, mayBeSent, hash, undone } = outcome;
+  const { step, fate, mayBeSent, look, hash, undone } = outcome;
+  // Skipped, and the chain shows that it went through.
+  const isDoneAfterAll = fate === "done" && step.status !== "success";
+  const isShownUnsent = state.answers?.[step.id]?.kind === "not-sent";
   const isInterrupted = isStopped && step.status === "executing";
   const isBusy = step.status === "executing" && !isStopped;
-  const isDone = step.status === "success" && !undone;
+  const isDone = fate === "done";
   const tense: StepTense = isDone ? "did" : isBusy ? "doing" : "will";
   const { what, where } = stepWords(outcome, tense);
   const held = wait && (step.status === "failed" || isInterrupted) ? heldStatus(wait) : null;
@@ -152,13 +156,15 @@ function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrap
     ? held
     : undone
       ? { ...UNSURE, label: "Undone by the network" }
-      : mayBeSent
-        ? UNSURE
-        : isInterrupted
-          ? INTERRUPTED
-          : step.status === "pending"
-            ? undefined
-            : STATUS[step.status];
+      : isDoneAfterAll
+        ? STATUS.success
+        : mayBeSent
+          ? { ...(look === "checking" ? STATUS.executing : UNSURE), ...(look ? { label: lookLabel(look) } : {}) }
+          : isInterrupted
+            ? INTERRUPTED
+            : step.status === "pending"
+              ? undefined
+              : STATUS[step.status];
   const explorer = supportedChains.find(({ id }) => id === step.chainId)?.explorerUrl;
   const txUrl = hash && explorer ? `${explorer}/tx/${hash}` : undefined;
   const isLinkBelow = wrapsLink && txUrl !== undefined;
@@ -202,8 +208,13 @@ function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrap
           <Words words={where} isPlace />
         </span>
         {step.gasFunding && !isDone && step.status !== "skipped" && <GasDepositDetails step={step} />}
-        {mayBeSent && step.status === "skipped" && (
-          <p className="text-[13px] text-muted-foreground">Skipped. We can't tell if this was sent.</p>
+        {mayBeSent && step.status === "skipped" && look !== "checking" && (
+          <p className="text-[13px] text-muted-foreground">Skipped. {lookLine(look)}</p>
+        )}
+        {(isDoneAfterAll || isShownUnsent) && (
+          <p className="text-[13px] text-muted-foreground">
+            {isDoneAfterAll ? "This went through after you skipped it." : "Nothing was sent."}
+          </p>
         )}
         {undone && (
           <p className="text-[13px] text-muted-foreground">
@@ -240,7 +251,6 @@ function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrap
 
 function StepAside({ fee, status, txUrl }: { fee?: number; status: StepStatus; txUrl?: string }) {
   const formatFiat = useFormatFiat();
-  // Of a step that isn't done it tells where to look.
   if (txUrl) {
     return (
       <a href={txUrl} target="_blank" rel="noopener noreferrer" className={linkClass}>

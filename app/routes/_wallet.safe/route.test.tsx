@@ -41,6 +41,7 @@ vi.mock("~/lib/api/safe-transaction-service", async (importOriginal) => ({
 }));
 vi.mock("wagmi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wagmi")>()),
+  useConfig: () => ({}),
   useAccount: () => ({ addresses: [] }),
   // Only the address field asks it, for ENS names.
   usePublicClient: () => ({ getEnsName: async () => null, getEnsAddress: async () => null }),

@@ -1,5 +1,5 @@
 import { ChevronLeft, Loader2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { useAccount } from "wagmi";
 import { homeOf, usedText, useOtherRun } from "~/components/run/run-layout";
@@ -20,6 +20,7 @@ import { ownDestination } from "~/context/tab-runs";
 import { usePriceMap } from "~/context/token-price-provider";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { useIsHydrated } from "~/hooks/use-is-hydrated";
+import { useLookedUp } from "~/hooks/use-looked-up";
 import { withPaymentRaised } from "~/hooks/use-payment-form";
 import { useSafeWait } from "~/hooks/use-safe-wait";
 import { toAccountsRecord } from "~/lib/accounts";
@@ -79,7 +80,13 @@ export default function RunPage() {
   const id = isHydrated ? searchParams.get("id") : null;
   const view = useRun(id);
   const isLoading = !isHydrated || view.isChecking;
-  const state = useShownState(view);
+  const shown = useShownState(view);
+  const ended = useMemo(
+    () => (!isLoading && view.phase === "done" && shown ? [shown] : []),
+    [isLoading, view.phase, shown],
+  );
+  const [lookedUp] = useLookedUp(ended);
+  const state = lookedUp ?? shown;
   // A tab of an older version may still be busy with it: then the page asks for that first.
   const stopped = !isLoading && view.phase === "paused" && !view.mayRunInOlderTab ? state : null;
   const wait = useSafeWait(stopped);

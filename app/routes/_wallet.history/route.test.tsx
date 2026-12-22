@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { stringify } from "superjson";
@@ -18,7 +18,7 @@ import {
 import { allSends, forgetUnsavedSends } from "~/lib/open-sends";
 import { ACTIVE_RUN_KEY, acquireRunLock } from "~/lib/run-lock";
 import { readSafeInfo } from "~/lib/safe";
-import type { ConsolidationState } from "~/lib/types";
+import type { ConsolidationState, StepAnswer } from "~/lib/types";
 import History, { meta } from "./route";
 
 // The real records, in the real localStorage; only the wallet and the run that is going on are replaced.
@@ -26,6 +26,7 @@ const active = vi.hoisted(() => ({ run: null as { id: string; kind: "consolidati
 vi.mock("~/context/run-provider", () => ({ useActiveRun: () => active.run }));
 vi.mock("wagmi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wagmi")>()),
+  useConfig: () => ({}),
   useAccount: () => ({ addresses: [WALLET_A], isConnected: true }),
   useEnsName: () => ({ data: undefined }),
   useEnsAddress: () => ({ data: undefined }),
@@ -86,6 +87,26 @@ const toggleOf = (card: HTMLElement) => within(card).getByRole("button", { name:
 const stepsIn = (card: HTMLElement) => within(card).findByRole("region", { name: "Steps" });
 const search = () => screen.getByRole("textbox", { name: "Search history" });
 const storedIds = () => Object.keys(getSnapshot()).sort();
+
+const looks = vi.hoisted(() => ({ asked: [] as string[], answer: { kind: "checking" } as StepAnswer }));
+vi.mock("~/lib/look-up", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/lib/look-up")>()),
+  lookUpStep: vi.fn(async (_step: unknown, { id }: ConsolidationState) => {
+    looks.asked.push(id);
+    return looks.answer;
+  }),
+}));
+
+test("a payment that may have been sent is looked up, and the card says what the chain does", async () => {
+  looks.answer = { kind: "sent", hash: `0x${"cd".repeat(32)}`, isFinal: true };
+  show(payment("unsure", { id: "maybe" }), consolidation({ id: "done", updatedAt: 1 }));
+  await waitFor(() => expect(screen.getAllByRole("img", { name: "Completed" })).toHaveLength(2));
+  expect(document.body.textContent).not.toMatch(/Not confirmed|Checking/);
+  expect(looks.asked).toEqual(["maybe"]);
+  // The answer is only for the page.
+  expect(getSnapshot().maybe).not.toHaveProperty("answers");
+  expect(getSnapshot().maybe.status).toBe("partial");
+});
 
 const paused = (id: string) => consolidation({ id, status: "paused" });
 /** Opens the menu and its question. */

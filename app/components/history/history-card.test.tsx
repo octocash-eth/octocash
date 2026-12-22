@@ -139,7 +139,7 @@ describe("closed card", () => {
     expect(done).not.toHaveTextContent("Completed");
     const others: [ConsolidationState, label: string, sentence: string][] = [
       [payment("not-sent"), "Not sent", "The payment wasn't sent: less arrived than it needs."],
-      [payment("unsure"), "Not certain", "We can't tell if this payment was sent."],
+      [payment("unsure"), "Not confirmed", "Checking if this payment was sent."],
       [
         payment("short"),
         "Paused",
@@ -194,7 +194,7 @@ describe("closed card", () => {
 
   test("an amount that isn't certain isn't shown as exact", () => {
     const { card } = show(payment("unsure"));
-    expect(card).toHaveTextContent("Not certain");
+    expect(card).toHaveTextContent("Not confirmed");
     expect(card).not.toHaveTextContent("2,000.00");
     expect(card).toHaveTextContent("$2,007.62 used");
     document.body.innerHTML = "";
@@ -334,7 +334,7 @@ describe("open card", () => {
 
   test("a payment nobody can confirm gives no amount", async () => {
     await showOpen(payment("unsure"));
-    expect(section("They received").getByText("Not certain:")).toBeInTheDocument();
+    expect(section("They received").getByText("Not confirmed:")).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "You kept" })).not.toBeInTheDocument();
   });
 
@@ -453,7 +453,7 @@ describe("a claim that the first version saved without inputs", () => {
     ["pending", { status: "pending" }, "~100.00 USDC", "You receive", "~100.00"],
     ["failed", { status: "failed", error: timeout }, "~100.00 USDC", "You receive", "~100.00"],
     ["skipped", { status: "skipped" }, "~0.00 USDC", "You receive", "~0.00"],
-    ["skipped, maybe sent", { status: "skipped", error: timeout }, "Not certain", "You receive", "Not certain:"],
+    ["skipped, maybe sent", { status: "skipped", error: timeout }, "Not confirmed", "You receive", "Not confirmed:"],
     ["done", { status: "success" }, "100.00 USDC", "You received", "100.00"],
   ] as const)("%s: the amount, and no value that was never saved", async (_, claim, result, title, amount) => {
     const { card } = await showOpen(firstVersionClaim(claim));

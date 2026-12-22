@@ -470,7 +470,20 @@ export interface PaymentRecord {
 /**
  * Main state object for consolidation (persisted to localStorage)
  */
+/**
+ * What the chain says about a step of an ended run that may have been sent (look-up.ts). `waiting`: it isn't there, and
+ * can still come. `part`: only this much of its tokens left, and the rest is as with `waiting`. `checking`: nobody knows
+ * yet. `output`: what it gave, when that is known. `isFinal`: its block can't be undone any more.
+ */
+export type StepAnswer =
+  | { kind: "sent"; hash: Hex; output?: bigint; isFinal: boolean }
+  | { kind: "not-sent" }
+  | { kind: "part"; moved: { token: Address; amount: bigint }[] }
+  | { kind: "checking" | "waiting" };
+
 export interface ConsolidationState {
+  // Only on what a page shows, by step id. Never saved: the chain is asked again each time.
+  answers?: Record<string, StepAnswer>;
   id: string; // Unique consolidation session ID
   plan: TransactionStep[]; // Array of transaction steps
   currentStepIndex: number; // Index of currently executing step

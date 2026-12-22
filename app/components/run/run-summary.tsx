@@ -29,14 +29,14 @@ export function receivedText(state: ConsolidationState, tense: "will" | "did"): 
   const { amount, certainty } = runOutcome(state).received;
   const { decimals, symbol } = state.destinationToken;
   if (state.payment) {
-    if (certainty !== "exact") return "Not certain";
+    if (certainty !== "exact") return "Not confirmed";
     // Another transaction may have paid them.
     if (state.payment.placeUnknown && amount === 0n) return "Nothing from this request";
     if (state.payment.paidBefore && amount === 0n) return "Nothing from this run";
     return amount === 0n ? "Nothing" : `${formatExactAmount(amount, decimals)} ${symbol}`;
   }
   if (certainty === "less-than-planned") return "Less than planned";
-  if (certainty === "unknown" || (certainty === "at-least" && amount === 0n)) return "Not certain";
+  if (certainty === "unknown" || (certainty === "at-least" && amount === 0n)) return "Not confirmed";
   const text = `${tense === "will" ? "~" : ""}${formatAdaptiveAmount(Number(formatUnits(amount, decimals)))} ${symbol}`;
   return certainty === "at-least" ? `At least ${text}` : text;
 }

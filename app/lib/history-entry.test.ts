@@ -21,6 +21,7 @@ import type { SafeWait } from "./safe-wait";
 import {
   type ConsolidationState,
   ERROR_CODES,
+  type StepAnswer,
   type TokenAmount,
   type TransactionError,
   type TransactionStep,
@@ -142,9 +143,12 @@ describe("status", () => {
     );
     expect(entry.status).toBe("unsure");
     expect(entry.needsAttention).toBe(false);
-    expect(STATUS_LABELS.unsure).toBe("Not certain");
+    expect(STATUS_LABELS.unsure).toBe("Not confirmed");
     expect(entry.resultCertainty).toBe("unknown");
-    expect(entry.statusLine).toBe("We can't tell if this payment was sent.");
+    expect(entry.statusLine).toBe("Checking if this payment was sent.");
+    const looked = (kind: "waiting" | "checking") => entryOf({ ...entry.state, answers: { pay: { kind } } }).statusLine;
+    expect(looked("waiting")).toBe("This payment hasn't been sent yet.");
+    expect(looked("checking")).toBe("Checking if this payment was sent.");
   });
 
   test("a payment that had arrived already: this run didn't pay them, whatever else it sent", () => {
@@ -425,7 +429,11 @@ describe("statusLine", () => {
         sourceTokens: [usdt(640)],
         plan: [burn, { ...claim, status: "skipped", error: error(ERROR_CODES.TIMEOUT, "Transaction took too long") }],
       });
-      expect(entryOf(state).statusLine).toBe("Claim of USDC on Base: Transaction took too long.");
+      expect(entryOf(state).statusLine).toBe("Claim of USDC on Base: checking if it was sent.");
+      const looked = (answer: StepAnswer) => entryOf({ ...state, answers: { [claim.id]: answer } }).statusLine;
+      expect(looked({ kind: "waiting" })).toBe("Claim of USDC on Base: it hasn't been sent yet.");
+      expect(looked({ kind: "part", moved: [] })).toBe("Claim of USDC on Base: some of it hasn't been sent yet.");
+      expect(looked({ kind: "not-sent" })).toBe("1 step was skipped.");
     });
   });
 

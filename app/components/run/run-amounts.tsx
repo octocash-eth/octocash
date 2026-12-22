@@ -1,5 +1,6 @@
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, Loader2 } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
+import { formatUnits } from "viem";
 import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
 import { ChainIcon } from "~/components/chain/chain-icon";
 import { TokenDisplayAmount, TokenDisplayIcon, TokenDisplayRoot, TokenDisplaySymbol } from "~/components/token";
@@ -8,11 +9,12 @@ import { Pill } from "~/components/ui/pill";
 import { Skeleton } from "~/components/ui/skeleton";
 import { useFormatFiat } from "~/context/currency-provider";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
+import { lookChip, lookNote } from "~/lib/look-words";
 import { formatExactAmount } from "~/lib/payment";
 import { type PaymentOutcome, type Received, runOutcome, type SourceOutcome } from "~/lib/run-outcome";
 import { holderWord } from "~/lib/run-scope";
 import { keptTitle, runTotals, tokenText, usdValue, usedTitle } from "~/lib/run-totals";
-import { getChainName, getTokenId } from "~/lib/tokens";
+import { formatAdaptiveAmount, getChainName, getTokenId } from "~/lib/tokens";
 import type { ConsolidationState, TokenAmount } from "~/lib/types";
 import { cn } from "~/lib/utils";
 
@@ -30,40 +32,69 @@ interface UsedSectionProps extends Pick<AmountSectionProps, "heading"> {
 /** One more than this isn't worth hiding. */
 const SHORT_LIST = 4;
 
+/** A few words next to an amount. */
+interface Chip {
+  text: string;
+  /** For what didn't go as planned. */
+  isWarning?: boolean;
+  /** The rest of it, behind an (i). */
+  why?: string;
+}
+
+interface Remarks {
+  chips: Chip[];
+  /** The chain is being asked what became of it. */
+  isChecking: boolean;
+  feeNotes: string[];
+}
+
 /**
- * What became of a source: a word when it is about all of it, and a line below when it is about a part. What didn't go
- * as planned stands next to the amount. What pays for network fees is as it should be, so that is only an (i).
+ * What became of a source, next to its amount: a word when it is about all of it, and with how much when it is about a
+ * part. What pays for network fees is as it should be, so that is only an (i).
  */
-function sourceRemarks(
-  source: SourceOutcome,
-  tense: "will" | "did",
-  holder: "Safe" | "wallet",
-): { label?: string; warning?: string; notes: string[]; feeNotes: string[] } {
-  const { token, forFees, forFeesElsewhere, feeChainIds, kept, unsure, short } = source;
+function sourceRemarks(source: SourceOutcome, tense: "will" | "did", holder: "Safe" | "wallet"): Remarks {
+  const { token, forFees, forFeesElsewhere, feeChainIds, kept, unsure, short, look, isPlaceUnknown } = source;
   const text = (amount: bigint) => tokenText({ ...token, amount });
+  const number = (amount: bigint) => formatAdaptiveAmount(Number(formatUnits(amount, token.decimals)), 0);
   const all = token.amount - forFees - forFeesElsewhere;
-  const isAllKept = all > 0n && kept === all;
-  const label = isAllKept && tense === "will" ? "Stays here" : undefined;
-  const warning =
-    all === 0n || label
-      ? undefined
-      : isAllKept
-        ? source.isPlaceUnknown
-          ? "Not used here"
-          : "Not moved"
-        : unsure === all
-          ? "Not sure if sent"
-          : short === all
-            ? "Not used"
-            : undefined;
-  const notes: string[] = [];
-  if (!label && !warning) {
-    if (kept > 0n) {
-      const stays = tense === "will" ? "stays" : "stayed";
-      notes.push(source.isPlaceUnknown ? `${text(kept)} wasn't used here` : `${text(kept)} ${stays} in this ${holder}`);
-    }
-    if (unsure > 0n) notes.push(`We can't tell if ${text(unsure)} was sent`);
-    if (short > 0n) notes.push(`${text(short)} wasn't used: the ${holder} held less`);
+  const isChecking = unsure > 0n && look === "checking";
+  const chips: Chip[] = [];
+  if (kept > 0n && kept === all) {
+    chips.push(
+      tense === "will"
+        ? { text: "Stays here" }
+        : { text: isPlaceUnknown ? "Not used here" : "Not moved", isWarning: true },
+    );
+  } else if (kept > 0n) {
+    chips.push(
+      tense === "will"
+        ? { text: `${number(kept)} stays here` }
+        : isPlaceUnknown
+          ? { text: `${number(kept)} not used`, isWarning: true, why: `${text(kept)} wasn't used here.` }
+          : { text: `${number(kept)} stayed`, isWarning: true, why: `${text(kept)} stayed in this ${holder}.` },
+    );
+  }
+  if (unsure > 0n && !isChecking) {
+    chips.push(
+      unsure === all
+        ? { text: lookChip(look), isWarning: true }
+        : {
+            text: `${number(unsure)} ${lowerFirst(lookChip(look))}`,
+            isWarning: true,
+            why: lookNote(look, text(unsure)),
+          },
+    );
+  }
+  if (short > 0n) {
+    chips.push(
+      short === all
+        ? { text: "Not used", isWarning: true }
+        : {
+            text: `${number(short)} not used`,
+            isWarning: true,
+            why: `${text(short)} wasn't used: the ${holder} held less.`,
+          },
+    );
   }
   const feeNotes: string[] = [];
   if (forFees > 0n) feeNotes.push(`${text(forFees)} kept for network fees`);
@@ -71,8 +102,12 @@ function sourceRemarks(
     const chains = new Intl.ListFormat("en").format(feeChainIds.map(getChainName));
     feeNotes.push(`${text(forFeesElsewhere)} used for network fees on ${chains}`);
   }
-  return { label, warning, notes, feeNotes };
+  return { chips, isChecking, feeNotes };
 }
+
+const EXTERNAL: Chip = { text: "External" };
+
+const lowerFirst = (text: string) => text[0].toLowerCase() + text.slice(1);
 
 /** Each selected token, and what became of it. */
 export function UsedSection({ state, tense, isPlanning = false, heading, isShortened = false }: UsedSectionProps) {
@@ -84,7 +119,7 @@ export function UsedSection({ state, tense, isPlanning = false, heading, isShort
     isPlanning ? undefined : sourceRemarks(source, tense, holderWord(state, source.token.walletAddress));
   const isRemarkable = (source: SourceOutcome) => {
     const remarks = remarksOf(source);
-    return remarks !== undefined && (!!remarks.label || !!remarks.warning || remarks.notes.length > 0);
+    return remarks !== undefined && (remarks.isChecking || remarks.chips.length > 0);
   };
   const short = sources.filter((source, index) => index < SHORT_LIST || isRemarkable(source));
   const canShorten = isShortened && sources.length > short.length + 1;
@@ -157,7 +192,7 @@ export function PaidCard({
         isAmountAbove ? null : !received ? (
           <span>{formatExactAmount(payment.amount, destinationToken.decimals)}</span>
         ) : received.certainty !== "exact" ? (
-          <span>Not certain:</span>
+          <span>Not confirmed:</span>
         ) : amount === 0n ? (
           <span>Not sent:</span>
         ) : (
@@ -165,7 +200,7 @@ export function PaidCard({
         )
       }
       value={value !== undefined && formatFiat(value)}
-      label={(isExternal ?? !isOwn) && "External"}
+      chips={(isExternal ?? !isOwn) ? [EXTERNAL] : []}
       // Whoever sends money away has to be able to check every character. Once it started, that is one tap away.
       fullAddress={isReview ? "shown" : "on-tap"}
     />
@@ -247,11 +282,11 @@ export function ReceivedCard({
             <TokenDisplayAmount amount={received.amount} />
           </span>
         ) : (
-          <span>{received.certainty === "less-than-planned" ? "Less than planned:" : "Not certain:"}</span>
+          <span>{received.certainty === "less-than-planned" ? "Less than planned:" : "Not confirmed:"}</span>
         )
       }
       value={value !== undefined && `${approximately}${formatFiat(value)}`}
-      label={isExternal && "External"}
+      chips={isExternal ? [EXTERNAL] : []}
       // Whoever sends money away has to be able to check every character.
       fullAddress={isExternal || destinationToken.railgunAddress !== undefined ? fullAddress : undefined}
     />
@@ -282,22 +317,15 @@ export function AmountSection({ title, value, footer, heading: Heading = "h2", c
   );
 }
 
-interface AmountCardProps {
+interface AmountCardProps extends Partial<Remarks> {
   token: TokenAmount;
   amount: ReactNode;
   value: ReactNode;
-  /** A word about this card next to the amount. */
-  label?: string | false;
-  /** A word next to the amount about what didn't go as planned. */
-  warning?: string;
-  notes?: string[];
-  /** About network fees, behind an (i) next to the token. */
-  feeNotes?: string[];
   /** The whole address below the chain, always or after a tap. Without it only the short one shows. */
   fullAddress?: "shown" | "on-tap";
 }
 
-export function AmountCard({ token, amount, value, label, warning, notes, feeNotes, fullAddress }: AmountCardProps) {
+export function AmountCard({ token, amount, value, chips, isChecking, feeNotes, fullAddress }: AmountCardProps) {
   const [isOpen, setIsOpen] = useState(false);
   const fullAddressId = useId();
   const showFullAddress = fullAddress === "shown" || (fullAddress === "on-tap" && isOpen);
@@ -329,8 +357,18 @@ export function AmountCard({ token, amount, value, label, warning, notes, feeNot
                 </InfoTip>
               )}
             </div>
-            {warning && <Pill tone="warning">{warning}</Pill>}
-            {label && <Pill>{label}</Pill>}
+            {isChecking && (
+              <>
+                <Loader2 aria-hidden className="size-3.5 animate-spin text-pink-700 dark:text-pink-400" />
+                <span className="sr-only">Checking</span>
+              </>
+            )}
+            {chips?.map(({ text, isWarning, why }) => (
+              <span key={text} className="inline-flex items-center gap-1.5">
+                <Pill tone={isWarning ? "warning" : undefined}>{text}</Pill>
+                {why && <InfoTip about={`${token.symbol}: ${text}`}>{why}</InfoTip>}
+              </span>
+            ))}
           </div>
           <div className="flex flex-wrap items-center gap-x-1.5 text-[13px] leading-[18px] text-muted-foreground">
             <span>{chainName}</span> {fullAddress !== "shown" && <span aria-hidden>·</span>}{" "}
@@ -365,11 +403,6 @@ export function AmountCard({ token, amount, value, label, warning, notes, feeNot
               </span>
             </AddressDisplayRoot>
           )}
-          {notes?.map((note) => (
-            <p key={note} className="text-[13px] leading-[18px] text-muted-foreground">
-              {note}
-            </p>
-          ))}
         </div>
         {value && <div className="shrink-0 text-sm tabular-nums">{value}</div>}
       </TokenDisplayRoot>

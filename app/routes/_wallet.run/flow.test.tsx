@@ -23,6 +23,7 @@ const HASH = `0x${"7".repeat(64)}` as Hex;
 const wallet = vi.hoisted(() => ({ client: undefined as unknown, connected: [] as string[] }));
 vi.mock("wagmi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wagmi")>()),
+  useConfig: () => ({}),
   useAccount: () => ({ addresses: wallet.connected, isConnected: true, status: "connected" }),
   useWalletClient: () => ({ data: wallet.client }),
   useEnsName: () => ({ data: undefined }),

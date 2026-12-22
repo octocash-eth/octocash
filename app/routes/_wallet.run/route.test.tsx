@@ -22,7 +22,7 @@ import {
 } from "test/safe-records";
 import { makeState, makeStep, makeToken, WALLET } from "test/test-helpers";
 import { type Address, zeroAddress } from "viem";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { RunView } from "~/context/run-provider";
 import { safeAppQueueUrl } from "~/data/safe-contracts";
 import { toAccountsMap } from "~/lib/accounts";
@@ -42,6 +42,13 @@ import {
   type TransactionStep,
 } from "~/lib/types";
 import RunPage from "./route";
+
+// What the chain says about a step of an ended run that may have been sent. By itself: no answer yet.
+const looks = vi.hoisted(() => ({ answer: undefined as object | undefined }));
+vi.mock("~/lib/look-up", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/lib/look-up")>()),
+  lookUpStep: vi.fn(() => Promise.resolve(looks.answer ?? { kind: "checking" })),
+}));
 
 const run = vi.hoisted(() => ({
   view: {} as unknown,
@@ -87,6 +94,7 @@ vi.mock("~/context/token-price-provider", () => ({
 const wallet = vi.hoisted(() => ({ connected: [] as string[], status: "connected" }));
 vi.mock("wagmi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wagmi")>()),
+  useConfig: () => ({}),
   useAccount: () => ({
     addresses: wallet.connected,
     isConnected: wallet.connected.length > 0,
@@ -644,7 +652,7 @@ describe("paused", () => {
     );
     expect(alert().textContent?.match(/activity/g)).toHaveLength(1);
     expect(within(alert()).getAllByText(/./, { selector: "p" })).toHaveLength(2);
-    expect(text(steps()[0])).toMatch(/^Not sure if it was sent: Swap /);
+    expect(text(steps()[0])).toMatch(/^May have been sent: Swap /);
     expect(alert()).not.toHaveTextContent("The money is");
     noButton("Retry");
     run.actions.retry.mockClear();
@@ -1082,6 +1090,22 @@ describe("done, but not everything is certain or arrived", () => {
     expect(line("Not moved")).toBe("-$5.00");
   });
 
+  test("a part of a token that stays: how much next to it, and afterwards the reason behind an (i)", async () => {
+    const usdt = (amount: bigint) => makeToken(USDC_ARB, amount, ARB, { symbol: "USDT" });
+    const sourceTokens = [usdt(1_200_000_000n), usdcBase(1250.19)];
+    const plan = withSteps({ inputTokens: [usdt(800_000_000n)] });
+    const first = () => within(region(/^You use/)).getAllByRole("listitem")[0];
+    const { update } = show(draft({ plan, sourceTokens }));
+    expect(text(first())).toContain("400 stays here");
+    expect(within(first()).queryByRole("button", { name: /^About/ })).not.toBeInTheDocument();
+
+    update({ phase: "done", state: makeRun({ status: "completed", plan: plan.map(succeeded), sourceTokens }) });
+    expect(text(first())).toContain("400 stayed");
+    expect(text(first())).not.toContain("in this wallet");
+    await userEvent.click(within(first()).getByRole("button", { name: "About USDT: 400 stayed" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent("400 USDT stayed in this wallet.");
+  });
+
   test("a skipped step that may have been sent", () => {
     const plan = withSteps(
       { ...failure(ERROR_CODES.TIMEOUT), status: "skipped", transactionHash: HASH },
@@ -1089,17 +1113,72 @@ describe("done, but not everything is certain or arrived", () => {
       { status: "skipped" },
     );
     show({ phase: "done", state: makeRun({ status: "partial", plan }) });
-    expect(summary()).toContain("We can't tell if everything arrived");
+    expect(summary()).toContain("Checking if everything arrived");
     expect(line("You received")).toBe("At least 1,250.19 USDC");
     for (const label of ["Not moved", "Fees and price changes", "Network fees"])
       expect(screen.queryByText(label)).not.toBeInTheDocument();
     expect(text(region("You received"))).toContain("At least 1,250.19 USDC");
-    expect(text(within(region("You used")).getAllByRole("listitem")[0])).toContain("Not sure if sent");
-    const alert = screen.getByRole("alert");
-    expect(alert).toHaveTextContent("0.8421 ETH on Arbitrum One in 0x1234..7890 may have been sent.");
-    expect(alert).not.toHaveTextContent("didn't arrive");
-    expect(text(steps()[0])).toContain("We can't tell if this was sent");
+    expect(text(within(region("You used")).getAllByRole("listitem")[0])).toContain("Checking");
+    // Only for a moment, so nothing has to be done.
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(text(steps()[0])).toContain("Checking");
+    expect(document.body.textContent).not.toMatch(/[Cc]heck (if|your|that) /);
     expect(within(steps()[0]).getByRole("link", { name: /View tx/ })).toBeInTheDocument();
+  });
+
+  describe("what the chain says about a skipped step", () => {
+    const plan = () =>
+      withSteps(
+        { ...failure(ERROR_CODES.TIMEOUT), status: "skipped", transactionHash: HASH },
+        { status: "skipped" },
+        { status: "skipped" },
+      );
+    const showWith = async (answer: object) => {
+      looks.answer = answer;
+      show({ phase: "done", state: makeRun({ status: "partial", plan: plan() }) });
+      await waitFor(() => expect(document.body.textContent).not.toContain("Checking"));
+      expect(document.body.textContent).not.toMatch(/can't tell|not sure|not certain/i);
+    };
+    afterEach(() => {
+      looks.answer = undefined;
+    });
+
+    test("it went through: a done step with its transaction, and nothing to check", async () => {
+      await showWith({ kind: "sent", hash: `0x${"cd".repeat(32)}`, isFinal: true });
+      expect(text(steps()[0])).toContain("This went through after you skipped it.");
+      expect(within(steps()[0]).getByRole("link", { name: /View tx/ })).toHaveAttribute(
+        "href",
+        expect.stringContaining("cdcd"),
+      );
+    });
+
+    test("it can't go through any more: nothing was sent, and the tokens stayed", async () => {
+      await showWith({ kind: "not-sent" });
+      expect(text(steps()[0])).toContain("Nothing was sent.");
+      expect(summary()).toContain("Some steps were skipped");
+      expect(text(within(region("You used")).getAllByRole("listitem")[0])).toContain("Not moved");
+    });
+
+    test("not sent so far: it can still go through, so it isn't called not sent", async () => {
+      await showWith({ kind: "waiting" });
+      expect(summary()).toContain("Not everything has been sent yet");
+      expect(screen.getByRole("alert")).toHaveTextContent("It can still go through, so don't send it again yet.");
+      expect(document.body.textContent).not.toContain("Nothing was sent");
+    });
+
+    test("only a part of a token isn't sent yet: how much, and why not to send it again", async () => {
+      await showWith({ kind: "part", moved: [{ token: eth.token, amount: eth.amount / 2n }] });
+      const row = within(region("You used")).getAllByRole("listitem")[0];
+      await userEvent.click(within(row).getByRole("button", { name: "About ETH: 0.42105 not sent yet" }));
+      expect(screen.getByRole("dialog")).toHaveTextContent("It can still go through, so don't send it again yet.");
+    });
+
+    test("only a part went through: says so, and that the rest can still come", async () => {
+      await showWith({ kind: "part", moved: [] });
+      expect(screen.getByRole("alert")).toHaveTextContent("It can still go through, so don't send it again yet.");
+      expect(text(steps()[0])).toContain("Some of it went through.");
+      expect(document.body.textContent).not.toMatch(/[Cc]heck (if|your|that) /);
+    });
   });
 
   test("on the way to Gnosis: it arrives by itself, and there is nothing to claim", () => {
@@ -1662,9 +1741,8 @@ describe("payments", () => {
 
     const pay = { ...deadEnd.plan[3], status: "skipped" as const };
     update({ phase: "done", state: { ...deadEnd, status: "partial", plan: [...deadEnd.plan.slice(0, 3), pay] } });
-    expect(heading()).toHaveTextContent("We can't tell if this payment was sent");
-    expect(line("They received")).toBe("Not certain");
-    expect(screen.getByText(/Check your wallet's activity before you pay again/)).toBeInTheDocument();
+    expect(heading()).toHaveTextContent("Checking if this payment was sent");
+    expect(line("They received")).toBe("Not confirmed");
     expect(document.body.textContent).not.toMatch(/Not sent|Payment complete/);
   });
 

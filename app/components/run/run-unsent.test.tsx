@@ -253,11 +253,11 @@ async function expectNotMoved(paused: ConsolidationState) {
 async function expectCantTell(paused: ConsolidationState) {
   expect(paused.plan[0].status).toBe("failed");
   expect(showPaused(paused)).not.toContain("The money is in");
-  expect(step().textContent).toContain("Not sure if it was sent");
+  expect(step().textContent).toContain("May have been sent");
   const done = await execute(withSkip(paused));
   expect(runOutcome(done).leftovers.map(({ kind }) => kind)).toContain("unsure");
   expect(runTotals(done).feesAndPriceUsd).toBeUndefined();
-  expect(showResult(done)).toContain("We can't tell if everything arrived");
+  expect(showResult(done)).toContain("Checking if everything arrived");
 }
 
 beforeEach(() => {
@@ -753,6 +753,7 @@ describe("an unsure gas top-up", () => {
     expect(text).toContain("At least 95.00 USDC");
     expect(text).not.toContain("Fees and price changes");
     expect(screen.queryByRole("button", { name: /About network fees/ })).not.toBeInTheDocument();
-    expect(text).toContain("We can't tell if 5 USDC was sent");
+    expect(text).toContain("5 to be checked");
+    expect(screen.getByRole("button", { name: "About USDC: 5 to be checked" })).toBeInTheDocument();
   });
 });

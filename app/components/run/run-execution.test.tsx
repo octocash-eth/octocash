@@ -294,7 +294,7 @@ describe("a step that was skipped but may have been sent", () => {
     expect(leftovers(done)).toEqual([
       expect.objectContaining({ kind: "unsure", token: expect.objectContaining({ symbol: "USDT" }) }),
     ]);
-    expect(shownSteps(done)[0]).toContain("We can't tell if this was sent");
+    expect(shownSteps(done)[0]).toContain("We'll check if this was sent");
     expect(screen.getByRole("link", { name: /View tx/ })).toHaveAttribute("href", `https://basescan.org/tx/${HASH}`);
   });
 
@@ -316,7 +316,7 @@ describe("a step that was skipped but may have been sent", () => {
     const done = await execute(withSkip(paused));
     expect(runTotals(done)).toMatchObject({ notMovedUsd: 0, feesAndPriceUsd: undefined });
     expect(receivedAmount(done)).toBeUndefined();
-    expect(shownSteps(done)[0]).toContain("We can't tell if this was sent");
+    expect(shownSteps(done)[0]).toContain("We'll check if this was sent");
   });
 
   test("a rejected step that was skipped did not move", async () => {
@@ -324,6 +324,6 @@ describe("a step that was skipped but may have been sent", () => {
     const done = await execute(withSkip(await execute(state())));
     expect(runTotals(done).notMovedUsd).toBeCloseTo(40);
     expect(receivedAmount(done)).toBe(100_000_000n);
-    expect(shownSteps(done)[0]).not.toContain("We can't tell");
+    expect(shownSteps(done)[0]).not.toContain("We'll check");
   });
 });

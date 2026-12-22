@@ -1,6 +1,6 @@
 import { type Address, zeroAddress } from "viem";
-import { getErrorMessage } from "./errors";
 import { checkedRecord, warnLeftOut } from "./history-record";
+import { lookStatus, lookTitle } from "./look-words";
 import { gatheredAmount, paymentNeed, paymentStep } from "./payment";
 import { missingText, paymentMayBeOut } from "./payment-topup";
 import { type Received, type RunOutcome, runOutcome, type StepOutcome, undoneOf } from "./run-outcome";
@@ -34,7 +34,7 @@ export const STATUS_LABELS: Record<HistoryStatus, string> = {
   paused: "Paused",
   partial: "Partial",
   "not-sent": "Not sent",
-  unsure: "Not certain",
+  unsure: "Not confirmed",
   completed: "Completed",
 };
 
@@ -231,7 +231,7 @@ function statusLineOf(
     case "completed":
       return null;
     case "unsure":
-      return `${getErrorMessage(ERROR_CODES.PAYMENT_UNCERTAIN)[0]}.`;
+      return `${lookTitle(pay && outcome.steps.get(pay.id)?.look, "this payment")}.`;
     case "running":
       return `${currentPhase(state)}.`;
     case "not-sent": {
@@ -243,8 +243,13 @@ function statusLineOf(
       return `The payment wasn't sent: ${error.title}.`;
     }
     case "partial": {
-      const left = state.plan.filter((step) => step.status === "skipped" || step.status === "failed");
-      const failed = left.find((step) => errorOf(state, step));
+      const fateOf = (step: TransactionStep) => outcome.steps.get(step.id);
+      const unsure = state.plan.find((step) => fateOf(step)?.fate === "unsure");
+      if (unsure) return `${stepName(unsure)}: ${lookStatus(fateOf(unsure)?.look)}.`;
+      const left = state.plan.filter((step) => {
+        return (step.status === "skipped" || step.status === "failed") && fateOf(step)?.fate !== "done";
+      });
+      const failed = left.find((step) => errorOf(state, step) && state.answers?.[step.id] === undefined);
       const notMoved = notMovedLine(state, leftovers, failed && errorOf(state, failed));
       if (notMoved) return notMoved;
       if (failed) return `${stepName(failed)}: ${errorOf(state, failed)?.title}.`;

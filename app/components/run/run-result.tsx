@@ -1,9 +1,10 @@
-import { CircleCheck, Info, ShieldCheck, TriangleAlert } from "lucide-react";
+import { CircleCheck, Info, Loader2, ShieldCheck, TriangleAlert } from "lucide-react";
 import { Link } from "react-router";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Button } from "~/components/ui/button";
+import { lookTitle } from "~/lib/look-words";
 import { type Leftover, runOutcome, undoneOf } from "~/lib/run-outcome";
-import { holderWord, runScope } from "~/lib/run-scope";
+import { runScope } from "~/lib/run-scope";
 import { tokenText } from "~/lib/run-totals";
 import { consolidateTokenAmounts, getChainName } from "~/lib/tokens";
 import type { ConsolidationState } from "~/lib/types";
@@ -30,6 +31,10 @@ export function hasAllArrived(state: ConsolidationState): boolean {
   return state.status === "completed" && outcome.leftovers.length === 0;
 }
 
+/** Whether the chain is still being asked about a step. */
+const isLooking = (state: ConsolidationState): boolean =>
+  [...runOutcome(state).steps.values()].some(({ look }) => look === "checking");
+
 /** The text under the title: about what is left over, not only about what was skipped. */
 function outcomeText(state: ConsolidationState, leftovers: Leftover[]): string {
   const outcome = runOutcome(state);
@@ -41,12 +46,14 @@ function outcomeText(state: ConsolidationState, leftovers: Leftover[]): string {
     return fate === "done"
       ? "Payment complete"
       : fate === "unsure"
-        ? "We can't tell if it was sent"
+        ? lookTitle(outcome.payment && outcome.steps.get(outcome.payment.step.id)?.look, "it")
         : state.payment.placeUnknown
           ? "This request sent nothing"
           : "Nothing was sent";
   }
-  if (leftovers.some(({ kind }) => kind === "unsure")) return "We can't tell if everything arrived";
+  const looks = leftovers.flatMap((one) => (one.kind === "unsure" ? [one.look ?? "checking"] : []));
+  if (looks.includes("checking")) return "Checking if everything arrived";
+  if (looks.length > 0) return "Not everything has been sent yet";
   if (state.status !== "completed") return "Some steps were skipped";
   return leftovers.length > 0 ? "Some tokens were left out" : "Everything arrived";
 }
@@ -54,11 +61,11 @@ function outcomeText(state: ConsolidationState, leftovers: Leftover[]): string {
 const NOTICES = {
   stopped: "This didn't arrive",
   arriving: "Sent over the bridge",
-  unsure: "We can't tell if this was sent",
+  waiting: "Not sent yet",
 };
 
 /** What to say about money that didn't arrive, when the list of what was used doesn't say it already. */
-function noticeOf(state: ConsolidationState, leftover: Leftover): { about: keyof typeof NOTICES; text: string } | null {
+function noticeOf(leftover: Leftover): { about: keyof typeof NOTICES; text: string } | null {
   const { token, isAmountUnknown } = leftover;
   const amount = isAmountUnknown ? `Some ${token.symbol}` : tokenText(token);
   const chain = getChainName(token.chainId);
@@ -86,13 +93,21 @@ function noticeOf(state: ConsolidationState, leftover: Leftover): { about: keyof
         text: `${amount} left ${getChainName(leftover.fromChainId)} and arrives by itself on ${chain}.`,
       };
     case "unsure": {
-      if (leftover.fromChainId !== undefined) {
-        const from = getChainName(leftover.fromChainId);
-        return { about: "unsure", text: `${amount} left ${from}, but we can't tell if it was claimed on ${chain}.` };
+      const { fromChainId, look = "checking" } = leftover;
+      // Only for a moment, and the title says so.
+      if (look === "checking") return null;
+      const about = "waiting";
+      if (look === "part") {
+        const text = `Some of what gives ${amount} on ${chain} went through. The rest can still go through, so don't send it again yet.`;
+        return { about, text };
+      }
+      if (fromChainId !== undefined) {
+        const left = `${amount} left ${getChainName(fromChainId)}`;
+        return { about, text: `${left}. It hasn't been claimed on ${chain} yet, but that can still go through.` };
       }
       return {
-        about: "unsure",
-        text: `${amount} on ${chain} in ${wallet} may have been sent. Check ${holderWord(state, token.walletAddress) === "Safe" ? "the history of that Safe" : "that wallet's activity"}.`,
+        about,
+        text: `${amount} is on ${chain} in ${wallet}. It can still go through, so don't send it again yet.`,
       };
     }
   }
@@ -125,10 +140,10 @@ function paymentNotice(state: ConsolidationState, leftovers: Leftover[]): { titl
         };
   }
   if (fate === "unsure") {
-    return {
-      title: "We can't tell if this payment was sent",
-      text: `It may have gone out to ${to}. Check ${inSafe ? "the history of this Safe" : "your wallet's activity"} before you pay again.`,
-    };
+    const pay = runOutcome(state).payment?.step.id ?? "";
+    const look = runOutcome(state).steps.get(pay)?.look ?? "checking";
+    if (look === "checking") return null;
+    return { title: lookTitle(look, "this payment"), text: `It can still go out to ${to}, so don't pay again yet.` };
   }
   if (payment.placeUnknown) {
     // Proven is only that: the transaction that replaced it may have paid.
@@ -162,7 +177,7 @@ export function RunResult({ state }: { state: ConsolidationState }) {
   // A payment's own notice says where what was gathered for it is.
   const notices = leftovers
     .filter(({ kind }) => !isPayment || (kind !== "kept" && kind !== "halfway" && kind !== "unsure"))
-    .map((leftover) => noticeOf(state, leftover))
+    .map((leftover) => noticeOf(leftover))
     .filter((notice) => notice !== null);
   const payment = paymentNotice(state, leftovers);
   const undone = payment ? undefined : undoneOf(runOutcome(state));
@@ -180,7 +195,9 @@ export function RunResult({ state }: { state: ConsolidationState }) {
           tense="did"
           heading={
             <p className="mb-3 flex items-center gap-2.5 font-semibold">
-              {isWhole ? (
+              {isLooking(state) ? (
+                <Loader2 aria-hidden className="size-5 shrink-0 animate-spin text-pink-700 dark:text-pink-400" />
+              ) : isWhole ? (
                 <CircleCheck aria-hidden className="size-5 shrink-0 text-green-700 dark:text-green-500" />
               ) : (
                 <TriangleAlert aria-hidden className="size-5 shrink-0 text-yellow-900 dark:text-yellow-500" />
@@ -223,7 +240,7 @@ export function RunResult({ state }: { state: ConsolidationState }) {
           </AlertDescription>
         </Alert>
       )}
-      {(["stopped", "unsure", "arriving"] as const).map((about) => {
+      {(["stopped", "waiting", "arriving"] as const).map((about) => {
         const texts = notices.filter((notice) => notice.about === about).map(({ text }) => text);
         return (
           texts.length > 0 && (

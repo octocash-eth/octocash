@@ -148,7 +148,7 @@ describe("search", () => {
     const statuses = Object.keys(STATUS_LABELS) as HistoryStatus[];
     const entries = statuses.map((status) => entry({ id: status, status }));
     for (const status of statuses) expect(ids(search(entries, STATUS_LABELS[status].toLowerCase()))).toContain(status);
-    expect(ids(search(entries, "not certain"))).toEqual(["unsure"]);
+    expect(ids(search(entries, "not confirmed"))).toEqual(["unsure"]);
   });
 
   test("a payment that wasn't sent is found by the amount that was wanted", () => {
