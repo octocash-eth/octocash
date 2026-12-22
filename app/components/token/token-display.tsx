@@ -1,9 +1,8 @@
 import * as React from "react";
 import type { Address } from "viem";
 import { formatUnits, isAddress, zeroAddress } from "viem";
-import { IconCopyButton, IconLinkButton } from "~/components/icon";
+import { IconCopyButton } from "~/components/icon";
 import { useFormatFiat } from "~/context/currency-provider";
-import { supportedChains } from "~/data/supported-chains";
 import { useToken } from "~/hooks/use-token";
 import { formatAdaptiveAmount } from "~/lib/tokens";
 import { cn } from "~/lib/utils";
@@ -18,8 +17,6 @@ interface TokenDisplayContextValue {
   decimals: number;
   name?: string;
   iconUrl: string;
-  explorerUrl?: string;
-  tokenUrl?: string;
 }
 
 const TokenDisplayContext = React.createContext<TokenDisplayContextValue | null>(null);
@@ -74,13 +71,6 @@ function TokenDisplayRoot({
     return `https://assets.octo.cash/token/${chainId}/${tokenAddress}`;
   }, [chainId, tokenAddress]);
 
-  // Generate explorer URL
-  const explorerUrl = React.useMemo(() => {
-    const chain = supportedChains.find((c) => c.id === chainId);
-    if (!chain?.explorerUrl) return undefined;
-    return chain.explorerUrl;
-  }, [chainId]);
-
   const contextValue = React.useMemo(
     () => ({
       tokenAddress: tokenAddress as Address,
@@ -89,10 +79,8 @@ function TokenDisplayRoot({
       decimals: resolvedDecimals,
       name: resolvedName,
       iconUrl,
-      explorerUrl,
-      tokenUrl: tokenAddress !== zeroAddress ? `${explorerUrl}/token/${tokenAddress}` : undefined,
     }),
-    [tokenAddress, chainId, resolvedSymbol, resolvedDecimals, resolvedName, iconUrl, explorerUrl],
+    [tokenAddress, chainId, resolvedSymbol, resolvedDecimals, resolvedName, iconUrl],
   );
 
   return (
@@ -193,41 +181,10 @@ const TokenDisplayCopy = React.forwardRef<HTMLButtonElement, TokenDisplayCopyPro
 
 TokenDisplayCopy.displayName = "TokenDisplayCopy";
 
-// Link Component
-interface TokenDisplayLinkProps extends React.ComponentProps<typeof Button> {
-  walletAddress?: Address;
-}
-
-const TokenDisplayLink = React.forwardRef<HTMLButtonElement, TokenDisplayLinkProps>(
-  ({ children, walletAddress, ...props }, ref) => {
-    const { explorerUrl, tokenAddress, tokenUrl } = useTokenDisplay();
-
-    if (!explorerUrl || (tokenAddress === zeroAddress && !walletAddress)) {
-      return null;
-    }
-
-    let href = "";
-    if (walletAddress && tokenAddress !== zeroAddress) {
-      href = `${tokenUrl}?a=${walletAddress}`;
-    } else {
-      href = `${explorerUrl}/address/${walletAddress}`;
-    }
-
-    return (
-      <IconLinkButton ref={ref} href={href} linkTitle="View token on block explorer" {...props}>
-        {children}
-      </IconLinkButton>
-    );
-  },
-);
-
-TokenDisplayLink.displayName = "TokenDisplayLink";
-
 export {
   TokenDisplayAmount,
   TokenDisplayCopy,
   TokenDisplayIcon,
-  TokenDisplayLink,
   TokenDisplayName,
   TokenDisplayRoot,
   TokenDisplaySymbol,

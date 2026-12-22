@@ -2,7 +2,8 @@ import { useQuery } from "@tanstack/react-query";
 import { Check, CircleCheck, Clock, ExternalLink, Loader2, PencilLine, TriangleAlert } from "lucide-react";
 import type { ReactNode } from "react";
 import type { Address } from "viem";
-import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
+import { AddressDisplayAvatar, AddressDisplayRoot } from "~/components/address";
+import { AddressLink } from "~/components/address/address-link";
 import { Button } from "~/components/ui/button";
 import { safeAppQueueUrl } from "~/data/safe-contracts";
 import { useIsPageVisible } from "~/hooks/use-safe-wait";
@@ -360,7 +361,7 @@ export function RunSignatures({
       {wait.kind === "waiting" && (
         <ul aria-label="Owners" className="mt-3">
           {wait.owners.map((owner) => (
-            <Owner key={owner.address} {...owner} />
+            <Owner key={owner.address} {...owner} chainId={request.step.chainId} />
           ))}
         </ul>
       )}
@@ -445,14 +446,26 @@ export function RunSignatures({
   );
 }
 
-function Owner({ address, signed, isYou }: { address: Address; signed: boolean; isYou: boolean }) {
+interface OwnerProps {
+  address: Address;
+  signed: boolean;
+  isYou: boolean;
+  /** Where they sign for. */
+  chainId: number;
+}
+
+function Owner({ address, signed, isYou, chainId }: OwnerProps) {
   return (
     <li className="flex min-h-11 items-center gap-2.5 border-t border-border/60 text-sm">
-      <AddressDisplayRoot address={address} className="min-w-0 flex-1 gap-2.5">
-        <AddressDisplayAvatar className="size-6" />
-        <AddressDisplayText />
+      <span className="min-w-0 flex-1">
+        <AddressLink
+          address={address}
+          chainId={chainId}
+          avatarClassName="size-6"
+          className="inline-flex items-center"
+        />
         {isYou && <span className="text-muted-foreground"> (you)</span>}
-      </AddressDisplayRoot>{" "}
+      </span>{" "}
       {signed ? (
         <span className="flex shrink-0 items-center gap-1 font-medium text-green-700 dark:text-green-400">
           <Check aria-hidden className="size-4" />

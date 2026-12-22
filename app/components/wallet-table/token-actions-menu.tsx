@@ -1,5 +1,6 @@
 import { Copy, ExternalLink, MoreHorizontal } from "lucide-react";
 import { zeroAddress } from "viem";
+import { addressUrl } from "~/components/address/address-link";
 import { Button } from "~/components/ui/button";
 import {
   DropdownMenu,
@@ -11,13 +12,9 @@ import { supportedChains } from "~/data/supported-chains";
 import type { TokenAmount } from "~/lib/types";
 
 function getExplorerUrl(chainId: number, tokenAddress: string, walletAddress: string): string {
+  if (tokenAddress === zeroAddress) return addressUrl(walletAddress, chainId) ?? "";
   const chain = supportedChains.find((c) => c.id === chainId);
-  if (!chain) {
-    return "";
-  }
-  if (tokenAddress === zeroAddress) {
-    return `${chain.explorerUrl}/address/${walletAddress}`;
-  }
+  if (!chain) return "";
   return `${chain.explorerUrl}/token/${tokenAddress}?a=${walletAddress}`;
 }
 

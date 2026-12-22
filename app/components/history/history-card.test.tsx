@@ -189,7 +189,8 @@ describe("closed card", () => {
 
   test.each(["done", "not-sent", "unsure"] as const)("a payment that is %s has nothing to finish", (outcome) => {
     show(payment(outcome));
-    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    // Only the addresses are links.
+    for (const link of screen.queryAllByRole("link")) expect(link).toHaveAccessibleName(/on the block explorer/);
   });
 
   test("an amount that isn't certain isn't shown as exact", () => {

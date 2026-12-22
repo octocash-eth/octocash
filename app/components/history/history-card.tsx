@@ -1,7 +1,7 @@
 import { ChevronDown, CircleCheck, Clock, Trash2 } from "lucide-react";
 import { lazy, type ReactNode, Suspense, useId, useRef, useState } from "react";
 import { Link } from "react-router";
-import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
+import { AddressLink } from "~/components/address/address-link";
 import { ChainIcon } from "~/components/chain/chain-icon";
 import { CopyLinkButton } from "~/components/run/copy-link-button";
 import { receivedText } from "~/components/run/run-summary";
@@ -284,10 +284,8 @@ function Place({ chainId, address, safe }: { chainId: number; address: string; s
       {isThisSafe ? (
         <span>This Safe</span>
       ) : (
-        <AddressDisplayRoot address={address} className="min-w-0 gap-1.5">
-          <AddressDisplayAvatar className="size-3.5" />
-          <AddressDisplayText />
-        </AddressDisplayRoot>
+        // Above the card's toggle, or a click would open the card.
+        <AddressLink address={address} chainId={chainId} avatarClassName="size-3.5" className="relative z-10" />
       )}
     </>
   );

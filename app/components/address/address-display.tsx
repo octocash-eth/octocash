@@ -4,8 +4,7 @@ import type { Address } from "viem";
 import { isAddress } from "viem";
 import { normalize } from "viem/ens";
 import { useEnsAddress, useEnsName } from "wagmi";
-import { IconCopyButton, IconLinkButton } from "~/components/icon";
-import { supportedChains } from "~/data/supported-chains";
+import { IconCopyButton } from "~/components/icon";
 import { isRailgunAddress, truncateRailgunAddress } from "~/lib/railgun";
 import { cn, formatAddress } from "~/lib/utils";
 import type { Button } from "../ui/button";
@@ -17,7 +16,6 @@ interface AddressDisplayContextValue {
   chainId?: number;
   ensName?: string;
   formattedAddress: string;
-  explorerUrl?: string;
   /** True when the address is a private Railgun 0zk address. */
   isRailgun: boolean;
 }
@@ -67,24 +65,15 @@ function AddressDisplayRoot({ address, chainId, children, className }: AddressDi
   const resolvedAddress = ensAddress ?? address;
   const formattedAddress = isRailgun ? truncateRailgunAddress(address) : formatAddress(resolvedAddress);
 
-  // Get explorer URL if chainId is provided (0zk addresses have no explorer page)
-  const explorerUrl = React.useMemo(() => {
-    if (!chainId || isRailgun) return undefined;
-    const chain = supportedChains.find((c) => c.id === chainId);
-    if (!chain?.explorerUrl) return undefined;
-    return `${chain.explorerUrl}/address/${resolvedAddress}`;
-  }, [chainId, resolvedAddress, isRailgun]);
-
   const contextValue = React.useMemo(
     () => ({
       address: resolvedAddress,
       chainId,
       ensName: normalizedName,
       formattedAddress,
-      explorerUrl,
       isRailgun,
     }),
-    [resolvedAddress, chainId, normalizedName, formattedAddress, explorerUrl, isRailgun],
+    [resolvedAddress, chainId, normalizedName, formattedAddress, isRailgun],
   );
 
   return (
@@ -116,9 +105,9 @@ function AddressDisplayAvatar({ className, title }: AddressDisplayAvatarProps) {
 interface AddressDisplayTextProps extends React.ComponentProps<"span"> {}
 
 const AddressDisplayText = React.forwardRef<HTMLSpanElement, AddressDisplayTextProps>(
-  ({ className, ...props }, ref) => {
+  ({ className, children, ...props }, ref) => {
     const { ensName, formattedAddress, address, isRailgun } = useAddressDisplay();
-    const displayText = ensName || formattedAddress;
+    const displayText = children || ensName || formattedAddress;
 
     return (
       <span
@@ -152,25 +141,4 @@ const AddressDisplayCopy = React.forwardRef<HTMLButtonElement, AddressDisplayCop
 
 AddressDisplayCopy.displayName = "AddressDisplayCopy";
 
-// External Link Component
-interface AddressDisplayLinkProps extends React.ComponentProps<typeof Button> {}
-
-const AddressDisplayLink = React.forwardRef<HTMLButtonElement, AddressDisplayLinkProps>(
-  ({ children, ...props }, ref) => {
-    const { explorerUrl } = useAddressDisplay();
-
-    if (!explorerUrl) {
-      return null;
-    }
-
-    return (
-      <IconLinkButton ref={ref} href={explorerUrl} linkTitle="View on block explorer" {...props}>
-        {children}
-      </IconLinkButton>
-    );
-  },
-);
-
-AddressDisplayLink.displayName = "AddressDisplayLink";
-
-export { AddressDisplayAvatar, AddressDisplayCopy, AddressDisplayLink, AddressDisplayRoot, AddressDisplayText };
+export { AddressDisplayAvatar, AddressDisplayCopy, AddressDisplayRoot, AddressDisplayText };

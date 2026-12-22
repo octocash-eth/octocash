@@ -8,7 +8,6 @@ export {
   TokenDisplayAmount,
   TokenDisplayCopy,
   TokenDisplayIcon,
-  TokenDisplayLink,
   TokenDisplayName,
   TokenDisplayRoot,
   TokenDisplaySymbol,
