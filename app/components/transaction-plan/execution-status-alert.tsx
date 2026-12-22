@@ -2,17 +2,21 @@ import { AlertCircle, CheckCircle2 } from "lucide-react";
 import type { ReactNode } from "react";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { ScrollArea } from "~/components/ui/scroll-area";
+import { WarningBox } from "~/components/ui/warning-box";
 import type { ConsolidationStatusType } from "./types";
 
 interface ExecutionStatusAlertProps {
   status: ConsolidationStatusType;
   error?: { title: string; message: ReactNode };
-  className?: string;
   /** Under the message of a paused run: what to know and what to do. */
   children?: ReactNode;
+  /** Right after the title. */
+  info?: ReactNode;
+  /** On the right, or below when there is no room. */
+  actions?: ReactNode;
 }
 
-export function ExecutionStatusAlert({ status, error, className, children }: ExecutionStatusAlertProps) {
+export function ExecutionStatusAlert({ status, error, children, info, actions }: ExecutionStatusAlertProps) {
   if (status === "completed") {
     return (
       <Alert>
@@ -34,19 +38,17 @@ export function ExecutionStatusAlert({ status, error, className, children }: Exe
   }
 
   if (status === "paused") {
+    // An empty one is on purpose: the title says it all.
+    const message = error ? error.message : "You can retry it or skip and continue with remaining steps.";
     return (
-      <Alert className={className}>
-        <AlertCircle className="h-4 w-4" />
-        <AlertTitle>{error?.title || "A transaction failed."}</AlertTitle>
-        <AlertDescription>
+      <WarningBox title={error?.title || "A transaction failed."} info={info} actions={actions}>
+        {message && (
           <ScrollArea className="max-h-[min(300px,30dvh)] w-full">
-            <p className="whitespace-pre-wrap wrap-break-word pr-3">
-              {error?.message || "You can retry it or skip and continue with remaining steps."}
-            </p>
+            <p className="whitespace-pre-wrap wrap-break-word pr-3">{message}</p>
           </ScrollArea>
-          {children}
-        </AlertDescription>
-      </Alert>
+        )}
+        {children}
+      </WarningBox>
     );
   }
 

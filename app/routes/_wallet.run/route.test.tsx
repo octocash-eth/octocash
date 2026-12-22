@@ -34,6 +34,8 @@ import type { RunRequest } from "~/lib/run-record";
 import { EMPTY_FORM, priceKey } from "~/lib/run-record";
 import type { RunScope } from "~/lib/run-scope";
 import { findSafeExecution, readSafeInfo } from "~/lib/safe";
+import { saveDraft } from "~/lib/saved-draft";
+import { getTokenBalance, getTokenId } from "~/lib/tokens";
 import {
   type ConsolidationState,
   ERROR_CODES,
@@ -43,6 +45,20 @@ import {
 } from "~/lib/types";
 import RunPage from "./route";
 
+const flags = vi.hoisted(() => ({ safes: true }));
+vi.mock("~/data/features", () => ({
+  get SAFES_ENABLED() {
+    return flags.safes;
+  },
+}));
+beforeEach(() => {
+  flags.safes = true;
+});
+
+vi.mock("~/lib/tokens", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/lib/tokens")>()),
+  getTokenBalance: vi.fn(),
+}));
 // What the chain says about a step of an ended run that may have been sent. By itself: no answer yet.
 const looks = vi.hoisted(() => ({ answer: undefined as object | undefined }));
 vi.mock("~/lib/look-up", async (importOriginal) => ({
@@ -73,6 +89,7 @@ const run = vi.hoisted(() => ({
     closeAsPaid: vi.fn(),
   },
 }));
+vi.mock("~/components/run/run-bar", () => ({ RunBar: () => null }));
 vi.mock("~/context/run-provider", () => ({
   useRun: (id: string | null) => {
     run.askedFor.push(id);
@@ -92,15 +109,17 @@ vi.mock("~/context/token-price-provider", () => ({
   useRegisterPrices: () => {},
 }));
 const wallet = vi.hoisted(() => ({ connected: [] as string[], status: "connected" }));
+const ens = vi.hoisted(() => ({ names: {} as Record<string, string> }));
 vi.mock("wagmi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wagmi")>()),
   useConfig: () => ({}),
+  usePublicClient: () => ({}),
   useAccount: () => ({
     addresses: wallet.connected,
     isConnected: wallet.connected.length > 0,
     status: wallet.status,
   }),
-  useEnsName: () => ({ data: undefined }),
+  useEnsName: ({ address }: { address?: string }) => ({ data: address && ens.names[address] }),
   useEnsAddress: () => ({ data: undefined }),
   useEnsAvatar: () => ({ data: undefined, isLoading: false }),
 }));
@@ -272,26 +291,33 @@ const heading = () => screen.getByRole("heading", { level: 1 });
 const button = (name: string | RegExp) => screen.getByRole("button", { name });
 const noButton = (name: string | RegExp) => expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
 /** What an (i) says. It is closed again after that. */
-const about = (subject: string) => {
-  const icon = button(`About ${subject}`);
+const about = (subject: string | RegExp) => {
+  const name = typeof subject === "string" ? `About ${subject}` : subject;
+  const icon = button(name);
   fireEvent.click(icon);
-  const said = text(screen.getByRole("dialog", { name: `About ${subject}` }));
+  const said = text(screen.getByRole("dialog", { name }));
   fireEvent.click(icon);
   return said;
 };
-/** All but those that open the fees and what they are. */
+/** All but those that open the costs and what they are made of. */
 const buttons = () =>
-  screen.queryAllByRole("button").filter(({ textContent }) => textContent && textContent !== "Fees and price changes");
+  screen
+    .queryAllByRole("button")
+    .filter(({ textContent }) => textContent && !/^(Fees and price changes$|Cost: )/.test(textContent));
 const region = (name: string | RegExp) => screen.getByRole("region", { name });
 /** The value next to a label or a heading in the summary. */
 const line = (label: string) => {
-  const labels = within(region("Summary")).getAllByText(label);
+  // One can have a link in it, such as "Stays in 0x1234..7890".
+  const whole = [...region("Summary").querySelectorAll("dt")].filter((term) => text(term) === label);
+  const labels = whole.length > 0 ? whole : within(region("Summary")).getAllByText(label);
   return text(labels.map((label) => label.closest("dt, h2")).find((label) => label)?.nextElementSibling ?? null);
 };
 const steps = () => within(screen.getByRole("list", { name: "Steps" })).getAllByRole("listitem");
 
 beforeEach(() => {
+  ens.names = {};
   vi.clearAllMocks();
+  sessionStorage.clear();
   client = new QueryClient();
   run.view = NOTHING;
   run.active = null;
@@ -305,7 +331,7 @@ beforeEach(() => {
 });
 
 describe("review", () => {
-  test("review: what you use, what you receive, fees, steps and one button 'Consolidate tokens'", async () => {
+  test("review: what you use, what you receive, fees, steps, 'Change' and 'Consolidate tokens'", async () => {
     show(draft());
     expect(heading()).toHaveTextContent("Review consolidation");
 
@@ -315,34 +341,247 @@ describe("review", () => {
       expect.stringMatching(/0\.8421 ETH.*Arbitrum One.*0x1234\.\.7890.*\$4,026\.23/),
       expect.stringMatching(/1,250\.19 USDC.*Base.*0x1234\.\.7890.*\$1,250\.19/),
     ]);
-    expect(text(region("You receive"))).toMatch(/~5,269\.75 USDC.*Base.*0x1234\.\.7890.*~\$5,269\.75/);
+    expect(text(region("You receive"))).toMatch(/~\$5,269\.75.*~5,269\.75 USDC.*Base.*0x1234\.\.7890.*Change$/);
+    expect(text(region("You receive")).match(/\$/g)).toHaveLength(1);
     expect(screen.queryByText("External")).not.toBeInTheDocument();
 
     expect(line("You use")).toBe("$5,276.42");
-    expect(line("Fees and price changes")).toBe("-$6.67");
+    expect(line("Total cost")).toBe("~$6.71");
+    expect(line("Fees and price changes")).toBe("$6.67");
     expect(line("Network fees")).toBe("~$0.04");
-    expect(line("You receive")).toBe("~5,269.75 USDC");
+    expect(line("You receive")).toBe("~$5,269.75");
 
     expect(steps().map(text)).toEqual([
-      expect.stringContaining("Swap 0.8421 ETH and bridge 4,019.56 USDC from Arbitrum One to Base"),
+      expect.stringContaining(
+        "Swap 0.8421 ETH ($4,026.23) and bridge 4,019.56 USDC ($4,019.56) from Arbitrum One to Base",
+      ),
       expect.stringContaining("Wait for attestation on Base"),
-      expect.stringContaining("Claim 4,019.56 USDC on Base"),
+      // With the wallet that gets it.
+      expect.stringMatching(/Claim 4,019\.56 USDC \(\$4,019\.56\) on Base \(0x1234\.\.7890\)/),
+    ]);
+    // An address opens on the network that the step is about: where it leaves, or where it is claimed.
+    const explorers = steps().map((step) =>
+      within(step)
+        .queryAllByRole("link")
+        .map((link) => link.getAttribute("href")),
+    );
+    expect(explorers).toEqual([
+      [`https://arbiscan.io/address/${WALLET}`],
+      [],
+      [`https://basescan.org/address/${WALLET}`],
     ]);
     expect(screen.getByText("Your wallet will ask you to confirm each transaction.")).toBeInTheDocument();
 
-    // Where the difference comes from is open at once, and can be closed.
-    expect(text(region("Summary"))).toMatch(/Swap ETH and bridge from Arbitrum One · 0\.2%.*-\$6\.67/);
-    expect(screen.queryByText(/Compared with market/)).not.toBeInTheDocument();
-    await userEvent.click(button("About fees and price changes"));
-    expect(screen.getByText(/Compared with market/)).toBeInTheDocument();
-    await userEvent.keyboard("{Escape}");
+    // Where the difference comes from starts closed.
+    expect(screen.queryByText(/Swap ETH and bridge from Arbitrum One ·/)).not.toBeInTheDocument();
+    await userEvent.click(button("Fees and price changes"));
+    expect(text(region("Summary"))).toMatch(/Swap ETH and bridge from Arbitrum One · 0\.2% ?\$6\.67/);
+    expect(about(/^About the cost of: Swap ETH and bridge/)).toMatch(
+      /^Octocash fee 0\.1%.*Exchanges, bridge and price/,
+    );
+    expect(about("fees and price changes")).toBe(
+      "The difference with market prices. Up to $20.10 more if prices move.",
+    );
     await userEvent.click(button("Fees and price changes"));
     expect(screen.queryByText(/Swap ETH and bridge from Arbitrum One ·/)).not.toBeInTheDocument();
 
-    expect(buttons()).toHaveLength(1);
+    expect(buttons().map(text)).toEqual(["Consolidate tokens", "Change"]);
+    // Below the steps, outside their box and the summary.
+    expect(region("Steps").compareDocumentPosition(button("Consolidate tokens"))).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    expect(screen.getByRole("complementary", { name: "Summary and next step" })).not.toContainElement(
+      button("Consolidate tokens"),
+    );
     await userEvent.click(button("Consolidate tokens"));
     expect(run.actions.start).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/dashboard");
+  });
+
+  describe("Change", () => {
+    const open = async (view: Partial<RunView> = draft()) => {
+      const user = userEvent.setup();
+      show(view);
+      await user.click(screen.getByRole("button", { name: "Change where it goes" }));
+      return { user, dialog: within(screen.getByRole("dialog", { name: "Where should it go instead?" })) };
+    };
+
+    test("another token: the same request is planned again with it, and the dashboard knows it too", async () => {
+      const view = draft();
+      const { user, dialog } = await open(view);
+      await user.click(dialog.getByLabelText(/^Token/));
+      await user.click(await screen.findByRole("option", { name: /ETH$/ }));
+      await user.click(dialog.getByRole("button", { name: "Update" }));
+
+      expect(run.actions.openDraft).toHaveBeenCalledTimes(1);
+      const next = vi.mocked(run.actions.openDraft).mock.calls[0][0] as RunRequest;
+      const before = view.request as RunRequest;
+      expect(next).toMatchObject({ id: before.id, sourceTokens: before.sourceTokens, scope: before.scope });
+      expect(next.destinationToken).toMatchObject({
+        symbol: "ETH",
+        chainId: BASE,
+        walletAddress: before.destinationToken.walletAddress,
+      });
+      expect(next.form).toMatchObject({
+        destination: { chainId: BASE, tokenInfo: { symbol: "ETH" } },
+        isDestinationChosen: true,
+      });
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    test("the same destination, or Cancel, keeps the plan", async () => {
+      const { user, dialog } = await open();
+      await user.click(dialog.getByRole("button", { name: "Update" }));
+      await user.click(screen.getByRole("button", { name: "Change where it goes" }));
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(run.actions.openDraft).not.toHaveBeenCalled();
+    });
+
+    test("also when no plan could be made, but not once it starts", () => {
+      const { update } = show(draft({}, { phase: "plan-error", planError: "No route" }));
+      const link = () => screen.queryByRole("button", { name: "Change where it goes" });
+      expect(link()).toBeInTheDocument();
+      update(draft({}, { isStarting: true }));
+      expect(link()).not.toBeInTheDocument();
+      update({ phase: "running", state: makeRun() });
+      expect(link()).not.toBeInTheDocument();
+    });
+  });
+
+  describe("the pencil next to an amount", () => {
+    const pencil = (symbol: string) =>
+      screen.queryByRole("button", { name: new RegExp(`^Change the amount of ${symbol} on `) });
+    const field = () => screen.getByRole("textbox", { name: /^Amount of USDC on Base/ });
+    const open = async (view: Partial<RunView> = draft()) => {
+      const user = userEvent.setup();
+      const shown = show(view);
+      await user.click(pencil("USDC") as HTMLElement);
+      return { user, ...shown };
+    };
+    beforeEach(() => {
+      vi.mocked(getTokenBalance).mockResolvedValue(2_000_000_000n);
+    });
+
+    const planned = () =>
+      vi.mocked(run.actions.openDraft).mock.calls.map(([next]) => (next as RunRequest).sourceTokens[1].amount);
+    const replace = async (user: ReturnType<typeof userEvent.setup>, value: string) => {
+      await user.clear(field());
+      await user.type(field(), value);
+    };
+
+    test("the amount is selected, so typing replaces it; Enter plans the same request again, and the dashboard knows it too", async () => {
+      const view = draft();
+      const { user } = await open(view);
+      expect(field()).toHaveValue("1250.19");
+      expect(field()).toHaveFocus();
+      const { selectionStart, selectionEnd } = field() as HTMLInputElement;
+      expect([selectionStart, selectionEnd]).toEqual([0, 7]);
+      await user.keyboard("1255.19{Enter}");
+
+      const before = view.request as RunRequest;
+      const [first, second] = before.sourceTokens;
+      expect(run.actions.openDraft).toHaveBeenCalledExactlyOnceWith({
+        ...before,
+        sourceTokens: [first, { ...second, amount: 1_255_190_000n }],
+        form: { ...EMPTY_FORM, amounts: { [getTokenId(second)]: "1255.19" } },
+      });
+      expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+      expect(pencil("USDC")).toHaveFocus();
+    });
+
+    test("going elsewhere saves it, and 'Consolidate tokens' never starts with the old amount", async () => {
+      const { user } = await open();
+      await replace(user, "500");
+      await user.click(button("Consolidate tokens"));
+      expect(planned()).toEqual([500_000_000n]);
+    });
+
+    test("where a click doesn't leave the field, 'Consolidate tokens' saves it instead of starting", async () => {
+      const { user } = await open();
+      await replace(user, "500");
+      fireEvent.click(button("Consolidate tokens"));
+      expect(planned()).toEqual([500_000_000n]);
+      expect(run.actions.start).not.toHaveBeenCalled();
+    });
+
+    test("without a change it starts, also when the row only shows a rounded amount", async () => {
+      const { user } = await open(draft({ sourceTokens: [eth, usdcBase(1250.194567)] }));
+      expect(field()).toHaveValue("1250.19");
+      await user.keyboard("{Enter}");
+      await user.click(pencil("USDC") as HTMLElement);
+      await user.click(button("Consolidate tokens"));
+      expect(run.actions.openDraft).not.toHaveBeenCalled();
+      expect(run.actions.start).toHaveBeenCalledTimes(1);
+    });
+
+    test("more than the balance or nothing can't be saved, and Escape keeps the plan", async () => {
+      const { user } = await open();
+      await waitFor(() => expect(getTokenBalance).toHaveBeenCalled());
+      await replace(user, "2000.01{Enter}");
+      expect(screen.getAllByText("More than your balance of 2,000 USDC")).toHaveLength(2);
+      expect(button("Consolidate tokens")).toBeDisabled();
+      expect(screen.getByText("Fix the new amount first.")).toBeInTheDocument();
+      await user.click(document.body);
+      expect(field()).toBeInTheDocument();
+      await user.clear(field());
+      expect(field()).toBeInvalid();
+      await user.type(field(), "{Escape}");
+      expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+      expect(button("Consolidate tokens")).toBeEnabled();
+      expect(run.actions.openDraft).not.toHaveBeenCalled();
+    });
+
+    test("the arrow switches to '$ worth of USDC' and back", async () => {
+      const { user } = await open();
+      await user.click(button("Amount in USDC. Change."));
+      await user.click(await screen.findByRole("menuitemradio", { name: "$ worth of USDC" }));
+      // The menu doesn't save, and the field goes on.
+      expect(run.actions.openDraft).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Amount in $ worth of USDC. Change." })).toBeInTheDocument();
+      await waitFor(() => expect(field()).toHaveFocus());
+      await replace(user, "20.5");
+      await user.click(button("Amount in $ worth of USDC. Change."));
+      await user.click(await screen.findByRole("menuitemradio", { name: "USDC" }));
+      expect(field()).toHaveValue("20.5");
+      await waitFor(() => expect(field()).toHaveFocus());
+      await user.keyboard("{Enter}");
+      expect(planned()).toEqual([20_500_000n]);
+    });
+
+    test("a balance that doesn't come doesn't stop it: planning compares again", async () => {
+      vi.mocked(getTokenBalance).mockReturnValue(new Promise(() => {}));
+      const { user } = await open();
+      await replace(user, "3000{Enter}");
+      expect(planned()).toEqual([3_000_000_000n]);
+    });
+
+    test("also when no plan could be made, but not once it starts, nor for a payment", () => {
+      const { update } = show(draft({}, { phase: "plan-error", planError: "Not enough USDC" }));
+      expect(pencil("USDC")).toBeInTheDocument();
+      expect(pencil("ETH")).toBeInTheDocument();
+      update(draft({}, { isStarting: true }));
+      expect(pencil("USDC")).not.toBeInTheDocument();
+      update({ phase: "running", state: makeRun() });
+      expect(pencil("USDC")).not.toBeInTheDocument();
+      const plain = draft();
+      update({ ...plain, request: { ...(plain.request as RunRequest), kind: "payment" } });
+      expect(pencil("USDC")).not.toBeInTheDocument();
+    });
+  });
+
+  test("a bridge to another wallet links the sender on its own network, and the receiver on the other one", () => {
+    const there = usdcBase(100, { walletAddress: EXTERNAL });
+    const here = makeToken(zeroAddress, 100_000_000n, ARB, { symbol: "USDC", decimals: 6 });
+    const plan = [
+      makeStep({ id: "b", type: "bridge", status: "pending", chainId: ARB, inputTokens: [here], outputToken: there }),
+    ];
+    show(draft({ sourceTokens: [here], destinationToken: there, plan }));
+    expect(
+      within(steps()[0])
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("href")),
+    ).toEqual([`https://arbiscan.io/address/${WALLET}`, `https://basescan.org/address/${EXTERNAL}`]);
   });
 
   test("an external destination shows External, the full address and 'The external wallet receives'", () => {
@@ -360,7 +599,8 @@ describe("review", () => {
     const receives = region("The external wallet receives");
     expect(within(receives).getByText("External")).toBeInTheDocument();
     expect(within(receives).getByText(EXTERNAL)).toBeInTheDocument();
-    expect(line("The external wallet receives")).toBe("~1,250.19 USDC");
+    expect(line("The external wallet receives")).toBe("~$1,250.19");
+    expect(text(receives)).toContain("~1,250.19 USDC");
     expect(screen.queryByText("You receive")).not.toBeInTheDocument();
 
     // After the start it is what was saved, whatever is connected now.
@@ -401,7 +641,7 @@ describe("review", () => {
     show(draft());
     const summary = within(region("Summary"));
     expect(line("You use")).toBe("");
-    for (const label of ["Fees and price changes", "Network fees"])
+    for (const label of ["Total cost", "Fees and price changes"])
       expect(summary.queryByText(label)).not.toBeInTheDocument();
     expect(line("You receive")).toBe("~5,269.75 USDC");
     expect(document.body.textContent).not.toMatch(/NaN|undefined/);
@@ -479,7 +719,7 @@ describe("review", () => {
     expect(screen.getByText("Everything arrived")).toBeInTheDocument();
   });
 
-  test("gas review separates deposit cap, shortfall, provider minimum and fees", () => {
+  test("a gas top-up is one line like the others, with the rest behind its (i)", () => {
     const deposit = makeStep({
       id: "deposit",
       type: "gas-topup",
@@ -502,17 +742,15 @@ describe("review", () => {
       },
     });
     show(draft({ plan: [deposit, ...PLAN] }));
-    const details = text(steps()[0]);
-    for (const field of [
-      "Maximum deposit 0.000025 ETH",
-      "Shortfall 0.000019 ETH",
-      "Expected 0.00002 ETH",
-      "Estimated provider cost",
-      "Estimated network fee 0.000004 ETH",
-    ])
-      expect(details).toContain(field);
-    fireEvent.click(button("About the deposit"));
-    expect(screen.getByText(/minimum deposit/)).toBeInTheDocument();
+    const row = text(steps()[0]);
+    expect(row).toContain("Top up gas with 0.000025 ETH");
+    expect(row).not.toMatch(/deposit|shortfall|expected|provider/i);
+    fireEvent.click(button("About this gas top-up"));
+    const details = text(screen.getByRole("dialog", { name: "About this gas top-up" }));
+    expect(details).toContain("Sends at most0.000025 ETH");
+    expect(details).toContain("Arrives~0.00002 ETH");
+    expect(details).toContain("Provider cost~$0.02");
+    expect(details).toContain("The provider has a minimum.");
   });
   test("a gas top-up paid from a selected coin says which chain it was for", () => {
     const plan = [
@@ -562,32 +800,34 @@ describe("running", () => {
         },
       },
     }),
-    liveProgress: { wait: { startedAt: Date.now(), stage: "Waiting for Circle attestation…" } },
+    liveProgress: { wait: { stage: "Waiting for Circle attestation…" } },
     ...over,
   });
 
-  test("running: 'Consolidating $5,276.42' and 'You can leave this page. Keep Octocash open until it's done.'", () => {
+  test("running: 'Consolidating $5,276.42' and 'You can keep using Octocash.'", () => {
     show(running());
     expect(heading()).toHaveTextContent("Consolidating $5,276.42");
     expect(screen.getByText("Octo is carrying your tokens across.")).toBeInTheDocument();
-    expect(screen.getByText("You can leave this page. Keep Octocash open until it's done.")).toBeInTheDocument();
-    expect(within(region("Summary")).getAllByRole("heading")[0]).toHaveTextContent("Waiting for attestation");
-    // Where the summary is far down, it is on top as well. Read aloud it is only once more, in the announcement.
-    const onTop = screen.getByTestId("run-phase");
-    expect(onTop).toHaveTextContent("Waiting for attestation");
-    expect(onTop).toHaveAttribute("aria-hidden", "true");
-    expect(onTop.compareDocumentPosition(region("You use"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(screen.getByText("You can keep using Octocash.").parentElement).toHaveTextContent(
+      "You can keep using Octocash. Just don't close this window until it's done.",
+    );
+    expect(screen.getByRole("link", { name: "Minimize" })).toHaveAttribute("href", "/dashboard");
+    // The step that is going on says it, and the announcement.
+    expect(screen.getByTestId("run-announcement")).toHaveTextContent("Waiting for attestation");
+    expect(within(region("Summary")).queryByText("Waiting for attestation")).not.toBeInTheDocument();
 
     const [burn, wait, claim] = steps();
     expect(text(burn)).toContain("Done");
-    expect(text(burn)).toContain("Swapped 0.8421 ETH and bridged 4,018.50 USDC from Arbitrum One to Base");
+    expect(text(burn)).toContain(
+      "Swapped 0.8421 ETH ($4,026.23) and bridged 4,018.50 USDC ($4,018.50) from Arbitrum One to Base",
+    );
     expect(within(burn).getByRole("link", { name: /View tx/ })).toHaveAttribute(
       "href",
       `https://arbiscan.io/tx/${HASH}`,
     );
     expect(text(wait)).toContain("Waiting for Circle attestation…");
     expect(wait).toHaveAttribute("aria-current", "step");
-    expect(text(claim)).toContain("Claim 4,019.56 USDC on Base");
+    expect(text(claim)).toContain("Claim 4,019.56 USDC ($4,019.56) on Base");
     expect(buttons()).toHaveLength(0);
   });
 
@@ -610,7 +850,7 @@ describe("running", () => {
     expect(screen.getByText(/This is running in another tab/)).toBeInTheDocument();
     expect(text(steps()[0])).toContain("Swapped");
     expect(buttons()).toHaveLength(0);
-    expect(screen.queryByText(/You can leave this page/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/don't close this window/)).not.toBeInTheDocument();
   });
 
   test("the phase change is announced", () => {
@@ -634,9 +874,15 @@ describe("paused", () => {
   test("paused: Retry and Skip and continue; SEND_UNCERTAIN has Check again, which only looks, and Send again anyway", async () => {
     const { update } = show({ phase: "paused", state: paused(ERROR_CODES.USER_REJECTED) });
     expect(heading()).toHaveTextContent("Consolidation paused");
+    // The banner stays, and what to do is below the steps.
+    expect(screen.getByText("Octo is waiting. See below the steps.")).toBeInTheDocument();
+    expect(region("Steps").compareDocumentPosition(screen.getByRole("alert"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     const alert = () => screen.getByRole("alert");
     expect(alert()).toHaveTextContent("Transaction cancelled");
-    expect(alert()).toHaveTextContent("The money is in your wallet: 0.8421 ETH on Arbitrum One in 0x1234..7890.");
+    expect(within(alert()).queryAllByText(/./, { selector: "p" })).toHaveLength(0);
+    expect(about("this step")).toBe(
+      "The money is in your wallet: 0.8421 ETH on Arbitrum One in 0x1234..7890.Skip and continue leaves this step out, and every step that needs it.",
+    );
     await userEvent.click(button("Retry"));
     expect(run.actions.retry).toHaveBeenCalledWith("run-1");
     await userEvent.click(button("Skip and continue"));
@@ -647,9 +893,8 @@ describe("paused", () => {
     expect(alert()).toHaveTextContent(
       "Check your wallet's activity. If the request is still open in your wallet, reject it first.",
     );
-    expect(alert()).toHaveTextContent(
-      "Check again looks if it went through, and never sends a second one next to it. If you choose Send again anyway, both can go through.",
-    );
+    expect(alert()).toHaveTextContent("If you send it again, both can go through.");
+    expect(about("this step")).toMatch(/^Check again only looks for it, and never sends a second one\./);
     expect(alert().textContent?.match(/activity/g)).toHaveLength(1);
     expect(within(alert()).getAllByText(/./, { selector: "p" })).toHaveLength(2);
     expect(text(steps()[0])).toMatch(/^May have been sent: Swap /);
@@ -675,9 +920,7 @@ describe("paused", () => {
       })),
     };
     show({ phase: "paused", state: again });
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "We couldn't send it again, so nothing new was sent. Check again keeps looking.",
-    );
+    expect(screen.getByRole("alert")).toHaveTextContent("We couldn't send it again, so nothing new was sent.");
     noButton("Send again anyway");
     expect(button("Check again")).toBeEnabled();
     expect(button("Skip and continue")).toBeEnabled();
@@ -811,7 +1054,7 @@ describe("paused", () => {
     test("while it waits for that, the step says what for", () => {
       const stage = "Waiting until Ethereum has confirmed an earlier transaction for good…";
       const state = makeRun({ status: "executing" });
-      show({ phase: "running", state, liveProgress: { [state.plan[0].id]: { startedAt: Date.now(), stage } } });
+      show({ phase: "running", state, liveProgress: { [state.plan[0].id]: { stage } } });
       expect(text(steps()[0])).toContain(stage);
     });
   });
@@ -1033,9 +1276,9 @@ describe("done", () => {
     expect(heading()).toHaveTextContent("Consolidation complete");
     expect(screen.getByText("All in one place. Nice haul.")).toBeInTheDocument();
     expect(line("You used")).toBe("$5,276.42");
-    expect(line("Fees and price changes")).toBe("-$6.67");
-    expect(line("Network fees")).toBe("~$0.04"); // the gas that was really paid isn't saved
-    expect(line("You received")).toBe("5,269.75 USDC");
+    expect(line("Total cost")).toBe("~$6.71"); // the gas that was really paid isn't saved
+    expect(line("You received")).toBe("$5,269.75");
+    expect(text(region("You received"))).toContain("5,269.75 USDC");
     expect(screen.getByRole("link", { name: "Back to dashboard" })).toHaveAttribute("href", "/dashboard");
     expect(screen.getByRole("link", { name: "View in History" })).toHaveAttribute("href", "/history");
     expect(screen.queryByText("Privacy screening in progress")).not.toBeInTheDocument();
@@ -1044,7 +1287,7 @@ describe("done", () => {
     update({ phase: "done", state: makeRun({ status: "partial", plan: skipped }) });
     expect(heading()).toHaveTextContent("Partly complete");
     expect(line("Not moved")).toBe("-$4,026.23");
-    expect(line("You received")).toBe("1,250.19 USDC");
+    expect(line("You received")).toBe("$1,250.19");
     expect(text(within(region("You used")).getAllByRole("listitem")[0])).toContain("Not moved");
     expect(text(steps()[0])).toContain("Skipped");
 
@@ -1115,7 +1358,7 @@ describe("done, but not everything is certain or arrived", () => {
     show({ phase: "done", state: makeRun({ status: "partial", plan }) });
     expect(summary()).toContain("Checking if everything arrived");
     expect(line("You received")).toBe("At least 1,250.19 USDC");
-    for (const label of ["Not moved", "Fees and price changes", "Network fees"])
+    for (const label of ["Not moved", "Total cost", "Fees and price changes", "Network fees"])
       expect(screen.queryByText(label)).not.toBeInTheDocument();
     expect(text(region("You received"))).toContain("At least 1,250.19 USDC");
     expect(text(within(region("You used")).getAllByRole("listitem")[0])).toContain("Checking");
@@ -1215,6 +1458,23 @@ describe("what isn't there", () => {
     expect(screen.getByRole("link", { name: "Go to dashboard" })).toHaveAttribute("href", "/dashboard");
     update(NOTHING);
     expect(heading()).toHaveTextContent("This plan is no longer open");
+  });
+
+  test("after a reload the plan that wasn't started is asked for again, once the wallets are back", () => {
+    const { request } = draft();
+    saveDraft(request as RunRequest);
+    wallet.status = "reconnecting";
+    const { update } = show(NOTHING, "run-1");
+    // Looks like planning from the start: one loading state, not two. Nothing can be changed yet.
+    expect(heading()).toHaveTextContent("Review consolidation");
+    expect(screen.getByRole("status", { name: "Loading transaction plan" })).toBeInTheDocument();
+    expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+    noButton("Change");
+    expect(screen.queryByText("This plan is no longer open")).not.toBeInTheDocument();
+    expect(run.actions.openDraft).not.toHaveBeenCalled();
+    wallet.status = "connected";
+    update(NOTHING);
+    expect(run.actions.openDraft).toHaveBeenCalledExactlyOnceWith(request);
   });
 
   test("before hydration it only says that it is loading", () => {
@@ -1450,10 +1710,10 @@ describe("payments", () => {
     expect(within(receives).getByText(EXTERNAL)).toBeInTheDocument();
 
     expect(line("You use")).toBe("$2,006.80");
-    expect(line("Fees and price changes")).toBe("-$0.05");
+    expect(line("Total cost")).toMatch(/^~\$0\.\d\d$/);
     expect(line("Stays in 0x1234..7890")).toBe("~6.75 USDC");
     expect(line("They receive exactly")).toBe("2,000.00 USDC");
-    expect(text(steps().at(-1) ?? null)).toContain(`Send 2,000.00 USDC to ${TO} on Base`);
+    expect(text(steps().at(-1) ?? null)).toContain(`Send 2,000.00 USDC ($2,000.00) to ${TO} on Base`);
     expect(
       screen.getByText(
         "If prices move and there isn't enough, nothing is sent to them. The money stays in your wallet.",
@@ -1465,18 +1725,36 @@ describe("payments", () => {
     expect(run.actions.start).toHaveBeenCalledTimes(1);
   });
 
-  test("once it started: the short recipient, and the full address after a tap", async () => {
+  test.each([
+    ["the address has", undefined],
+    ["was typed", "alice.eth"],
+  ])("review: the ENS name that %s, as a link to the explorer", (_, recipientName) => {
+    if (!recipientName) ens.names[EXTERNAL] = "alice.eth";
+    const view = payDraft();
+    const payment = { recipient: EXTERNAL, amount: PAID, ...(recipientName ? { recipientName } : {}) };
+    show({
+      ...view,
+      state: { ...(view.state as ConsolidationState), payment },
+      request: { ...(view.request as RunRequest), payment },
+    });
+    const receives = region("They receive exactly");
+    expect(within(receives).getByText("External")).toBeInTheDocument();
+    expect(text(steps().at(-1) ?? null)).toContain("Send 2,000.00 USDC ($2,000.00) to alice.eth on Base");
+    expect(within(receives).queryByText(EXTERNAL)).not.toBeInTheDocument();
+    const link = { name: /^alice\.eth on the block explorer/ };
+    for (const place of [receives, steps().at(-1) as HTMLElement])
+      expect(within(place).getByRole("link", link)).toHaveAttribute("href", `https://basescan.org/address/${EXTERNAL}`);
+    expect(within(receives).queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  test("once it started: the short recipient, as a link to the explorer", () => {
     show({ phase: "paused", state: short(), canSkip: false });
     const receives = region("They receive exactly");
     expect(within(receives).getByText("External")).toBeInTheDocument();
     expect(within(receives).queryByText(EXTERNAL)).toBeNull();
 
-    const toggle = within(receives).getByRole("button", { name: `${TO}, full address`, expanded: false });
-    await userEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(within(receives).getByText(EXTERNAL)).toBeInTheDocument();
-    await userEvent.click(toggle);
-    expect(within(receives).queryByText(EXTERNAL)).toBeNull();
+    expect(within(receives).getByRole("link")).toHaveTextContent(TO);
+    expect(within(receives).getByRole("link")).toHaveAttribute("href", `https://basescan.org/address/${EXTERNAL}`);
   });
 
   test("External follows the saved mark, whatever is connected now; without a mark, the wallets connected", () => {
@@ -1498,30 +1776,64 @@ describe("payments", () => {
     expect(within(region("They receive exactly")).getByText("External")).toBeInTheDocument();
   });
 
-  test("planned too little: the missing amount and 'Go back and add it', which raises the target by it", async () => {
-    const { state: _state, ...view } = payDraft();
-    show({
-      ...view,
-      phase: "plan-error",
-      planError: "PlanningError: You need 3.2 USDC more for this payment.",
-      planMissing: 3_200_000n,
-      attemptCount: 1,
-    });
-    expect(heading()).toHaveTextContent("Review payment");
-    expect(screen.getByText("You need 3.20 USDC more")).toBeInTheDocument();
-    expect(document.body.textContent).not.toContain("3.2 USDC more for");
-    noButton("Retry now");
+  describe("planned too little", () => {
+    const tooLittle = () => {
+      const { state: _state, ...view } = payDraft();
+      return {
+        ...view,
+        request: view.request as RunRequest,
+        phase: "plan-error" as const,
+        planError: "PlanningError: You need 3.2 USDC more for this payment.",
+        planMissing: 3_200_000n,
+        attemptCount: 1,
+      };
+    };
 
-    const back = screen.getByRole("link", { name: "Go back and add it" });
-    expect(back).toHaveAttribute("href", "/dashboard");
-    await userEvent.click(back);
-    expect(run.actions.updateForm).toHaveBeenCalledTimes(1);
-    const [scope, raise] = run.actions.updateForm.mock.calls[0] as [
-      RunScope,
-      (form: typeof EMPTY_FORM) => typeof EMPTY_FORM,
-    ];
-    expect(scope).toEqual({ kind: "accounts" });
-    expect(raise(EMPTY_FORM)).toMatchObject({ mode: "payment", payment: { extra: "3200000" } });
+    test("the missing amount, and the next token to add for it, which plans again with it", async () => {
+      balances.tokens = [usdt(439.01)];
+      const view = tooLittle();
+      show(view);
+      expect(heading()).toHaveTextContent("Review payment");
+      expect(screen.getByText("You need 3.20 USDC more")).toBeInTheDocument();
+      expect(document.body.textContent).not.toContain("3.2 USDC more for");
+      noButton("Try again");
+
+      await userEvent.click(await screen.findByRole("button", { name: "Add 3.24 USDT from OP Mainnet" }));
+      expect(run.actions.openDraft).toHaveBeenCalledTimes(1);
+      const next = run.actions.openDraft.mock.calls[0][0] as RunRequest;
+      expect(next).toMatchObject({ id: view.request.id, payment: view.request.payment });
+      expect(next.sourceTokens.slice(0, -1)).toEqual(view.request.sourceTokens);
+      expect(next.sourceTokens.at(-1)).toMatchObject({ token: USDT_OP, chainId: OP, amount: 3_232_000n });
+      expect(next.form).toMatchObject({ mode: "payment", payment: { extra: "3200000" } });
+    });
+
+    test("more of a token that already pays is added to it", async () => {
+      const view = tooLittle();
+      const held = view.request.sourceTokens.find((t) => t.token === USDC_BASE) as TokenAmount;
+      balances.tokens = [{ ...held, amount: held.amount + 10_000_000n }];
+      show(view);
+      await userEvent.click(await screen.findByRole("button", { name: "Add 3.20 USDC from Base" }));
+      const next = run.actions.openDraft.mock.calls[0][0] as RunRequest;
+      expect(next.sourceTokens).toHaveLength(view.request.sourceTokens.length);
+      expect(next.sourceTokens.find((t) => t.token === USDC_BASE)?.amount).toBe(held.amount + 3_200_000n);
+    });
+
+    test("back to the dashboard for another, which raises the target; the only way when nothing covers it", async () => {
+      balances.tokens = [usdt(2)];
+      show(tooLittle());
+      expect(await screen.findByText("Your other tokens don't cover it.")).toBeInTheDocument();
+      noButton(/^Add/);
+      const back = screen.getByRole("link", { name: "Choose tokens" });
+      expect(back).toHaveAttribute("href", "/dashboard");
+      await userEvent.click(back);
+      expect(run.actions.updateForm).toHaveBeenCalledTimes(1);
+      const [scope, raise] = run.actions.updateForm.mock.calls[0] as [
+        RunScope,
+        (form: typeof EMPTY_FORM) => typeof EMPTY_FORM,
+      ];
+      expect(scope).toEqual({ kind: "accounts" });
+      expect(raise(EMPTY_FORM)).toMatchObject({ mode: "payment", payment: { extra: "3200000" } });
+    });
   });
 
   test.each(["Cancel", "Approve and continue", "leave"])("additional gas review resolves on %s", async (choice) => {
@@ -1633,7 +1945,7 @@ describe("payments", () => {
     expect(line("Stayed in 0x1234..7890")).toBe("6.75 USDC");
     expect(line("They received")).toBe("2,000.00 USDC");
     expect(text(region("They received"))).toContain("2,000.00 USDC");
-    expect(text(steps().at(-1) ?? null)).toContain(`Sent 2,000.00 USDC to ${TO}`);
+    expect(text(steps().at(-1) ?? null)).toContain(`Sent 2,000.00 USDC ($2,000.00) to ${TO}`);
 
     const user = userEvent.setup();
     const writeText = vi.spyOn(navigator.clipboard, "writeText");
@@ -1918,7 +2230,8 @@ describe("a run from a Safe", () => {
       ).toBeInTheDocument();
       expect(screen.getByRole("link", { name: /View it in Safe/ })).toHaveAttribute("href", QUEUE);
       expect(steps().map(text)).toEqual([
-        expect.stringMatching(/Swap 900\.00 USDT.*2 owners sign/),
+        // With what comes out of it.
+        expect.stringMatching(/Swap 900\.00 USDT to 899\.00 USDC \(\$899\.00\) on Base.*2 owners sign/),
         expect.stringMatching(/Swap 300\.00 DAI.*Signed together with the swap above/),
         expect.stringMatching(/Bridge 400\.00 USDC.*2 owners sign/),
         expect.not.stringMatching(/sign/i),
@@ -1984,6 +2297,16 @@ describe("a run from a Safe", () => {
   });
 
   describe("the bar", () => {
+    test("with Safes off it only says which Safe it is, and everything leads to the dashboard and History", () => {
+      flags.safes = false;
+      show(pausedView(waitingRun()));
+      expect(bar()).toHaveTextContent("Safe 0x4dE1..A91C");
+      expect(within(bar()).queryByRole("link")).not.toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Dashboard" })).toHaveAttribute("href", "/dashboard");
+      const links = screen.getAllByRole("link").map((link) => link.getAttribute("href"));
+      expect(links.filter((href) => href?.startsWith("/safe"))).toEqual([]);
+    });
+
     test("on every phase of the page: All Safes, the address, who signs, Tokens and History", () => {
       const { update } = show(safeDraft(safeRun()));
       const check = () => {
@@ -2417,7 +2740,7 @@ describe("a run from a Safe", () => {
     const link = within(alert).getByRole("link", { name: /View it in Safe/ });
     expect(link).toHaveAttribute("href", QUEUE);
     expect(link.compareDocumentPosition(button("Check again"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(alert).toHaveTextContent("Send again anyway makes a new one, next to one that may be there already");
+    expect(alert).toHaveTextContent("If you send it again, the owners can execute both.");
     noButton("Retry");
     expect(button("Send again anyway")).toBeEnabled();
   });
@@ -2457,7 +2780,7 @@ describe("a run from a Safe", () => {
       index === 0 ? ({ ...step, ...failedWith(ERROR_CODES.SWAP_ROUTE_FAILED) } as TransactionStep) : step,
     );
     show(pausedView({ ...state, plan }));
-    expect(screen.getByRole("alert")).toHaveTextContent("The money is in your Safe: 900 USDT on Base");
+    expect(about("this step")).toContain("The money is in your Safe: 900 USDT on Base");
     expect(document.body.textContent).not.toMatch(/your wallet/i);
   });
 

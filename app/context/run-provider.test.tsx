@@ -13,6 +13,7 @@ import type { ExecuteOptions } from "~/lib/execution";
 import { addSend, allSends, forgetUnsavedSends } from "~/lib/open-sends";
 import { type DashboardForm, EMPTY_FORM, type RunRequest } from "~/lib/run-record";
 import { ACCOUNTS, type RunScope } from "~/lib/run-scope";
+import { savedDraft } from "~/lib/saved-draft";
 import type { ConsolidationState, TransactionError, TransactionStep } from "~/lib/types";
 import { ERROR_CODES } from "~/lib/types";
 import {
@@ -308,6 +309,7 @@ let locks: ReturnType<typeof installLocks>;
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
+  sessionStorage.clear();
   forgetUnsavedConsolidations();
   forgetUnsavedSends();
   locks = installLocks();
@@ -1033,6 +1035,19 @@ describe("leaving the app pages in the same tab", () => {
     );
     expect(safeForm.amounts).toEqual({});
     expect(draftForm).toBe(EMPTY_FORM);
+  });
+
+  test("a draft can be asked for again after a reload, until it starts", async () => {
+    holdExecution();
+    await renderApp();
+    await review();
+    expect(savedDraft("run-1")).toEqual(makeRequest());
+    const next = makeRequest({ sourceTokens: [makeToken(DAI_ADDRESS, 7n, 1)] });
+    await review(next);
+    expect(savedDraft("run-1")).toEqual(next);
+    await call(actions.start);
+    expect(view.phase).toBe("running");
+    expect(savedDraft("run-1")).toBeNull();
   });
 
   test("a wallet change forgets what is chosen everywhere", async () => {

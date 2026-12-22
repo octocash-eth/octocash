@@ -1,8 +1,10 @@
-import { Loader2 } from "lucide-react";
+import { Minimize2 } from "lucide-react";
 import { type ReactNode, useState } from "react";
+import { Link } from "react-router";
 import type { Hex } from "viem";
 import { ExecutionStatusAlert } from "~/components/transaction-plan/execution-status-alert";
 import { Button } from "~/components/ui/button";
+import { InfoTip } from "~/components/ui/info-tip";
 import { safeAppQueueUrl } from "~/data/safe-contracts";
 import type { LiveProgress } from "~/hooks/use-consolidation-execution";
 import { canReadRecords } from "~/lib/consolidation-store";
@@ -11,12 +13,12 @@ import { paymentStep } from "~/lib/payment";
 import { paymentMayBeOut } from "~/lib/payment-topup";
 import { isReplacedInSafe, moneyPlace, runOutcome, unsureAbout } from "~/lib/run-outcome";
 import { holderWord } from "~/lib/run-scope";
-import { currentPhase, tokenText } from "~/lib/run-totals";
+import { tokenText } from "~/lib/run-totals";
 import { lastTryText, type SafeWait, safeRequestOf } from "~/lib/safe-wait";
 import { mayOutliveNumber } from "~/lib/settle-proposal";
 import { getChainName } from "~/lib/tokens";
 import { type ConsolidationState, ERROR_CODES, type TransactionError } from "~/lib/types";
-import { formatAddress } from "~/lib/utils";
+import { cn, formatAddress } from "~/lib/utils";
 import { homeOf, InfoCard, Obstacles, RunLayout, withHistoryLink } from "./run-layout";
 import {
   PaidBeforeChoices,
@@ -39,46 +41,36 @@ interface RunProgressProps {
 }
 
 export function RunProgress({ state, liveProgress, isElsewhere = false }: RunProgressProps) {
-  const phase = (
-    <>
-      <Loader2 aria-hidden className="size-5 shrink-0 animate-spin text-pink-700 dark:text-pink-400" />
-      {currentPhase(state)}
-    </>
-  );
   return (
     <RunLayout
       steps={<RunSteps state={state} liveProgress={liveProgress} />}
       aside={
         <>
-          <RunSummary
-            state={state}
-            tense="will"
-            heading={<h2 className="mb-3 hidden items-center gap-2.5 font-semibold lg:flex">{phase}</h2>}
-          />
-          <InfoCard>
+          <RunSummary state={state} tense="will" />
+          <InfoCard
+            action={
+              <Button asChild variant="outline" className="rounded-full max-md:h-11">
+                <Link to={homeOf(state).to}>
+                  <Minimize2 aria-hidden />
+                  Minimize
+                </Link>
+              </Button>
+            }
+          >
+            <strong className="font-semibold text-foreground">You can keep using Octocash.</strong>{" "}
             {isElsewhere
-              ? "This is running in another tab. Keep that tab open until it's done."
-              : "You can leave this page. Keep Octocash open until it's done."}
+              ? "This is running in another tab. Don't close that one until it's done."
+              : "Just don't close this window until it's done."}
           </InfoCard>
         </>
       }
-    >
-      {/* Without room for the sidebar, the phase is on top. Screen readers get the phase from the announcement. */}
-      <p
-        aria-hidden="true"
-        data-testid="run-phase"
-        className="flex items-center gap-2.5 rounded-xl border border-border bg-card px-4 py-3.5 font-semibold lg:hidden"
-      >
-        {phase}
-      </p>
-    </RunLayout>
+    />
   );
 }
 
 const INTERRUPTED = {
   title: "This run was interrupted",
-  message:
-    "It stopped before it was done, for example because the tab was closed. Resume first checks what was already sent.",
+  message: "Resume first checks what was already sent.",
 };
 
 /** These say to go to History to resume, and that is here. */
@@ -103,6 +95,14 @@ function notSavedHere(mayBeSent: boolean): string {
   return mayBeSent ? message.replace(", so nothing was sent", "") : message;
 }
 
+/** Their text only says to try again, and the button says that. */
+const SAYS_ONLY_RETRY = new Set<string>([
+  ERROR_CODES.USER_REJECTED,
+  ERROR_CODES.EXECUTION_ERROR,
+  ERROR_CODES.EXTERNAL_API_ERROR,
+  ERROR_CODES.UNEXPECTED_ERROR,
+]);
+
 function errorHere(
   error: TransactionError,
   mayBeSent: boolean,
@@ -116,7 +116,7 @@ function errorHere(
     return { title: error.title, message: withHistoryLink(notSavedHere(mayBeSent), history) };
   }
   const message = (mayBeSent ? MESSAGES_AFTER_A_TRY[error.code] : undefined) ?? MESSAGES_HERE[error.code];
-  return { title: error.title, message: message ?? error.message };
+  return { title: error.title, message: message ?? (SAYS_ONLY_RETRY.has(error.code) ? "" : error.message) };
 }
 
 /** The text of these already says that it may have been sent. */
@@ -274,6 +274,7 @@ export function RunPaused({
   }
 
   const place = placeText(state);
+  const isOnItsWay = moneyPlace(state)?.kind === "on-its-way";
   const safeStep = failed?.execution?.via === "safe" ? failed.execution : null;
   // With one signature nothing is shared: the owner's own wallet sends it, so that is the place to look.
   const isShared = safeStep !== null && safeStep.threshold > 1;
@@ -324,12 +325,133 @@ export function RunPaused({
     startError,
   };
 
+  const actions = !isPaymentAnswer && (missing.length === 0 || isSkipShown) && (
+    // One or two next to each other, more below each other.
+    <div
+      className={cn(
+        "flex shrink-0 gap-3 max-sm:w-full max-sm:flex-col max-sm:pr-[3px]",
+        (canSendAgain || isEarlierOpen) && missing.length === 0 && "flex-col",
+      )}
+    >
+      {missing.length === 0 && (
+        <Button
+          onClick={confirmFirst(failed ? onRetry : onResume)}
+          isLoading={isStarting}
+          disabled={isDisabled}
+          className="h-11 px-6 max-sm:h-12"
+        >
+          {isStarting
+            ? "Starting…"
+            : isEarlierOpen || isEarlierPaymentOut || isLooking
+              ? `Check again${anyway}`
+              : `${failed ? "Retry" : "Resume"}${anyway}`}
+        </Button>
+      )}
+      {canSendAgain && missing.length === 0 && (
+        <Button
+          variant="outline"
+          onClick={confirmFirst(onGoOnAnyway)}
+          disabled={isDisabled || isStarting}
+          className="h-11 px-6 max-sm:h-12"
+        >
+          {mustConfirm ? "Send again" : "Send again anyway"}
+        </Button>
+      )}
+      {isEarlierOpen && missing.length === 0 && (
+        <Button
+          variant="outline"
+          onClick={confirmFirst(onGoOnAnyway)}
+          disabled={isDisabled || isStarting}
+          className="h-11 px-6 max-sm:h-12"
+        >
+          {mustConfirm ? "Continue" : "Continue anyway"}
+        </Button>
+      )}
+      {canForget && missing.length === 0 && (
+        <Button
+          variant="outline"
+          onClick={confirmFirst(onForgetEarlier)}
+          disabled={isDisabled || isStarting}
+          className="h-11 px-6 max-sm:h-auto max-sm:min-h-12 max-sm:whitespace-normal"
+        >
+          It isn't in my wallet, don't ask again
+        </Button>
+      )}
+      {isSkipShown && (
+        <Button
+          variant="outline"
+          onClick={confirmFirst(onSkip)}
+          disabled={isDisabled || isStarting}
+          className="h-11 px-6 max-sm:h-12"
+        >
+          {`Skip and continue${anyway}`}
+        </Button>
+      )}
+    </div>
+  );
+  const isPlaceShown = place !== null && !pause && !paidBefore && !isEarlierPaymentOut;
+  // What can cost money is always in sight. The rest is behind the (i).
+  const warning = isPaymentAnswer
+    ? ""
+    : [
+        isUncertain &&
+          missing.length === 0 &&
+          (isPartUnknown
+            ? "Part of this step went through, but we can't tell which part is left, so it can't be sent again. Skip it, and start a new run for what is left in your wallet."
+            : !canSendAgain
+              ? "We couldn't send it again, so nothing new was sent."
+              : isShared
+                ? "If you send it again, the owners can execute both."
+                : // The text above already says it.
+                  !failed?.error?.isWaiting && "If you send it again, both can go through."),
+        isUncertain && isShared && missing.length === 0 && "If you skip it, the owners can still execute it.",
+        isSkipShown &&
+          !isShared &&
+          mayStillLand &&
+          "What was sent may still go through, also after you skip this step.",
+      ]
+        .filter(Boolean)
+        .join(" ");
+  const explanations = isPaymentAnswer
+    ? []
+    : [
+        isPlaceShown && !isOnItsWay && place,
+        isUncertain &&
+          missing.length === 0 &&
+          !isPartUnknown &&
+          "Check again only looks for it, and never sends a second one.",
+        isSkipShown && "Skip and continue leaves this step out, and every step that needs it.",
+      ].filter((one) => typeof one === "string");
+
   return (
-    <div className="space-y-6">
+    <RunLayout
+      aside={
+        <>
+          <RunSummary state={state} tense="will" />
+          <InfoCard>
+            {state.payment
+              ? "You can also finish this payment later from History."
+              : "You can also finish this later from History."}
+          </InfoCard>
+        </>
+      }
+      steps={<RunSteps state={state} isStopped />}
+    >
       <ExecutionStatusAlert
         status="paused"
         error={error}
-        className="rounded-xl border-yellow-600 bg-yellow-50 px-5 py-4 text-violet-500 dark:border-yellow-700 dark:bg-yellow-500/10 dark:text-foreground max-md:px-4 [&_[data-slot=alert-description]]:text-inherit [&_[data-slot=alert-title]]:line-clamp-none [&_[data-slot=alert-title]]:text-base [&_[data-slot=alert-title]]:font-semibold [&>svg]:translate-y-1 [&>svg]:text-yellow-900 dark:[&>svg]:text-yellow-500"
+        info={
+          explanations.length > 0 && (
+            <InfoTip about="this step" className="ml-1.5 align-[-2px]">
+              <div className="space-y-1.5">
+                {explanations.map((one) => (
+                  <p key={one}>{one}</p>
+                ))}
+              </div>
+            </InfoTip>
+          )
+        }
+        actions={actions}
       >
         {mayRunInOlderTab && (
           <p className="font-medium">
@@ -338,7 +460,7 @@ export function RunPaused({
           </p>
         )}
         {paidBefore && <PaidBeforeList state={state} paidBefore={paidBefore} />}
-        {place && !pause && !paidBefore && !isEarlierPaymentOut && <p>{place}</p>}
+        {isPlaceShown && isOnItsWay && <p>{place}</p>}
         {failed?.exactAmount !== undefined && isReplacedInSafe(state, failed) && <p>{CHECK_PAID_ELSEWHERE}</p>}
         {isEarlierPaymentOut && (
           <p>
@@ -365,30 +487,9 @@ export function RunPaused({
         {paidBefore && <PaidBeforeChoices {...choices} onPayAgain={confirmFirst(onGoOnAnyway)} />}
         {pause === "short" && <ShortChoices {...choices} />}
         {pause === "unsure" && <UnsureChoices key={unsureKey} {...choices} onCheckAgain={onRetry} />}
-        {isPaymentAnswer ? null : isUncertain && missing.length === 0 ? (
-          <p>
-            {isPartUnknown
-              ? "Part of this step went through, but we can't tell which part is left, so it can't be sent again. Skip it, and start a new run for what is left in your wallet. "
-              : !canSendAgain
-                ? "We couldn't send it again, so nothing new was sent. Check again keeps looking. "
-                : isShared
-                  ? "Check again looks for the request. Send again anyway makes a new one, next to one that may be there already, and then the owners can execute both. "
-                  : "Check again looks if it went through, and never sends a second one next to it. If you choose Send again anyway, both can go through. "}
-            {isShared
-              ? "Skip and continue leaves this step out, and every step that needs it, but the owners can still execute a request that is there."
-              : "Skip and continue leaves out this step and every step that needs it."}
-            {!isShared && mayStillLand && " What was sent may still go through, also after you skip this step."}
-          </p>
-        ) : (
-          isSkipShown && (
-            <p>
-              Skip and continue leaves this step out, and every step that needs it.
-              {mayStillLand && " What was sent may still go through, also after you skip this step."}
-            </p>
-          )
-        )}
+        {warning && <p>{warning}</p>}
         {!isPaymentAnswer && (
-          <div className="mt-2 w-full space-y-3">
+          <div className="w-full space-y-3 empty:hidden">
             <Obstacles
               history={homeOf(state).history}
               otherRun={otherRun}
@@ -396,80 +497,9 @@ export function RunPaused({
               neededTo={isSkipShown ? "retry this step" : "continue"}
               startError={startError}
             />
-            {(missing.length === 0 || isSkipShown) && (
-              <div className="flex flex-wrap gap-3 max-sm:flex-col max-sm:pr-[3px]">
-                {missing.length === 0 && (
-                  <Button
-                    onClick={confirmFirst(failed ? onRetry : onResume)}
-                    isLoading={isStarting}
-                    disabled={isDisabled}
-                    className="h-11 px-6 max-sm:h-12"
-                  >
-                    {isStarting
-                      ? "Starting…"
-                      : isEarlierOpen || isEarlierPaymentOut || isLooking
-                        ? `Check again${anyway}`
-                        : `${failed ? "Retry" : "Resume"}${anyway}`}
-                  </Button>
-                )}
-                {canSendAgain && missing.length === 0 && (
-                  <Button
-                    variant="outline"
-                    onClick={confirmFirst(onGoOnAnyway)}
-                    disabled={isDisabled || isStarting}
-                    className="h-11 px-6 max-sm:h-12"
-                  >
-                    {mustConfirm ? "Send again" : "Send again anyway"}
-                  </Button>
-                )}
-                {isEarlierOpen && missing.length === 0 && (
-                  <Button
-                    variant="outline"
-                    onClick={confirmFirst(onGoOnAnyway)}
-                    disabled={isDisabled || isStarting}
-                    className="h-11 px-6 max-sm:h-12"
-                  >
-                    {mustConfirm ? "Continue" : "Continue anyway"}
-                  </Button>
-                )}
-                {canForget && missing.length === 0 && (
-                  <Button
-                    variant="outline"
-                    onClick={confirmFirst(onForgetEarlier)}
-                    disabled={isDisabled || isStarting}
-                    className="h-11 px-6 max-sm:h-auto max-sm:min-h-12 max-sm:whitespace-normal"
-                  >
-                    It isn't in my wallet, don't ask again
-                  </Button>
-                )}
-                {isSkipShown && (
-                  <Button
-                    variant="outline"
-                    onClick={confirmFirst(onSkip)}
-                    disabled={isDisabled || isStarting}
-                    className="h-11 px-6 max-sm:h-12"
-                  >
-                    {`Skip and continue${anyway}`}
-                  </Button>
-                )}
-              </div>
-            )}
           </div>
         )}
       </ExecutionStatusAlert>
-      <RunLayout
-        aside={
-          <>
-            <RunSummary state={state} tense="will" />
-            <InfoCard>
-              {state.payment
-                ? "You can also finish this payment later from History."
-                : "You can also finish this later from History."}
-            </InfoCard>
-          </>
-        }
-        steps={<RunSteps state={state} isStopped />}
-      />
-    </div>
+    </RunLayout>
   );
 }

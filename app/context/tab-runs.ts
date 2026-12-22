@@ -37,6 +37,7 @@ import {
   snapshotPrices,
 } from "~/lib/run-record";
 import { holdersForScope, type RunScope, runScope, scopeKey } from "~/lib/run-scope";
+import { forgetDraft, saveDraft, savedDraft } from "~/lib/saved-draft";
 import {
   type ConsolidationState,
   ERROR_CODES,
@@ -488,6 +489,8 @@ function createTabRuns(): TabRuns {
           ? { draft: null, plan: NO_PLAN, forms: withForm(forms, draft.request.scope, undefined) }
           : { draft, plan }),
       });
+      // It is a record now, and never a plan to make again.
+      if (savedDraft(id)) forgetDraft();
       window.addEventListener("beforeunload", askBeforeLeaving);
       execution.load(run.state);
       try {
@@ -525,6 +528,7 @@ function createTabRuns(): TabRuns {
         store.set({ startError: null });
         return;
       }
+      saveDraft(request);
       store.set({
         isEngineOn: true,
         draft: { request, revision: ++revision },

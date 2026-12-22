@@ -44,6 +44,12 @@ vi.mock("~/lib/public-client", () => ({
     },
   }),
 }));
+vi.mock("wagmi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("wagmi")>()),
+  useEnsName: () => ({ data: undefined }),
+  useEnsAddress: () => ({ data: undefined }),
+  useEnsAvatar: () => ({ data: undefined, isLoading: false }),
+}));
 vi.mock("~/hooks/use-token", () => ({ useToken: () => ({ data: undefined }) }));
 vi.mock("~/context/currency-provider", () => ({ useFormatFiat: () => (usd: number) => `$${usd.toFixed(2)}` }));
 
@@ -197,7 +203,7 @@ describe("a skipped input no longer counts", () => {
     const totals = runTotals(again);
     expect(totals.notMovedUsd).toBeCloseTo(40);
     expect(totals.feesAndPriceUsd).toBeCloseTo(0);
-    expect(shownSteps(again)[1]).toContain("Send 100.00 USDC to");
+    expect(shownSteps(again)[1]).toContain("Send 100.00 USDC ($100.00) to");
   });
 
   test("a transfer: what is sent is 100 and nothing else", async () => {

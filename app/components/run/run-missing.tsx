@@ -1,13 +1,13 @@
 import { Link } from "react-router";
 import { Button } from "~/components/ui/button";
 
-/** A plan isn't saved before it starts, so this is also what a reload during review shows. */
+/** Only the last plan of a tab can be made again after a reload, so an older link ends here. */
 export function RunMissing() {
   return (
     <div className="max-w-prose space-y-5">
       <p className="text-muted-foreground">
-        A plan that wasn't started is only kept until you reload or close the page. Nothing was sent for it. Runs that
-        were started are in{" "}
+        A plan that wasn't started is only kept until you make another one or close the tab. Nothing was sent for it.
+        Runs that were started are in{" "}
         <Link to="/history" className="text-pink-700 underline underline-offset-4 dark:text-pink-400">
           History
         </Link>

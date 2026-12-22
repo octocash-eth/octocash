@@ -2,11 +2,12 @@ import { type Address, type Hex, isAddressEqual, zeroAddress } from "viem";
 import { accountFor, controlledOn, type SmartAccount, stepGasPayer, toAccountsMap, toAccountsRecord } from "./accounts";
 import { blocksOf, openSends } from "./open-sends";
 import { formatPaymentAmount, gatheredAmount, isHeldLess, paymentNeed, paymentStep } from "./payment";
-import { needs, type PickerTarget, toPickerTokens } from "./payment-picker";
+import { needs, type PickerTarget, pickTokens, toPickerTokens } from "./payment-picker";
 import { type HeldNative, planConsolidation } from "./planning";
 import { involvedTokens, priceKey } from "./run-record";
 import { assertOneScope, holdersForScope, holderWord, runScope } from "./run-scope";
 import { bundleKey } from "./step-sends";
+import { getTokenId } from "./tokens";
 import { type ConsolidationState, ERROR_CODES, type StepResult, type TokenAmount, type TransactionStep } from "./types";
 
 /**
@@ -48,6 +49,61 @@ const sameHolding = (t: TokenAmount, step: TransactionStep) =>
   isAddressEqual(t.token, step.outputToken.token) &&
   isAddressEqual(t.walletAddress, step.inputTokens[0].walletAddress);
 
+/** Whether a token may go into a payment: of the money that pays it, where the person controls it, and not the payee's. */
+function mayPay(t: TokenAmount, state: ConsolidationState): boolean {
+  const accounts = toAccountsMap(state.accounts);
+  return (
+    holdersForScope([t.walletAddress], accounts, runScope(state)).length > 0 &&
+    controlledOn(accountFor(accounts, t.walletAddress), t.chainId) &&
+    !(state.payment && isAddressEqual(t.walletAddress, state.payment.recipient))
+  );
+}
+
+/**
+ * What to add to a payment that isn't started yet and that the quotes of now leave `missing` short: the next token the
+ * picker would use, or the next ones when none covers it alone. Only what the payment doesn't use yet, and nothing of
+ * the tokens in `fixed`, whose amount the person chose. Empty when it isn't enough together.
+ */
+export function suggestMore(
+  state: ConsolidationState,
+  missing: bigint,
+  tokens: TokenAmount[],
+  usdOf: (t: TokenAmount) => number | undefined,
+  reserveOf: (chainId: number) => bigint | undefined,
+  fixed: ReadonlySet<string> = new Set(),
+): TokenAmount[] {
+  const { token, chainId, decimals } = state.destinationToken;
+  const unitUsd = usdOf({ ...state.destinationToken, amount: 10n ** BigInt(decimals) });
+  if (missing <= 0n || unitUsd === undefined || !(unitUsd > 0)) return [];
+  const target: PickerTarget = { raw: missing, decimals, price: unitUsd };
+  const scope = runScope(state);
+  const payer = scope.kind === "safe" ? accountFor(toAccountsMap(state.accounts), scope.safe) : undefined;
+  const hasCosigners =
+    payer?.kind === "safe" && Object.values(payer.deployments).some((d) => d.controlled && d.threshold > 1);
+
+  const used = new Map<string, bigint>();
+  for (const source of state.sourceTokens) {
+    const id = getTokenId(source);
+    used.set(id, (used.get(id) ?? 0n) + source.amount);
+  }
+  const spare = new Map<string, TokenAmount>();
+  for (const t of tokens) {
+    const id = getTokenId(t);
+    const amount = t.amount - (used.get(id) ?? 0n);
+    if (amount > 0n && !fixed.has(id) && mayPay(t, state)) spare.set(id, { ...t, amount });
+  }
+  const picker = [...spare].flatMap(([id, t]) =>
+    toPickerTokens([t], { token, chainId, hasCosigners }, usdOf, scope.kind === "safe" ? () => 0n : reserveOf).map(
+      (p) => ({ ...p, id }),
+    ),
+  );
+  // One more token is one more thing to swap, so one that is enough alone comes first.
+  const alone = picker.filter((t) => needs(t, missing, target) <= t.spendable);
+  const { amounts, missing: left } = pickTokens(alone.length > 0 ? alone : picker, target);
+  if (left > 0n) return [];
+  return [...amounts].map(([id, amount]) => ({ ...(spare.get(id) as TokenAmount), amount }));
+}
+
 /**
  * The cheapest single token that covers what the payment lacks, counted as the picker counts it (1% margin on
  * anything that has to be swapped or bridged), or null when none does. `tokens` are fresh balances. What the run
@@ -69,14 +125,11 @@ export function suggestTopUp(
   if (unitUsd === undefined || !(unitUsd > 0)) return null;
   const target: PickerTarget = { raw: missing, decimals, price: unitUsd };
 
-  const accounts = toAccountsMap(state.accounts);
   const scope = runScope(state);
   const gathered = gatheredAmount(step, state.results, state.plan);
   const offered: { original: TokenAmount; spare: TokenAmount }[] = [];
   for (const t of tokens) {
-    if (holdersForScope([t.walletAddress], accounts, scope).length === 0) continue;
-    if (!controlledOn(accountFor(accounts, t.walletAddress), t.chainId)) continue;
-    if (isAddressEqual(t.walletAddress, state.payment.recipient)) continue;
+    if (!mayPay(t, state)) continue;
     // The holding wallet's own balance holds what was gathered: only what is above that is spare.
     const amount = sameHolding(t, step) ? t.amount - gathered : t.amount;
     if (amount > 0n) offered.push({ original: t, spare: { ...t, amount } });

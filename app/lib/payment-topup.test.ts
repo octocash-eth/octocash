@@ -1,4 +1,12 @@
-import type { Account, Address, Chain, Hex, HttpTransport, WalletClient } from "viem";
+import {
+  type Account,
+  type Address,
+  type Chain,
+  type Hex,
+  type HttpTransport,
+  type WalletClient,
+  zeroAddress,
+} from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { consumeGenerator, makeToken, WALLET } from "../../test/test-helpers";
 import type { ConsolidationState, TokenAmount, TransactionStep } from "./types";
@@ -32,11 +40,13 @@ import {
   heldForPayment,
   insertTopUp,
   missingAfterTopUp,
+  suggestMore,
   suggestTopUp,
   withAlreadyPaid,
   withKeptMoney,
 } from "./payment-topup";
 import { prepareSendCalls } from "./send-calls";
+import { getTokenId } from "./tokens";
 
 const ARBITRUM = 42161;
 const OPTIMISM = 10;
@@ -173,6 +183,56 @@ function plannedFromOptimism(amount = 3_240000n): TransactionStep[] {
     },
   ];
 }
+
+describe("suggestMore", () => {
+  /** 300 USDC on Arbitrum and 0.1 WETH pay 500; the quotes leave it short. Nothing is planned or sent. */
+  const review = (over: Partial<ConsolidationState> = {}) =>
+    pausedShort({ status: "planning", plan: [], results: {}, ...over });
+  const usdt = (amount: bigint) => makeToken(USDT_OP, amount, OPTIMISM, { symbol: "USDT" });
+
+  test("what is left of a token that already pays comes first, without what is used", () => {
+    expect(suggestMore(review(), 3_200000n, [usdt(50_000000n), usdc(310_000000n)], usdOf, () => undefined)).toEqual([
+      usdc(3_200000n),
+    ]);
+    // All of it is used already.
+    expect(suggestMore(review(), 3_200000n, [usdt(50_000000n), usdc(300_000000n)], usdOf, () => undefined)).toEqual([
+      usdt(3_232000n), // 3.20 and 1%
+    ]);
+  });
+
+  test("one that is enough alone, or else several in the picker's order, or nothing", () => {
+    const base = makeToken(USDC_BASE, 2_000000n, BASE);
+    expect(suggestMore(review(), 3_200000n, [base, usdt(50_000000n)], usdOf, () => undefined)).toEqual([
+      usdt(3_232000n),
+    ]);
+    const both = suggestMore(review(), 3_200000n, [usdt(3_000000n), base], usdOf, () => undefined);
+    expect(both.map(({ symbol, chainId }) => [symbol, chainId])).toEqual([
+      ["USDC", BASE],
+      ["USDT", OPTIMISM],
+    ]);
+    expect(both[0].amount).toBe(2_000000n);
+    expect(suggestMore(review(), 3_200000n, [base], usdOf, () => undefined)).toEqual([]);
+  });
+
+  test("never a token whose amount the person chose, the recipient's or a Safe's", () => {
+    const accounts = {
+      [SAFE]: { kind: "safe" as const, address: SAFE, ownerAddress: WALLET, deployments: {}, fetchedAt: 0 },
+    };
+    const tokens = [usdc(50_000000n, { walletAddress: SAFE }), usdc(50_000000n, { walletAddress: RECIPIENT })];
+    expect(suggestMore(review({ accounts }), 3_200000n, tokens, usdOf, () => undefined)).toEqual([]);
+    const chosen = usdt(50_000000n);
+    const fixed = new Set([getTokenId(chosen)]);
+    expect(suggestMore(review(), 3_200000n, [chosen], usdOf, () => undefined, fixed)).toEqual([]);
+  });
+
+  test("a native coin only above what its network's fees need", () => {
+    const eth = makeToken(zeroAddress, 10n ** 16n, OPTIMISM, { symbol: "ETH", decimals: 18 });
+    const priced = (t: TokenAmount) => (t.symbol === "ETH" ? (Number(t.amount) / 1e18) * 2000 : usdOf(t));
+    const reserve = (wei: bigint) => suggestMore(review(), 3_200000n, [eth], priced, () => wei);
+    expect(reserve(10n ** 15n)).toHaveLength(1);
+    expect(reserve(9n * 10n ** 15n)).toEqual([]);
+  });
+});
 
 describe("suggestTopUp", () => {
   test("suggests the cheapest single token that covers it, with margin; null if none", () => {

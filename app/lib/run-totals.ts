@@ -1,4 +1,6 @@
 import { formatUnits, zeroAddress } from "viem";
+import { DELORA_PROTOCOL_FEE, OCTOCASH_SWAP_FEE } from "~/data/delora";
+import { SLIPPAGE_LIMIT } from "./delora";
 import { runOutcome, type StepOutcome } from "./run-outcome";
 import { priceKey, WAIT_STEPS } from "./run-record";
 import { runScope } from "./run-scope";
@@ -131,24 +133,71 @@ export interface StepCost {
   share?: number;
 }
 
+/** What a step takes in and what it gives, at market prices. Undefined when that can't be told, or when it only moves. */
+function stepValue(state: ConsolidationState, outcome: StepOutcome): { takes: number; gives: number } | undefined {
+  const { fate, step, areInputsKnown, isOutputKnown } = outcome;
+  if ((fate !== "done" && fate !== "open") || !areInputsKnown || !isOutputKnown) return undefined;
+  if (WAIT_STEPS.has(step.type) || step.type === "transfer" || step.type === "gas-topup") return undefined;
+  const takes = sum(step.inputTokens.map((token) => usdValue(state, token)));
+  const gives = usdValue(state, step.outputToken);
+  return takes === undefined || gives === undefined || takes <= 0 ? undefined : { takes, gives };
+}
+
+/** What a step that is still to come costs, in USD. What isn't known is left out. */
+export interface StepEstimate {
+  /** What it gives less than it takes in, by the quote. Negative when that is more. */
+  feesUsd?: number;
+  /** How much less than quoted a swap can give at most: with less than that it doesn't go through. Not a part of the cost. */
+  slippageUsd?: number;
+  gasUsd?: number;
+}
+
+export function stepEstimate(state: ConsolidationState, outcome: StepOutcome): StepEstimate {
+  const value = stepValue(state, outcome);
+  const isSwap = outcome.step.type === "swap" || outcome.step.type === "route";
+  return {
+    feesUsd: value && value.takes - value.gives,
+    slippageUsd: value && isSwap ? value.gives * SLIPPAGE_LIMIT : undefined,
+    gasUsd: stepFeeUsd(state, outcome.step),
+  };
+}
+
 /** {@link RunTotals.feesAndPriceUsd}, divided over the steps. Less than a cent is left out. Empty when it can't be told. */
 export function stepCosts(state: ConsolidationState): StepCost[] {
   const { feesAndPriceUsd } = runTotals(state);
   if (feesAndPriceUsd === undefined) return [];
   const costs: StepCost[] = [];
   let rest = feesAndPriceUsd;
-  for (const { fate, step, areInputsKnown, isOutputKnown } of runOutcome(state).steps.values()) {
-    if ((fate !== "done" && fate !== "open") || !areInputsKnown || !isOutputKnown) continue;
-    if (WAIT_STEPS.has(step.type) || step.type === "transfer" || step.type === "gas-topup") continue;
-    const takes = sum(step.inputTokens.map((token) => usdValue(state, token)));
-    const gives = usdValue(state, step.outputToken);
-    if (takes === undefined || gives === undefined || takes <= 0) continue;
-    const usd = takes - gives;
+  for (const outcome of runOutcome(state).steps.values()) {
+    const value = stepValue(state, outcome);
+    if (!value) continue;
+    const usd = value.takes - value.gives;
     rest -= usd;
-    if (Math.abs(usd) >= 0.005) costs.push({ step, usd, share: usd / takes });
+    if (Math.abs(usd) >= 0.005) costs.push({ step: outcome.step, usd, share: usd / value.takes });
   }
   if (costs.length === 0) return [];
   return Math.abs(rest) >= 0.005 ? [...costs, { step: null, usd: rest }] : costs;
+}
+
+/** What the cost of a swap is made of, in USD. */
+export interface SwapCostParts {
+  octocashUsd: number;
+  /** Only when the swap goes through Delora. */
+  deloraUsd?: number;
+  /** All the rest compared with market prices: quotes don't say more. Negative when the price is better. */
+  restUsd: number;
+  /** Of what went into the step. */
+  restShare: number;
+}
+
+/** Null for a step that isn't a swap. */
+export function swapCostParts({ step, usd, share }: StepCost): SwapCostParts | null {
+  if (!share || (step?.type !== "swap" && step?.type !== "route")) return null;
+  const takes = usd / share;
+  const octocashUsd = takes * OCTOCASH_SWAP_FEE;
+  const deloraUsd = step.type === "swap" ? takes * DELORA_PROTOCOL_FEE : undefined;
+  const restUsd = usd - octocashUsd - (deloraUsd ?? 0);
+  return { octocashUsd, deloraUsd, restUsd, restShare: restUsd / takes };
 }
 
 // ---------------------------------------------------------------------------
@@ -160,7 +209,8 @@ export type StepWord =
   | string
   /** `exact`: every decimal, as a payment's amount is shown everywhere. */
   | { token: TokenAmount; exact?: true }
-  | { symbol: TokenAmount }
+  /** `hasAmount`: how much it is, is known, for where there is room to show it. */
+  | { symbol: TokenAmount; hasAmount?: true }
   | { address: string }
   | { chainId: number };
 
@@ -214,7 +264,10 @@ export function stepWords(
           where: across(step.route.ending.destinationChainId),
         };
       }
-      return { what: [verb, ...inputs, "to", { symbol: step.outputToken }], where: here };
+      return {
+        what: [verb, ...inputs, "to", { symbol: step.outputToken, ...(isOutputKnown ? { hasAmount: true } : {}) }],
+        where: here,
+      };
     case "bridge":
     case "gnosis-bridge":
       return { what: [verb, inputWord(totalInput(step))], where: across(step.outputToken.chainId) };
@@ -243,17 +296,11 @@ export function stepWords(
     case "gas-topup":
       if (tense === "did" && totalInput(step).amount === 0n)
         return { what: ["Already funded"], where: ["on", ...gasChains] };
-      if (step.gasFunding && tense !== "did")
-        return {
-          what: [tense === "will" ? "Top up gas" : "Topping up gas"],
-          where:
-            step.chainId === step.gasTopUpDestinations?.[0]?.chainId
-              ? here
-              : ["from", { chainId: step.chainId }, "to", ...gasChains],
-        };
       return {
         what: [verb, inputWord(totalInput(step))],
-        where: ["from", { chainId: step.chainId }, "to", ...gasChains],
+        where: step.gasTopUpDestinations?.every(({ chainId }) => chainId === step.chainId)
+          ? here
+          : ["from", { chainId: step.chainId }, "to", ...gasChains],
       };
     case "gas-topup-wait":
       return { what: [verb], where: ["on", ...gasChains] };

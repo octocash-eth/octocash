@@ -2,6 +2,7 @@ import { CircleCheck, Info, Loader2, ShieldCheck, TriangleAlert } from "lucide-r
 import { Link } from "react-router";
 import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Button } from "~/components/ui/button";
+import { WarningBox } from "~/components/ui/warning-box";
 import { lookTitle } from "~/lib/look-words";
 import { type Leftover, runOutcome, undoneOf } from "~/lib/run-outcome";
 import { runScope } from "~/lib/run-scope";
@@ -219,41 +220,33 @@ export function RunResult({ state }: { state: ConsolidationState }) {
       }
     >
       {payment && (
-        <Alert>
-          <TriangleAlert />
-          <AlertTitle className="line-clamp-none">{payment.title}</AlertTitle>
-          <AlertDescription>
-            <p>{payment.text}</p>
-          </AlertDescription>
-        </Alert>
+        <WarningBox title={payment.title}>
+          <p>{payment.text}</p>
+        </WarningBox>
       )}
       {undone && (
-        <Alert>
-          <TriangleAlert />
-          <AlertTitle className="line-clamp-none">The network undid a finished step</AlertTitle>
-          <AlertDescription>
-            <p>
-              {undone.undone === "open"
-                ? "It may still go through, so check your wallet's activity before you send this again."
-                : "Another transaction took its place, so that step moved nothing."}
-            </p>
-          </AlertDescription>
-        </Alert>
+        <WarningBox title="The network undid a finished step">
+          <p>
+            {undone.undone === "open"
+              ? "It may still go through, so check your wallet's activity before you send this again."
+              : "Another transaction took its place, so that step moved nothing."}
+          </p>
+        </WarningBox>
       )}
       {(["stopped", "waiting", "arriving"] as const).map((about) => {
         const texts = notices.filter((notice) => notice.about === about).map(({ text }) => text);
-        return (
-          texts.length > 0 && (
-            <Alert key={about}>
-              {about === "arriving" ? <Info /> : <TriangleAlert />}
-              <AlertTitle>{NOTICES[about]}</AlertTitle>
-              <AlertDescription>
-                {texts.map((text) => (
-                  <p key={text}>{text}</p>
-                ))}
-              </AlertDescription>
-            </Alert>
-          )
+        if (texts.length === 0) return null;
+        const lines = texts.map((text) => <p key={text}>{text}</p>);
+        return about === "arriving" ? (
+          <Alert key={about}>
+            <Info />
+            <AlertTitle>{NOTICES[about]}</AlertTitle>
+            <AlertDescription>{lines}</AlertDescription>
+          </Alert>
+        ) : (
+          <WarningBox key={about} title={NOTICES[about]}>
+            {lines}
+          </WarningBox>
         );
       })}
       {isScreening && (

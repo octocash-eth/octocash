@@ -1,14 +1,16 @@
-import { ChevronLeft, Loader2 } from "lucide-react";
+import { ChevronLeft } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { useAccount } from "wagmi";
+import { ChangeDestination } from "~/components/run/change-destination";
+import { withAmount } from "~/components/run/edit-amount";
 import { homeOf, usedText, useOtherRun } from "~/components/run/run-layout";
 import { RunMissing } from "~/components/run/run-missing";
 import { type PaymentActions, paymentText } from "~/components/run/run-payment";
 import { RunPaused, RunProgress } from "~/components/run/run-progress";
 import { hasAllArrived, RunResult, resultTitle } from "~/components/run/run-result";
 import { RunReview } from "~/components/run/run-review";
-import { GasDepositDetails } from "~/components/run/run-steps";
+import { GasDeposit } from "~/components/run/run-steps";
 import { type OctoScene, RunTitle } from "~/components/run/run-title";
 import { RunSafeBar } from "~/components/run/safe-bar";
 import { SeaMain, SeaPage } from "~/components/site/sea-page";
@@ -21,7 +23,8 @@ import { usePriceMap } from "~/context/token-price-provider";
 import { useConnectedAddresses } from "~/hooks/use-connected-addresses";
 import { useIsHydrated } from "~/hooks/use-is-hydrated";
 import { useLookedUp } from "~/hooks/use-looked-up";
-import { withPaymentRaised } from "~/hooks/use-payment-form";
+import { withMore, withPaymentRaised } from "~/hooks/use-payment-form";
+import { useRestoredDraft } from "~/hooks/use-restored-draft";
 import { useSafeWait } from "~/hooks/use-safe-wait";
 import { toAccountsRecord } from "~/lib/accounts";
 import { snapshotPrices } from "~/lib/run-record";
@@ -78,7 +81,13 @@ export default function RunPage() {
   const [searchParams] = useSearchParams();
   const isHydrated = useIsHydrated();
   const id = isHydrated ? searchParams.get("id") : null;
-  const view = useRun(id);
+  const found = useRun(id);
+  const restored = useRestoredDraft(id, found.phase);
+  // Its wallets have to come back before it can be planned. To the person that is a part of planning.
+  const view = useMemo<RunView>(
+    () => (restored ? { ...found, phase: "planning", request: restored } : found),
+    [found, restored],
+  );
   const isLoading = !isHydrated || view.isChecking;
   const shown = useShownState(view);
   const ended = useMemo(
@@ -98,13 +107,13 @@ export default function RunPage() {
       )}
       <SeaMain>
         {isLoading ? (
-          <p role="status" className="flex items-center justify-center gap-2 py-24 text-sm text-muted-foreground">
-            <Loader2 aria-hidden className="size-5 animate-spin" />
+          // Only for a moment, so there is nothing to see.
+          <p role="status" className="sr-only">
             Loading…
           </p>
         ) : (
           // A new page for every run, so that focus goes to its heading.
-          <Run key={id} id={id ?? ""} view={view} state={state} wait={wait} />
+          <Run key={id} id={id ?? ""} view={view} state={state} wait={wait} isRestoring={restored !== null} />
         )}
       </SeaMain>
     </SeaPage>
@@ -140,16 +149,18 @@ interface RunProps {
   /** As {@link useShownState} gives it. */
   state: ConsolidationState | null;
   wait: SafeWait | null;
+  /** Its plan is asked for again as soon as the wallets are back. */
+  isRestoring: boolean;
 }
 
-function Run({ id, view, state, wait }: RunProps) {
+function Run({ id, view, state, wait, isRestoring }: RunProps) {
   const actions = useRunActions();
   const { start, resume, retry, askAgain, goOnAnyway, skip, replan } = actions;
   const { status: walletStatus } = useAccount();
   const otherRun = useOtherRun(id);
   const formatFiat = useFormatFiat();
   const home = homeOf(state);
-  const { phase } = view;
+  const { phase, request } = view;
   const isPayment = state?.payment !== undefined;
   const [deposits, setDeposits] = useState<TransactionStep[]>([]);
   const pending = useRef<((approved: boolean) => void) | null>(null);
@@ -208,7 +219,7 @@ function Run({ id, view, state, wait }: RunProps) {
       </p>
       <Link
         to={home.to}
-        className="inline-flex items-center gap-1 text-sm font-medium text-pink-700 hover:underline dark:text-pink-400"
+        className="inline-flex items-center gap-1 text-sm font-medium text-pink-700 hover:underline dark:text-pink-300"
       >
         <ChevronLeft aria-hidden className="-ml-1 size-4" />
         {home.name}
@@ -223,12 +234,8 @@ function Run({ id, view, state, wait }: RunProps) {
       >
         <DialogContent className="max-h-[85vh] overflow-y-auto">
           <DialogTitle>Review additional gas</DialogTitle>
-          <DialogDescription>
-            Adding funds to this payment requires new gas deposits. Your previous limits stay the same.
-          </DialogDescription>
-          {deposits.map((step) => (
-            <GasDepositDetails key={step.id} step={step} />
-          ))}
+          <DialogDescription>Adding funds to this payment needs more gas.</DialogDescription>
+          {state && deposits.map((step) => <GasDeposit key={step.id} step={step} state={state} />)}
           <DialogFooter>
             <Button variant="secondary" onClick={() => answer(false)}>
               Cancel
@@ -259,17 +266,29 @@ function Run({ id, view, state, wait }: RunProps) {
           // It resolves when the run ends, and the view follows it.
           onStart={() => void start()}
           onReplan={replan}
+          change={
+            view.request?.kind === "consolidation" &&
+            !view.isStarting &&
+            !isRestoring && <ChangeDestination request={view.request} onChange={actions.openDraft} />
+          }
+          onChangeAmount={
+            request?.kind === "consolidation" && !view.isStarting && !isRestoring
+              ? (tokenId, amount) => actions.openDraft(withAmount(request, tokenId, amount))
+              : undefined
+          }
+          onAddMore={(more, missing) => request && actions.openDraft(withMore(request, more, missing))}
           onRaise={(missing) =>
             actions.updateForm(view.request?.scope ?? runScope(state), (form) => withPaymentRaised(form, missing))
           }
         />,
+        { scene: { state: "ready", text: "Check the steps and fees, then send Octo off." } },
       );
     case "running":
     case "running-elsewhere":
       return titled(
         goingOn,
         <RunProgress state={state} liveProgress={view.liveProgress} isElsewhere={phase === "running-elsewhere"} />,
-        { now: currentPhase(state), scene: { image: "carrying", text: "Octo is carrying your tokens across." } },
+        { now: currentPhase(state), scene: { state: "carrying", text: "Octo is carrying your tokens across." } },
       );
     case "paused":
       return titled(
@@ -292,13 +311,22 @@ function Run({ id, view, state, wait }: RunProps) {
           payment={payment}
           wait={wait}
         />,
-        { now: wait ? waitTitle(wait) : undefined },
+        {
+          now: wait ? waitTitle(wait) : undefined,
+          scene: {
+            state: "stopped",
+            text:
+              wait && !isOver(wait)
+                ? "Octo is waiting for the owners of this Safe."
+                : "Octo is waiting. See below the steps.",
+          },
+        },
       );
     case "done":
       return titled(resultTitle(state), <RunResult state={state} />, {
         scene: hasAllArrived(state)
-          ? { image: "arrived", text: isPayment ? "Your payment arrived." : "All in one place. Nice haul." }
-          : undefined,
+          ? { state: "arrived", text: isPayment ? "Your payment arrived." : "All in one place. Nice haul." }
+          : { state: "stopped", text: "See below the steps." },
       });
   }
 }

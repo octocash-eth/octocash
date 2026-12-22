@@ -141,7 +141,9 @@ test("review, start, a step that fails, skip it, and the result says what arrive
 
   await user.click(await screen.findByRole("button", { name: "Consolidate tokens" }));
   expect(await screen.findByRole("heading", { level: 1, name: "Consolidation paused" })).toBeInTheDocument();
-  expect(screen.getByRole("alert")).toHaveTextContent("The money is in your wallet");
+  await user.click(screen.getByRole("button", { name: "About this step" }));
+  expect(screen.getByRole("dialog", { name: "About this step" })).toHaveTextContent("The money is in your wallet");
+  await user.keyboard("{Escape}");
   expect(sendTransaction).not.toHaveBeenCalled();
 
   await user.click(screen.getByRole("button", { name: "Skip and continue" }));

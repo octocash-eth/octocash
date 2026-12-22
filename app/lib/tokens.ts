@@ -76,7 +76,18 @@ export function formatAdaptiveAmount(value: number, minDecimals = 2): string {
   if (value !== 0 && value < 0.000001) return "<0.000001";
   return value.toLocaleString(undefined, {
     minimumFractionDigits: minDecimals,
-    maximumFractionDigits: value >= 1000 ? 2 : value >= 1 ? 4 : 6,
+    maximumFractionDigits: adaptiveDecimals(value),
+  });
+}
+
+const adaptiveDecimals = (value: number) => (value >= 1000 ? 2 : value >= 1 ? 4 : 6);
+
+/** The same digits as {@link formatAdaptiveAmount} shows, as they are typed in a field: "1240.50". */
+export function toEditableAmount(value: number): string {
+  return value.toLocaleString("en-US", {
+    useGrouping: false,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: adaptiveDecimals(value),
   });
 }
 

@@ -19,11 +19,9 @@ import { useConsolidationRecords } from "./use-consolidation-records";
 
 /**
  * Generic, step-type-agnostic feedback for an executing wait step. `RunSteps`
- * renders this as `{stage} · <timer> · {note}` without knowing the step type.
+ * renders this as `{stage} · {note}` without knowing the step type.
  */
 export interface StepLiveProgress {
-  /** When the wait step entered `executing` (drives the elapsed timer). */
-  startedAt: number;
   /** Primary line, e.g. "Waiting for enough gas on Base…" / "1 of 2 owners have signed". */
   stage: string;
   /** Optional secondary note. */
@@ -170,7 +168,7 @@ export function useConsolidationExecution({
 
   // Step progress fed from executeStep's awaited waits via the ExecuteOptions
   // side-channel (the generator can't yield mid-step). Maps each raw event to a
-  // human-readable `stage` string; `startedAt`/`note` are preserved.
+  // human-readable `stage` string; `note` is preserved.
   const handleStepProgress = useCallback((e: StepProgressEvent) => {
     updateProgress((prev) => {
       // Safe/smart events fan out to every member of the batch group: batched
@@ -180,13 +178,13 @@ export function useConsolidationExecution({
           e.kind === "safe" ? safeStageMessage(e.phase, e.confirmed, e.threshold) : smartStageMessage(e.phase);
         const next = { ...prev };
         for (const stepId of e.stepIds) {
-          const entry = next[stepId] ?? { startedAt: Date.now(), stage: "" };
+          const entry = next[stepId] ?? { stage: "" };
           next[stepId] = { ...entry, stage };
         }
         return next;
       }
 
-      const entry = prev[e.stepId] ?? { startedAt: Date.now(), stage: "" };
+      const entry = prev[e.stepId] ?? { stage: "" };
       let stage: string;
       if (e.kind === "refuel") {
         const byTx = { ...(refuelsRef.current[e.stepId] ?? {}) };
@@ -204,8 +202,8 @@ export function useConsolidationExecution({
     });
   }, []);
 
-  // Seed startedAt + a default stage the moment a wait step starts executing
-  // (so the timer counts the pre-first-poll seconds too); drop a step's entry
+  // Seed a default stage the moment a wait step starts executing
+  // (before its first poll); drop a step's entry
   // once it is no longer executing so the sub-line disappears on
   // success/failure. Step-type-agnostic: covers every member of WAIT_STEPS.
   const syncProgressForState = useCallback((s: ConsolidationState) => {
@@ -221,7 +219,7 @@ export function useConsolidationExecution({
       const next: LiveProgress = { ...prev };
       for (const [id, step] of activeWaits) {
         if (!next[id]) {
-          next[id] = { startedAt: Date.now(), stage: firstStage(step) };
+          next[id] = { stage: firstStage(step) };
           changed = true;
         }
       }
@@ -300,7 +298,7 @@ export function useConsolidationExecution({
         for await (const updatedState of generator) {
           // Update UI immediately
           updateState(updatedState);
-          // Seed/clear the elapsed timer as gas-topup-wait steps start/finish
+          // Seed/clear the line as gas-topup-wait steps start/finish
           syncProgressForState(updatedState);
 
           // Persist to storage

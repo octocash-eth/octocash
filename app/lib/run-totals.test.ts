@@ -5,7 +5,17 @@ import { type Address, zeroAddress } from "viem";
 import { describe, expect, test } from "vitest";
 import { moneyPlace, runOutcome } from "./run-outcome";
 import { priceKey } from "./run-record";
-import { costLabel, runTotals, type StepWord, stepCosts, stepWords, tokenText, usdValue } from "./run-totals";
+import {
+  costLabel,
+  runTotals,
+  type StepWord,
+  stepCosts,
+  stepEstimate,
+  stepWords,
+  swapCostParts,
+  tokenText,
+  usdValue,
+} from "./run-totals";
 import { approvedHashSignature } from "./safe";
 import { chainNameOf } from "./step-progress";
 import {
@@ -927,6 +937,20 @@ describe("what each step costs", () => {
   const run = (over: Partial<ConsolidationState> = {}) =>
     makeState({ sourceTokens: [weth(1)], destinationToken: usdc(BASE, 0), plan, prices: ALL_PRICES, ...over });
 
+  test("a swap: the fees that are known, and the rest; Delora's only when it goes through Delora", () => {
+    const [swap, bridge] = stepCosts(run());
+    const parts = swapCostParts(swap);
+    expect(parts?.octocashUsd).toBeCloseTo(2);
+    expect(parts?.deloraUsd).toBeCloseTo(3);
+    expect(parts?.restUsd).toBeCloseTo(15);
+    expect(parts?.restShare).toBeCloseTo(0.0075);
+    expect(swapCostParts(bridge)).toBeNull();
+
+    const own = swapCostParts({ ...swap, step: { ...plan[0], type: "route" } });
+    expect(own?.deloraUsd).toBeUndefined();
+    expect(own?.restUsd).toBeCloseTo(18);
+  });
+
   test("adds up to the fees and price changes, without the steps that cost nothing", () => {
     expect(costs(run())).toEqual([
       ["swap", 20, 0.01],
@@ -950,5 +974,36 @@ describe("what each step costs", () => {
     ]);
     expect(costs(run({ prices: withoutArb }))).toEqual([]);
     expect(costs(run({ prices: {} }))).toEqual([]);
+  });
+});
+
+describe("stepEstimate", () => {
+  const estimate = (state: ConsolidationState) => {
+    const [outcome] = runOutcome(state).steps.values();
+    return stepEstimate(state, outcome);
+  };
+
+  test("a swap: its fees by the quote, what it can lose at most, and its gas", () => {
+    const state = simple();
+    state.plan[0].estimatedGas = gas(10n ** 14n);
+    const { feesUsd, slippageUsd, gasUsd } = estimate(state);
+    expect(feesUsd).toBeCloseTo(1.5);
+    expect(slippageUsd).toBeCloseTo(0.4925);
+    expect(gasUsd).toBeCloseTo(0.2);
+  });
+
+  test("a bridge has no slippage, and without prices nothing is known", () => {
+    const bridge = step("s1", {
+      type: "bridge",
+      chainId: ARB,
+      inputTokens: [usdc(ARB, 100)],
+      outputToken: usdc(BASE, 99.99),
+    });
+    const bridged = estimate(
+      simple({ sourceTokens: [usdc(ARB, 100)], destinationToken: usdc(BASE, 0), plan: [bridge] }),
+    );
+    expect(bridged.feesUsd).toBeCloseTo(0.01);
+    expect(bridged.slippageUsd).toBeUndefined();
+    expect(estimate(simple({ prices: undefined }))).toEqual({});
   });
 });

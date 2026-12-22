@@ -1,18 +1,18 @@
-import { TriangleAlert } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";
 import { Link } from "react-router";
 import { formatUnits, type Hex, isAddressEqual, zeroAddress } from "viem";
-import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Button } from "~/components/ui/button";
+import { WarningBox } from "~/components/ui/warning-box";
 import { supportedChains } from "~/data/supported-chains";
 import { formatPaymentAmount } from "~/hooks/use-payment-form";
-import { useTopUpSuggestion } from "~/hooks/use-top-up-suggestion";
+import { useMoreForPayment, useTopUpSuggestion } from "~/hooks/use-top-up-suggestion";
 import { lookTitle } from "~/lib/look-words";
 import { formatExactAmount, gatheredAmount, paymentNeed, paymentStep } from "~/lib/payment";
 import { missingText, paymentMayBeOut, withKeptMoney } from "~/lib/payment-topup";
 import { runOutcome } from "~/lib/run-outcome";
+import type { DashboardForm } from "~/lib/run-record";
 import { holderWord, runScope } from "~/lib/run-scope";
-import { formatAdaptiveAmount, getChainName } from "~/lib/tokens";
+import { formatAdaptiveAmount, getChainName, getTokenId } from "~/lib/tokens";
 import {
   type ConsolidationState,
   ERROR_CODES,
@@ -30,37 +30,69 @@ export function paymentText(state: ConsolidationState): string {
   return `${formatExactAmount(state.payment?.amount ?? 0n, decimals)} ${symbol}`;
 }
 
-const warningClass =
-  "rounded-xl border-yellow-600 bg-yellow-50 px-5 py-4 text-violet-500 dark:border-yellow-700 dark:bg-yellow-500/10 dark:text-foreground max-md:px-4 [&_[data-slot=alert-description]]:text-inherit [&_[data-slot=alert-title]]:line-clamp-none [&_[data-slot=alert-title]]:text-base [&_[data-slot=alert-title]]:font-semibold [&>svg]:translate-y-1 [&>svg]:text-yellow-900 dark:[&>svg]:text-yellow-500";
 const buttonClass = "h-11 px-6 max-sm:h-12";
 const rowClass = "mt-2 flex flex-wrap gap-3 max-sm:flex-col max-sm:pr-[3px]";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Review
 
-/** The quotes of now give less than the payment: by how much, and back to the dashboard to add it. */
+/** "3.24 USDT from OP Mainnet", rounded up. */
+function sourceText(source: TokenAmount, usdOf: (token: TokenAmount) => number | undefined): string {
+  const unit = usdOf({ ...source, amount: 10n ** BigInt(source.decimals) });
+  return `${formatPaymentAmount(source.amount, source.decimals, unit, "up")} ${source.symbol} from ${getChainName(source.chainId)}`;
+}
+
+/** The quotes of now give less than the payment: by how much, and what to add for it. */
 export function PlannedTooLittle({
   state,
   missing,
+  form,
+  onAdd,
   onRaise,
 }: {
   state: ConsolidationState;
   missing: bigint;
-  onRaise: (missing: bigint) => void;
+  /** What the person chose on the dashboard. */
+  form: DashboardForm | undefined;
+  /** Plans again with these as well. */
+  onAdd: (more: TokenAmount[]) => void;
+  onRaise: () => void;
 }) {
+  const { more, isLoading, usdOf } = useMoreForPayment(state, missing, form);
+  const isSafe = runScope(state).kind === "safe";
   return (
-    <Alert className={warningClass}>
-      <TriangleAlert />
-      <AlertTitle>{`You need ${missingText(state, missing)} more`}</AlertTitle>
-      <AlertDescription>
-        <p>With the quotes of now, the tokens you picked give less than this payment needs. Nothing has been sent.</p>
-        <Button asChild className={cn(buttonClass, "mt-2")}>
-          <Link to="/dashboard" onClick={() => onRaise(missing)}>
-            Go back and add it
-          </Link>
-        </Button>
-      </AlertDescription>
-    </Alert>
+    <WarningBox
+      title={`You need ${missingText(state, missing)} more`}
+      actions={
+        <div className="flex flex-wrap gap-3 max-sm:w-full max-sm:flex-col max-sm:pr-[3px]">
+          {more.length > 0 && (
+            <Button onClick={() => onAdd(more)} className={buttonClass}>
+              {more.length === 1 ? `Add ${sourceText(more[0], usdOf)}` : `Add these ${more.length} tokens`}
+            </Button>
+          )}
+          <Button asChild variant="outline" className={buttonClass}>
+            <Link to={homeOf(state).to} onClick={onRaise}>
+              {more.length > 0 ? "Choose another" : "Choose tokens"}
+            </Link>
+          </Button>
+        </div>
+      }
+    >
+      <p>At current prices, your tokens give a bit less than this payment needs.</p>
+      {isLoading ? (
+        <p role="status">Looking for a token to add…</p>
+      ) : more.length === 0 ? (
+        <p>{isSafe ? "This Safe's" : "Your"} other tokens don't cover it.</p>
+      ) : (
+        more.length > 1 && (
+          <ul className="list-disc pl-5">
+            {more.map((token) => (
+              <li key={getTokenId(token)}>{sourceText(token, usdOf)}</li>
+            ))}
+          </ul>
+        )
+      )}
+    </WarningBox>
   );
 }
 
@@ -175,8 +207,6 @@ export function ShortChoices({ state, actions, isDisabled, isStarting, ...obstac
   const canKeep = withKeptMoney(state) !== null;
   const isSafe = runScope(state).kind === "safe";
   const source = suggestion && { ...suggestion.token, amount: suggestion.amount };
-  const unit = source ? usdOf({ ...source, amount: 10n ** BigInt(source.decimals) }) : undefined;
-  const sourceText = source && `${formatPaymentAmount(source.amount, source.decimals, unit, "up")} ${source.symbol}`;
 
   return (
     <div className="mt-2 w-full space-y-3">
@@ -200,7 +230,7 @@ export function ShortChoices({ state, actions, isDisabled, isStarting, ...obstac
             disabled={isDisabled || obstacles.missingSigners.length > 0}
             className={buttonClass}
           >
-            {isStarting ? "Starting…" : `Add ${sourceText} from ${getChainName(source.chainId)}`}
+            {isStarting ? "Starting…" : `Add ${sourceText(source, usdOf)}`}
           </Button>
         )}
         {canKeep && (

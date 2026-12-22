@@ -6,7 +6,8 @@ import { useWalletTokens } from "~/hooks/use-wallet-tokens";
 import { toAccountsMap } from "~/lib/accounts";
 import { paymentStep } from "~/lib/payment";
 import { feeReserve } from "~/lib/payment-picker";
-import { suggestTopUp } from "~/lib/payment-topup";
+import { suggestMore, suggestTopUp } from "~/lib/payment-topup";
+import type { DashboardForm } from "~/lib/run-record";
 import { runScope } from "~/lib/run-scope";
 import type { ConsolidationState, TokenAmount } from "~/lib/types";
 
@@ -21,10 +22,10 @@ export interface TopUpSuggestion {
 }
 
 /**
- * What to offer a payment that paused because too little arrived. From the balances of now (a run that changed
- * something makes the ones read before it old) and native coin only above what the network's fees of now need.
+ * What a payment could still use. From the balances of now (a run that changed something makes the ones read before it
+ * old) and with what the network's fees of now need of a native coin.
  */
-export function useTopUpSuggestion(state: ConsolidationState): TopUpSuggestion {
+function useSpareMoney(state: ConsolidationState, payToken: Omit<TokenAmount, "amount"> | undefined) {
   const connected = useConnectedAddresses();
   const accounts = React.useMemo(() => toAccountsMap(state.accounts), [state.accounts]);
   // A Safe's payment only gets money from that Safe.
@@ -35,22 +36,21 @@ export function useTopUpSuggestion(state: ConsolidationState): TopUpSuggestion {
   const { tokens, usdOf, isTotalReady, isRefreshing } = useWalletTokens({ addresses, accounts });
 
   // The payment's token needs a price to compare the others with.
-  const pay = paymentStep(state);
-  const target = React.useMemo(() => (pay ? [pay.outputToken] : []), [pay]);
+  const target = React.useMemo(() => (payToken ? [payToken] : []), [payToken]);
   useRegisterPrices(target);
 
   // "No price" is only said once its lookup has finished. The price context knows only "no price, and a request is
   // running", which is false just before the first request: so the lookup counts as asked once registered (the
   // effect after it), and as answered once no request is left after that.
   const { isPending } = usePriceMap();
-  const targetKey = pay ? `${pay.outputToken.chainId}:${pay.outputToken.token.toLowerCase()}` : "";
+  const targetKey = payToken ? `${payToken.chainId}:${payToken.token.toLowerCase()}` : "";
   const [lookup, setLookup] = React.useState<{ key: string; status: "asked" | "answered" } | null>(null);
   const lookupStatus = lookup?.key === targetKey ? lookup.status : undefined;
   React.useEffect(() => {
-    if (!pay || lookupStatus === "answered") return;
+    if (!payToken || lookupStatus === "answered") return;
     if (!lookupStatus) setLookup({ key: targetKey, status: "asked" });
-    else if (!isPending(pay.outputToken)) setLookup({ key: targetKey, status: "answered" });
-  }, [pay, targetKey, lookupStatus, isPending]);
+    else if (!isPending(payToken)) setLookup({ key: targetKey, status: "answered" });
+  }, [payToken, targetKey, lookupStatus, isPending]);
 
   const nativeChains = [
     ...new Set(tokens.filter((t) => t.token === zeroAddress && t.amount > 0n).map((t) => t.chainId)),
@@ -72,15 +72,34 @@ export function useTopUpSuggestion(state: ConsolidationState): TopUpSuggestion {
   }, [chainsKey]);
 
   const isTargetPriced =
-    pay !== undefined && usdOf({ ...pay.outputToken, amount: 10n ** BigInt(pay.outputToken.decimals) }) !== undefined;
+    payToken !== undefined && usdOf({ ...payToken, amount: 10n ** BigInt(payToken.decimals) }) !== undefined;
   const isLoading =
     !isTotalReady ||
     isRefreshing ||
     nativeChains.some((chainId) => !reserves.has(chainId)) ||
     (!isTargetPriced && lookupStatus !== "answered");
+  const reserveOf = React.useCallback((chainId: number) => reserves.get(chainId) ?? undefined, [reserves]);
+  return { tokens, usdOf, reserveOf, isLoading, isTargetPriced };
+}
+
+/** What to offer a payment that paused because too little arrived. */
+export function useTopUpSuggestion(state: ConsolidationState): TopUpSuggestion {
+  const { tokens, usdOf, reserveOf, isLoading, isTargetPriced } = useSpareMoney(state, paymentStep(state)?.outputToken);
   const suggestion = React.useMemo(
-    () => (isLoading ? null : suggestTopUp(state, tokens, usdOf, (chainId) => reserves.get(chainId) ?? undefined)),
-    [isLoading, state, tokens, usdOf, reserves],
+    () => (isLoading ? null : suggestTopUp(state, tokens, usdOf, reserveOf)),
+    [isLoading, state, tokens, usdOf, reserveOf],
   );
   return { suggestion, isLoading, isTargetPriced, usdOf };
+}
+
+/** What to add to a payment under review that is `missing` short. `form`: what the person chose for it. */
+export function useMoreForPayment(state: ConsolidationState, missing: bigint, form: DashboardForm | undefined) {
+  const { tokens, usdOf, reserveOf, isLoading } = useSpareMoney(state, state.destinationToken);
+  // The amounts that the person entered stay as they are.
+  const amounts = form?.amounts;
+  const more = React.useMemo(
+    () => (isLoading ? [] : suggestMore(state, missing, tokens, usdOf, reserveOf, new Set(Object.keys(amounts ?? {})))),
+    [isLoading, state, missing, tokens, usdOf, reserveOf, amounts],
+  );
+  return { more, isLoading, usdOf };
 }

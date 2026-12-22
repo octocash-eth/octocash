@@ -102,7 +102,7 @@ export function checkAmount(value: string, token: TokenAmount): string | null {
   return null;
 }
 
-function isSafe(accounts: AccountsMap | undefined, address: string | undefined): boolean {
+export function isSafe(accounts: AccountsMap | undefined, address: string | undefined): boolean {
   return !!address && isAddress(address) && accountFor(accounts, getAddress(address)).kind === "safe";
 }
 
@@ -112,6 +112,38 @@ function usdcOn(chainId: number | undefined, isRailgun: boolean): DestinationSel
   if (!address) return undefined;
   if (isRailgun && !getRailgunTokenOptions(chainId).some((option) => option.address === address)) return undefined;
   return { address, decimals: 6, symbol: "USDC" };
+}
+
+/** What the person chose, with a token: a new chain gets USDC there, and a 0zk address only takes what Railgun shields. */
+export function completeDestination(chosen: DestinationSelection): DestinationSelection {
+  const isRailgun = isRailgunAddress(chosen.walletAddress);
+  if (chosen.chainId === undefined) return chosen;
+  if (chosen.tokenInfo && !(isRailgun && !shields(chosen.chainId, chosen.tokenInfo))) return chosen;
+  return { ...chosen, tokenInfo: usdcOn(chosen.chainId, isRailgun) };
+}
+
+/** The destination as planning takes it; null while a part is missing. */
+export function destinationTokenOf(destination: DestinationSelection): DestinationToken | null {
+  const { walletAddress: wallet = "", chainId, tokenInfo } = destination;
+  const isRailgun = isRailgunAddress(wallet);
+  if (!chainId || !tokenInfo || (!isRailgun && !isAddress(wallet))) return null;
+  return {
+    token: getAddress(tokenInfo.address),
+    chainId,
+    // For Railgun the public holder is found while planning (a connected wallet in between shields); zeroAddress
+    // stands in for it.
+    walletAddress: isRailgun ? zeroAddress : getAddress(wallet as Address),
+    symbol: tokenInfo.symbol,
+    decimals: tokenInfo.decimals,
+    ...(isRailgun ? { railgunAddress: wallet } : {}),
+  };
+}
+
+/** The money of a Safe only goes to chains where the person controls it. Undefined for the money of wallets. */
+export function safeChainIds(safe: Address | undefined, accounts: AccountsMap | undefined): number[] | undefined {
+  if (!safe) return undefined;
+  const account = accountFor(accounts, safe);
+  return account.kind === "safe" ? controlledChainIds(account) : [];
 }
 
 /**
@@ -190,11 +222,7 @@ export function useConsolidationForm({
     return (isToSafe && didFail(walletAddress)) || didFail(safe);
   };
 
-  const allowedChainIds = React.useMemo(() => {
-    const account = safe && accountFor(accounts, safe);
-    if (!account) return undefined;
-    return account.kind === "safe" ? controlledChainIds(account) : [];
-  }, [safe, accounts]);
+  const allowedChainIds = React.useMemo(() => safeChainIds(safe, accounts), [safe, accounts]);
 
   const chainIds = destinationChainIds(walletAddress, accounts, allowedChainIds);
   // Not stored with the destination: it passes when the Safe is checked again.
@@ -262,10 +290,10 @@ export function useConsolidationForm({
 
   const isBlocked = uncheckedNote !== null || uncheckedToken !== undefined;
   const request = React.useMemo<RunRequest | null>(() => {
-    const { walletAddress: wallet = "", chainId, tokenInfo } = destination;
+    const { walletAddress: wallet = "" } = destination;
     const isRailgun = isRailgunAddress(wallet);
-    if (hasAmountError || sources.length === 0 || !chainId || !tokenInfo) return null;
-    if (!isRailgun && !isAddress(wallet)) return null;
+    const destinationToken = destinationTokenOf(destination);
+    if (hasAmountError || sources.length === 0 || !destinationToken) return null;
     if (isRailgun && !betaAccepted) return null;
     if (isSafeLoading || isBlocked) return null;
     if (!isRailgun && isChosenSafe(form, enabledSafes, wallet) && !isSafe(accounts, wallet)) return null;
@@ -279,16 +307,6 @@ export function useConsolidationForm({
       decimals: token.decimals,
       name: token.name,
     }));
-    const destinationToken: DestinationToken = {
-      token: getAddress(tokenInfo.address),
-      chainId,
-      // For Railgun the public holder is found while planning (a connected wallet in between shields); zeroAddress
-      // stands in for it.
-      walletAddress: isRailgun ? zeroAddress : getAddress(wallet as Address),
-      symbol: tokenInfo.symbol,
-      decimals: tokenInfo.decimals,
-      ...(isRailgun ? { railgunAddress: wallet } : {}),
-    };
     return {
       id: `consolidation-${Date.now()}`,
       kind: "consolidation",
@@ -319,15 +337,8 @@ export function useConsolidationForm({
     (next: DestinationSelection | ((current: DestinationSelection) => DestinationSelection)) =>
       updateForm((f) => {
         const current = f.isDestinationShown ? f.destination : latestDestination.current;
-        let chosen = typeof next === "function" ? next(current) : next;
+        const chosen = completeDestination(typeof next === "function" ? next(current) : next);
         const isRailgun = isRailgunAddress(chosen.walletAddress);
-        // A new chain gets USDC there; a 0zk address only takes the tokens Railgun shields.
-        if (
-          chosen.chainId !== undefined &&
-          (!chosen.tokenInfo || (isRailgun && !shields(chosen.chainId, chosen.tokenInfo)))
-        ) {
-          chosen = { ...chosen, tokenInfo: usdcOn(chosen.chainId, isRailgun) };
-        }
         return {
           ...f,
           destination: chosen,
@@ -426,7 +437,12 @@ function useStable(destination: DestinationSelection): DestinationSelection {
   return last.current;
 }
 
-function destinationReason(destination: DestinationSelection, betaAccepted: boolean, note: string | null): string {
+/** What is still missing, in the order the person would fix it. */
+export function destinationReason(
+  destination: DestinationSelection,
+  betaAccepted: boolean,
+  note: string | null,
+): string {
   const { walletAddress, chainId, tokenInfo } = destination;
   const isRailgun = isRailgunAddress(walletAddress);
   if (!isRailgun && !isAddress(walletAddress ?? "")) return note ?? "Choose where to send it.";

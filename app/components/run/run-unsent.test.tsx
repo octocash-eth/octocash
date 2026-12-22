@@ -217,7 +217,14 @@ function showPaused(state: ConsolidationState): string {
       />
     </MemoryRouter>,
   );
-  return screen.getByRole("alert").textContent ?? "";
+  const text = screen.getByRole("alert").textContent ?? "";
+  // With what is behind the (i).
+  const more = screen.queryByRole("button", { name: "About this step" });
+  if (!more) return text;
+  fireEvent.click(more);
+  const said = screen.getByRole("dialog", { name: "About this step" }).textContent;
+  fireEvent.click(more);
+  return `${text} ${said}`;
 }
 function showResult(state: ConsolidationState): string {
   cleanup();
@@ -290,7 +297,7 @@ describe("A: the approval is confirmed and the swap is rejected", () => {
     expect(paused.plan[0]).toMatchObject({ error: { code: "USER_REJECTED" }, attempt: { nonce: 5 } });
     expectInWallet(paused);
     // That would be the approval.
-    expect(within(step()).queryByRole("link")).not.toBeInTheDocument();
+    expect(within(step()).queryByRole("link", { name: /View tx/ })).not.toBeInTheDocument();
   });
 
   test("skipped: not moved, and the totals are exact", async () => {

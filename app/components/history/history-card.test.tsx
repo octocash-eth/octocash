@@ -259,8 +259,9 @@ describe("open card", () => {
     expect(section("You used").getAllByRole("listitem")).toHaveLength(4);
     expect(section("You received").getByText("3,899.50")).toBeInTheDocument();
     const totals = section("Totals");
-    expect(totals.getByText("Fees and price changes")).toBeInTheDocument();
-    expect(totals.getByText("Network fees").nextSibling).toHaveTextContent(/^~/);
+    expect(totals.getByText("Total cost")).toBeInTheDocument();
+    expect(totals.getByText("Network fees")).toBeInTheDocument();
+    expect(totals.getByRole("button", { name: "Fees and price changes" })).toHaveAttribute("aria-expanded", "false");
     expect(section("Steps").getAllByRole("link", { name: /View tx/ })).toHaveLength(6);
     expect(screen.getByRole("article")).toHaveTextContent("ID: consolidation-1");
     expect(screen.getByRole("article")).toHaveTextContent("6 steps");
@@ -285,11 +286,13 @@ describe("open card", () => {
     expect(section("You kept").getByText("6.75")).toBeInTheDocument();
   });
 
-  test("the recipient's address is short, with a tap for the full one", async () => {
-    const { user } = await showOpen(payment());
+  test("the recipient's address is short, as a link to the explorer", async () => {
+    await showOpen(payment());
     expect(screen.queryByText(RECIPIENT)).not.toBeInTheDocument();
-    await user.click(section("They received").getByRole("button", { name: /full address/ }));
-    expect(screen.getByText(RECIPIENT)).toBeInTheDocument();
+    expect(section("They received").getByRole("link")).toHaveAttribute(
+      "href",
+      expect.stringMatching(new RegExp(`^https://.+/address/${RECIPIENT}$`)),
+    );
   });
 
   test("a payment without a mark isn't called external", async () => {

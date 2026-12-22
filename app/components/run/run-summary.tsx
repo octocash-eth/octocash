@@ -1,28 +1,29 @@
 import { ChevronDown } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
 import { formatUnits } from "viem";
+import { AddressLink } from "~/components/address/address-link";
 import { InfoTip } from "~/components/ui/info-tip";
 import { Skeleton } from "~/components/ui/skeleton";
 import { useFormatFiat } from "~/context/currency-provider";
 import { formatExactAmount } from "~/lib/payment";
 import { runOutcome } from "~/lib/run-outcome";
 import { runScope } from "~/lib/run-scope";
-import { costLabel, keptTitle, receiverTitle, runTotals, stepCosts, usedTitle } from "~/lib/run-totals";
+import {
+  costLabel,
+  keptTitle,
+  receiverTitle,
+  runTotals,
+  stepCosts,
+  stepEstimate,
+  swapCostParts,
+  usedTitle,
+} from "~/lib/run-totals";
 import { formatAdaptiveAmount } from "~/lib/tokens";
 import type { ConsolidationState } from "~/lib/types";
-import { cn, formatAddress } from "~/lib/utils";
+import { cn } from "~/lib/utils";
+import type { AmountEditing } from "./edit-amount";
 import { AmountSection, PaidCard, ReceivedCard, UsedSection } from "./run-amounts";
-
-/** A fee of less than a cent isn't free. */
-export function feeText(usd: number, formatFiat: (usd: number) => string): string {
-  return usd > 0 && usd < 0.005 ? `<${formatFiat(0.01)}` : formatFiat(usd);
-}
-
-/** Less money is "-$6.67", more is "+$6.67". */
-function changeText(usd: number, formatFiat: (usd: number) => string): string {
-  if (Math.abs(usd) < 0.005) return formatFiat(0);
-  return `${usd > 0 ? "+" : ""}${formatFiat(usd)}`;
-}
+import { changeText, costText, feeText, SwapCostInfo } from "./run-cost";
 
 /** "5,269.75 USDC", or how much of that is certain. A payment's amount is exact, to the last decimal. */
 export function receivedText(state: ConsolidationState, tense: "will" | "did"): string {
@@ -46,16 +47,14 @@ function staysLine(
   state: ConsolidationState,
   payment: ReturnType<typeof runOutcome>["payment"],
   tense: "will" | "did",
-): [string, string][] {
+): Line[] {
   if (!payment?.stays || (payment.fate !== "done" && payment.fate !== "open")) return [];
   const { decimals, symbol } = state.destinationToken;
   const approximately = tense === "will" || payment.isEstimate ? "~" : "";
   const amount = formatAdaptiveAmount(Number(formatUnits(payment.stays, decimals)));
-  const label =
-    runScope(state).kind === "safe"
-      ? keptTitle(state, tense)
-      : `${tense === "will" ? "Stays" : "Stayed"} in ${formatAddress(state.destinationToken.walletAddress)}`;
-  return [[label, `${approximately}${amount} ${symbol}`]];
+  const value = `${approximately}${amount} ${symbol}`;
+  if (runScope(state).kind === "safe") return [[keptTitle(state, tense), value]];
+  return [[tense === "will" ? "Stays in" : "Stayed in", value, undefined, { wallet: state.destinationToken }]];
 }
 
 interface RunSummaryProps {
@@ -65,6 +64,10 @@ interface RunSummaryProps {
   isPlanning?: boolean;
   /** Nothing has been sent yet, so the recipient of a payment can still be checked. */
   isReview?: boolean;
+  /** To change what arrives and where, next to it. */
+  change?: ReactNode;
+  /** To change how much of each token is used. */
+  editing?: AmountEditing;
   /** What is going on, above the amounts. */
   heading?: ReactNode;
   /** The buttons and what belongs to them. */
@@ -72,25 +75,39 @@ interface RunSummaryProps {
 }
 
 /** What goes in, what it costs and what comes out, as one sum, with the heading and buttons of the run. */
-export function RunSummary({ state, tense, isPlanning = false, isReview = false, heading, children }: RunSummaryProps) {
+export function RunSummary({
+  state,
+  tense,
+  isPlanning = false,
+  isReview = false,
+  change,
+  editing,
+  heading,
+  children,
+}: RunSummaryProps) {
   const lines = useTotalLines(state, tense);
+  const formatFiat = useFormatFiat();
   const received = isPlanning ? null : runOutcome(state).received;
+  const receivedUsd = isPlanning ? undefined : runTotals(state).receivedUsd;
   return (
     <div className="rounded-xl border border-border bg-card px-5 py-4 text-card-foreground max-md:px-4">
       <section aria-label="Summary">
         {heading}
         <div data-flat className="space-y-3 *:not-first:border-t *:not-first:border-border/60 *:not-first:pt-3">
-          <UsedSection state={state} tense={tense} isPlanning={isPlanning} isShortened />
+          <UsedSection state={state} tense={tense} isPlanning={isPlanning} isShortened editing={editing} />
           {!isPlanning && lines.length > 0 && (
             <dl className="text-sm tabular-nums">
-              <TotalLines lines={lines} isOpen={isReview} />
+              <TotalLines lines={lines} />
             </dl>
           )}
           <AmountSection
             title={receiverTitle(state, tense)}
             value={
-              // The amount of a payment is known from the start.
-              !isPlanning ? (
+              // Like what is used, in the person's currency: the row says how many tokens. But of a payment the tokens
+              // are what is exact, and their amount is known from the start.
+              !state.payment && receivedUsd ? (
+                `${tense === "will" ? "~" : ""}${formatFiat(receivedUsd)}`
+              ) : !isPlanning ? (
                 receivedText(state, tense)
               ) : state.payment ? (
                 `${formatExactAmount(state.payment.amount, state.destinationToken.decimals)} ${state.destinationToken.symbol}`
@@ -102,7 +119,7 @@ export function RunSummary({ state, tense, isPlanning = false, isReview = false,
             {state.payment ? (
               <PaidCard state={state} received={received} isReview={isReview} isAmountAbove />
             ) : (
-              <ReceivedCard state={state} tense={tense} received={received} isAmountAbove />
+              <ReceivedCard state={state} tense={tense} received={received} isAmountAbove action={change} />
             )}
           </AmountSection>
         </div>
@@ -119,20 +136,42 @@ interface RunTotalsListProps {
   receiver?: string;
 }
 
-type Line = [label: string, value: string, parts?: Line[]];
+interface LineLook {
+  isTotal?: boolean;
+  /** Of the total above it. */
+  isPart?: boolean;
+  /** Behind an (i). */
+  info?: ReactNode;
+  /** Named after the label. */
+  wallet?: { walletAddress: string; chainId: number };
+}
+
+type Line = [label: string, value: ReactNode, parts?: Line[], look?: LineLook];
 
 /** What is between what goes in and what comes out. A line whose price isn't known is left out. */
 function useTotalLines(state: ConsolidationState, tense: "will" | "did"): Line[] {
   const formatFiat = useFormatFiat();
-  const parts = stepCosts(state).map(({ step, usd, share }): Line => {
+  const parts = stepCosts(state).map((cost): Line => {
+    const { step, usd, share } = cost;
     const percent = share !== undefined && share >= 0.0005 ? ` ·\u00a0${(share * 100).toFixed(1)}%` : "";
-    return [step ? `${costLabel(step)}${percent}` : "Other", changeText(-usd, formatFiat)];
+    return [
+      step ? `${costLabel(step)}${percent}` : "Other",
+      costText(usd, formatFiat),
+      undefined,
+      // An old run may have been swapped by others, for another fee.
+      { info: tense === "will" && swapCostParts(cost) && <SwapCostInfo cost={cost} /> },
+    ];
   });
   const { notMovedUsd, feesAndPriceUsd, networkFeesUsd } = runTotals(state);
   const outcome = runOutcome(state);
   const leftovers = outcome.leftovers.filter(({ kind }) => kind !== "unsure" && kind !== "short");
-  const networkFee = !networkFeesUsd ? undefined : feeText(networkFeesUsd, formatFiat);
-  const lines: [label: string, value: string | false | undefined, parts?: Line[]][] = [
+  const hasTotal = feesAndPriceUsd !== undefined && !!networkFeesUsd;
+  // The steps say what each can lose; one that is done can't anymore.
+  const slippages = [...outcome.steps.values()]
+    .filter(({ step }) => step.status === "pending")
+    .flatMap((one) => stepEstimate(state, one).slippageUsd ?? []);
+  const slippageUsd = slippages.length > 0 ? slippages.reduce((total, usd) => total + usd, 0) : undefined;
+  const lines: Line[] = [
     // A bridge or an earlier step did move it, when it isn't where it was.
     [
       leftovers.every(({ kind }) => kind === "kept")
@@ -149,43 +188,83 @@ function useTotalLines(state: ConsolidationState, tense: "will" | "did"): Line[]
             : "Not arrived",
       notMovedUsd !== undefined && notMovedUsd >= 0.005 && changeText(-notMovedUsd, formatFiat),
     ],
-    ["Fees and price changes", feesAndPriceUsd !== undefined && changeText(-feesAndPriceUsd, formatFiat), parts],
+    // Only with both parts, or it would say too little.
+    [
+      "Total cost",
+      hasTotal && costText(feesAndPriceUsd + networkFeesUsd, formatFiat, "~"),
+      undefined,
+      { isTotal: true },
+    ],
+    [
+      "Fees and price changes",
+      feesAndPriceUsd !== undefined && costText(feesAndPriceUsd, formatFiat),
+      parts,
+      {
+        isPart: hasTotal,
+        info: (
+          <>
+            The difference with market prices.
+            {slippageUsd !== undefined && ` Up to ${feeText(slippageUsd, formatFiat)} more if prices move.`}
+          </>
+        ),
+      },
+    ],
     // Always an estimate: what the wallet really paid isn't saved.
-    ["Network fees", networkFee && (networkFee.startsWith("<") ? networkFee : `~${networkFee}`)],
+    ["Network fees", !!networkFeesUsd && costText(networkFeesUsd, formatFiat, "~"), undefined, { isPart: hasTotal }],
     ...staysLine(state, outcome.payment, tense),
   ];
   return lines.filter((line): line is Line => !!line[1]);
 }
 
-function TotalLines({ lines, isOpen = false }: { lines: Line[]; isOpen?: boolean }) {
-  return lines.map(([label, value, parts]) =>
+function TotalLines({ lines }: { lines: Line[] }) {
+  return lines.map(([label, value, parts, look = {}]) =>
     parts?.length ? (
-      <DividedLine key={label} label={label} value={value} parts={parts} startsOpen={isOpen} />
+      <DividedLine key={label} label={label} value={value} parts={parts} look={look} />
     ) : (
-      <div key={label} className="flex justify-between gap-4 py-[3px] text-muted-foreground">
-        <dt>{label}</dt>
+      <div
+        key={label}
+        className={cn(
+          "flex justify-between gap-4 py-[3px]",
+          look.isTotal ? "font-medium" : "text-muted-foreground",
+          look.isPart && PART_LINE,
+        )}
+      >
+        <dt>
+          {label}
+          {look.wallet && (
+            <>
+              {" "}
+              <AddressLink
+                address={look.wallet.walletAddress}
+                chainId={look.wallet.chainId}
+                avatarClassName="size-3.5"
+              />
+            </>
+          )}
+        </dt>
         <dd className="text-right">{value}</dd>
       </div>
     ),
   );
 }
 
-/** A line that opens into where the money goes. */
-function DividedLine({
-  label,
-  value,
-  parts,
-  startsOpen,
-}: {
+const PART_LINE = "pl-3";
+
+interface DividedLineProps {
   label: string;
-  value: string;
+  value: ReactNode;
   parts: Line[];
-  startsOpen: boolean;
-}) {
-  const [isOpen, setIsOpen] = useState(startsOpen);
+  look: LineLook;
+}
+
+/** A line that opens into where the money goes. */
+function DividedLine({ label, value, parts, look }: DividedLineProps) {
+  const [isOpen, setIsOpen] = useState(false);
   const id = useId();
   return (
-    <div className="flex flex-wrap justify-between gap-x-4 py-[3px] text-muted-foreground">
+    <div
+      className={cn("flex flex-wrap justify-between gap-x-4 py-[3px] text-muted-foreground", look.isPart && PART_LINE)}
+    >
       <dt className="relative flex items-center gap-1.5 hover:text-foreground">
         <button
           type="button"
@@ -197,18 +276,35 @@ function DividedLine({
         >
           {label}
         </button>
-        <InfoTip about="fees and price changes" className="z-10">
-          Compared with market prices. It includes what exchanges, bridges and Octocash charge, and the lower price that
-          a large swap gets.
-        </InfoTip>
+        {look.info && (
+          <InfoTip about={label.toLowerCase()} className="z-10">
+            {look.info}
+          </InfoTip>
+        )}
         <ChevronDown aria-hidden className={cn("pointer-events-none size-3.5 shrink-0", isOpen && "rotate-180")} />
       </dt>
       <dd className="text-right">{value}</dd>
       {isOpen && (
         <dd id={id} className="mt-1 mb-1.5 w-full space-y-1 border-l-2 border-border pl-3 text-[13px] leading-[18px]">
-          {parts.map(([part, amount], index) => (
+          {parts.map(([part, amount, , look], index) => (
             <p key={index} className="flex justify-between gap-4">
-              <span>{part}</span> <span className="shrink-0">{amount}</span>
+              <span>
+                {look?.info ? (
+                  <>
+                    {part.slice(0, part.lastIndexOf(" ") + 1)}
+                    {/* The (i) never goes to the next line alone. */}
+                    <span className="whitespace-nowrap">
+                      {part.slice(part.lastIndexOf(" ") + 1)}
+                      <InfoTip about={`the cost of: ${part}`} className="ml-1.5 align-[-2px]">
+                        {look.info}
+                      </InfoTip>
+                    </span>
+                  </>
+                ) : (
+                  part
+                )}
+              </span>{" "}
+              <span className="shrink-0">{amount}</span>
             </p>
           ))}
         </dd>

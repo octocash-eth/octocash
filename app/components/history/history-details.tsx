@@ -67,7 +67,7 @@ function ConsolidationAmounts({ entry }: { entry: HistoryEntry }) {
   return (
     <Columns used={<UsedSection state={state} tense={tense} heading="h3" />}>
       <AmountSection title={receiverTitle(state, tense)} heading="h3">
-        <ReceivedCard state={state} tense={tense} received={runOutcome(state).received} fullAddress="on-tap" />
+        <ReceivedCard state={state} tense={tense} received={runOutcome(state).received} fullAddress="short" />
       </AmountSection>
       <Totals entry={entry} tense={tense} receiver={receiverTitle(state, tense)} />
     </Columns>

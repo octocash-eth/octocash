@@ -5,7 +5,7 @@ import { describe, expect, test } from "vitest";
 import { hasAllArrived } from "./run-result";
 import { type OctoScene, RunTitle } from "./run-title";
 
-const CARRYING: OctoScene = { image: "carrying", text: "Octo is carrying your tokens across." };
+const CARRYING: OctoScene = { state: "carrying", text: "Octo is carrying your tokens across." };
 
 test("the heading keeps the focus when the banner comes and goes", () => {
   const ref = createRef<HTMLHeadingElement>();
@@ -19,6 +19,17 @@ test("the heading keeps the focus when the banner comes and goes", () => {
   rerender(<RunTitle ref={ref} title="Consolidation paused" />);
   expect(screen.getByRole("heading", { level: 1, name: "Consolidation paused" })).toHaveFocus();
   expect(screen.queryByText(CARRYING.text)).not.toBeInTheDocument();
+});
+
+test("the coin only turns while something is going on", () => {
+  const ref = createRef<HTMLHeadingElement>();
+  const { container, rerender } = render(<RunTitle ref={ref} title="Run" scene={CARRYING} />);
+  const file = () => container.querySelector("img")?.getAttribute("src");
+  expect(file()).toBe("/decorations/octo-portal.svg#turning");
+  for (const state of ["ready", "stopped", "arrived"] as const) {
+    rerender(<RunTitle ref={ref} title="Run" scene={{ state, text: "" }} />);
+    expect(file()).toBe("/decorations/octo-portal.svg");
+  }
 });
 
 describe("all arrived, which Octo celebrates", () => {

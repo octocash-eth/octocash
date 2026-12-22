@@ -1,7 +1,9 @@
 import { ChevronDown, Loader2 } from "lucide-react";
-import { type ReactNode, useId, useState } from "react";
-import { formatUnits } from "viem";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { formatUnits, isAddress } from "viem";
+import { useEnsName } from "wagmi";
 import { AddressDisplayAvatar, AddressDisplayRoot, AddressDisplayText } from "~/components/address";
+import { AddressLink, addressUrl } from "~/components/address/address-link";
 import { ChainIcon } from "~/components/chain/chain-icon";
 import { TokenDisplayAmount, TokenDisplayIcon, TokenDisplayRoot, TokenDisplaySymbol } from "~/components/token";
 import { InfoTip } from "~/components/ui/info-tip";
@@ -17,6 +19,7 @@ import { keptTitle, runTotals, tokenText, usdValue, usedTitle } from "~/lib/run-
 import { formatAdaptiveAmount, getChainName, getTokenId } from "~/lib/tokens";
 import type { ConsolidationState, TokenAmount } from "~/lib/types";
 import { cn } from "~/lib/utils";
+import { type AmountEditing, EditAmount, EditAmountButton } from "./edit-amount";
 
 interface UsedSectionProps extends Pick<AmountSectionProps, "heading"> {
   /** With prices: the saved ones, or for a draft the ones of now. */
@@ -27,6 +30,8 @@ interface UsedSectionProps extends Pick<AmountSectionProps, "heading"> {
   isPlanning?: boolean;
   /** Shows the first few of many, and those with something to say. */
   isShortened?: boolean;
+  /** To change how much of each token is used. */
+  editing?: AmountEditing;
 }
 
 /** One more than this isn't worth hiding. */
@@ -110,7 +115,14 @@ const EXTERNAL: Chip = { text: "External" };
 const lowerFirst = (text: string) => text[0].toLowerCase() + text.slice(1);
 
 /** Each selected token, and what became of it. */
-export function UsedSection({ state, tense, isPlanning = false, heading, isShortened = false }: UsedSectionProps) {
+export function UsedSection({
+  state,
+  tense,
+  isPlanning = false,
+  heading,
+  isShortened = false,
+  editing,
+}: UsedSectionProps) {
   const formatFiat = useFormatFiat();
   const [isOpen, setIsOpen] = useState(false);
   const { usedUsd } = runTotals(state);
@@ -121,7 +133,9 @@ export function UsedSection({ state, tense, isPlanning = false, heading, isShort
     const remarks = remarksOf(source);
     return remarks !== undefined && (remarks.isChecking || remarks.chips.length > 0);
   };
-  const short = sources.filter((source, index) => index < SHORT_LIST || isRemarkable(source));
+  const short = sources.filter(
+    (source, index) => index < SHORT_LIST || isRemarkable(source) || getTokenId(source.token) === editing?.tokenId,
+  );
   const canShorten = isShortened && sources.length > short.length + 1;
   return (
     <AmountSection
@@ -146,16 +160,61 @@ export function UsedSection({ state, tense, isPlanning = false, heading, isShort
         const used = { ...token, amount: isPlanning ? token.amount : token.amount - forFees - forFeesElsewhere };
         const value = usdValue(state, used);
         return (
-          <AmountCard
+          <UsedCard
             key={getTokenId(token)}
             token={token}
             amount={<TokenDisplayAmount amount={used.amount} />}
             value={value !== undefined && formatFiat(value)}
+            usdPrice={usdValue(state, { ...token, amount: 10n ** BigInt(token.decimals) })}
+            shown={used.amount}
+            editing={editing}
             {...remarksOf(source)}
           />
         );
       })}
     </AmountSection>
+  );
+}
+
+/** A selected token, with a pencil while its amount can still be changed. */
+function UsedCard({
+  editing,
+  usdPrice,
+  shown,
+  ...card
+}: AmountCardProps & { editing?: AmountEditing; usdPrice?: number; shown: bigint }) {
+  const pencil = useRef<HTMLButtonElement>(null);
+  const [wasClosed, setWasClosed] = useState(false);
+  const { token } = card;
+  const id = getTokenId(token);
+  const isEditing = editing?.tokenId === id;
+  // The field had the focus, and it is gone.
+  useEffect(() => {
+    if (!wasClosed) return;
+    pencil.current?.focus({ preventScroll: true });
+    setWasClosed(false);
+  }, [wasClosed]);
+  if (!editing) return <AmountCard {...card} />;
+  return (
+    <AmountCard
+      {...card}
+      edit={<EditAmountButton ref={pencil} token={token} onClick={() => editing.setTokenId(id)} />}
+      editor={
+        isEditing && (
+          <EditAmount
+            token={token}
+            usdPrice={usdPrice}
+            shown={shown}
+            onStatus={editing.onStatus}
+            onSave={(amount) => editing.onSave(id, amount)}
+            onClose={(isByKey) => {
+              editing.setTokenId(null);
+              setWasClosed(isByKey);
+            }}
+          />
+        )
+      }
+    />
   );
 }
 
@@ -171,7 +230,7 @@ export function PaidCard({
   received: Received | null;
   /** Nothing has been sent yet, so the recipient can still be checked. */
   isReview?: boolean;
-  /** The heading already says how much. */
+  /** The heading says how much too, or why there is no amount: then the row has none. */
   isAmountAbove?: boolean;
   /** Without it: every recipient that isn't known to be the person's own. */
   isExternal?: boolean;
@@ -189,7 +248,7 @@ export function PaidCard({
     <AmountCard
       token={{ ...destinationToken, amount, walletAddress: payment.recipient }}
       amount={
-        isAmountAbove ? null : !received ? (
+        isAmountAbove && received && amount === 0n ? null : !received ? (
           <span>{formatExactAmount(payment.amount, destinationToken.decimals)}</span>
         ) : received.certainty !== "exact" ? (
           <span>Not confirmed:</span>
@@ -201,8 +260,10 @@ export function PaidCard({
       }
       value={value !== undefined && formatFiat(value)}
       chips={(isExternal ?? !isOwn) ? [EXTERNAL] : []}
-      // Whoever sends money away has to be able to check every character. Once it started, that is one tap away.
-      fullAddress={isReview ? "shown" : "on-tap"}
+      // Whoever sends money away has to be able to check every character, or the name. After that the
+      // short one will do.
+      fullAddress={isReview ? "shown" : "short"}
+      typedName={payment.recipientName}
     />
   );
 }
@@ -246,8 +307,10 @@ interface ReceivedCardProps {
   received: Received | null;
   /** How to show an address that isn't the person's own. */
   fullAddress?: AmountCardProps["fullAddress"];
-  /** The heading already says how much. */
+  /** The heading says how much too, or why there is no amount: then the row has none. */
   isAmountAbove?: boolean;
+  /** In place of the value. */
+  action?: ReactNode;
 }
 
 export function ReceivedCard({
@@ -256,6 +319,7 @@ export function ReceivedCard({
   received,
   fullAddress = "shown",
   isAmountAbove = false,
+  action,
 }: ReceivedCardProps) {
   const formatFiat = useFormatFiat();
   const { destinationToken } = state;
@@ -273,7 +337,7 @@ export function ReceivedCard({
         walletAddress: (destinationToken.railgunAddress as `0x${string}`) ?? destinationToken.walletAddress,
       }}
       amount={
-        isAmountAbove ? null : !received ? (
+        isAmountAbove && !isAtLeast && !(isExact && received.amount > 0n) ? null : !received ? (
           <Skeleton className="h-4 w-20" />
         ) : isExact || isAtLeast ? (
           <span>
@@ -285,7 +349,8 @@ export function ReceivedCard({
           <span>{received.certainty === "less-than-planned" ? "Less than planned:" : "Not confirmed:"}</span>
         )
       }
-      value={value !== undefined && `${approximately}${formatFiat(value)}`}
+      // With the amount above, the value is there too.
+      value={action || (!isAmountAbove && value !== undefined && `${approximately}${formatFiat(value)}`)}
       chips={isExternal ? [EXTERNAL] : []}
       // Whoever sends money away has to be able to check every character.
       fullAddress={isExternal || destinationToken.railgunAddress !== undefined ? fullAddress : undefined}
@@ -321,14 +386,42 @@ interface AmountCardProps extends Partial<Remarks> {
   token: TokenAmount;
   amount: ReactNode;
   value: ReactNode;
-  /** The whole address below the chain, always or after a tap. Without it only the short one shows. */
-  fullAddress?: "shown" | "on-tap";
+  /**
+   * For somebody else's address: the whole one below the chain, or the short one. One with an ENS name shows only that
+   * name. A private 0zk address has no page on the explorer: its short one opens the whole one with a tap.
+   */
+  fullAddress?: "shown" | "short";
+  /** The ENS name that the person typed for the address. */
+  typedName?: string;
+  /** A button right after the amount. */
+  edit?: ReactNode;
+  /** In place of the amount, its symbol and that button. */
+  editor?: ReactNode;
 }
 
-export function AmountCard({ token, amount, value, chips, isChecking, feeNotes, fullAddress }: AmountCardProps) {
+export function AmountCard({
+  token,
+  amount,
+  value,
+  chips,
+  isChecking,
+  feeNotes,
+  fullAddress: asked,
+  typedName,
+  edit,
+  editor,
+}: AmountCardProps) {
   const [isOpen, setIsOpen] = useState(false);
   const fullAddressId = useId();
-  const showFullAddress = fullAddress === "shown" || (fullAddress === "on-tap" && isOpen);
+  const { data: ownName } = useEnsName({
+    address: token.walletAddress,
+    chainId: 1,
+    query: { enabled: asked === "shown" && !typedName && isAddress(token.walletAddress, { strict: false }) },
+  });
+  const name = typedName || ownName;
+  const fullAddress = asked === "shown" && name ? "short" : asked;
+  const isLink = addressUrl(token.walletAddress, token.chainId) !== undefined;
+  const showFullAddress = fullAddress === "shown" || (fullAddress === "short" && !isLink && isOpen);
   const chainName = getChainName(token.chainId);
   return (
     <li className="rounded-lg border border-border bg-card px-3.5 py-3 text-card-foreground in-data-flat:rounded-none in-data-flat:border-0 in-data-flat:bg-transparent in-data-flat:px-0 in-data-flat:py-2">
@@ -347,8 +440,13 @@ export function AmountCard({ token, amount, value, chips, isChecking, feeNotes, 
         <div className="min-w-0 flex-1">
           {/* A long name gives way, not the amount. */}
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            <div className="flex min-w-0 items-center gap-1 text-sm leading-5 font-semibold *:first:max-w-full *:first:shrink-0">
-              {amount} <TokenDisplaySymbol />
+            <div className="relative flex min-w-0 items-center gap-1 text-sm leading-5 font-semibold *:first:max-w-full *:first:shrink-0">
+              {editor || (
+                <>
+                  {amount} <TokenDisplaySymbol />
+                  {edit}
+                </>
+              )}
               {feeNotes && feeNotes.length > 0 && (
                 <InfoTip about={`network fees in ${token.symbol}`} className="ml-0.5">
                   {feeNotes.map((note) => (
@@ -372,36 +470,56 @@ export function AmountCard({ token, amount, value, chips, isChecking, feeNotes, 
           </div>
           <div className="flex flex-wrap items-center gap-x-1.5 text-[13px] leading-[18px] text-muted-foreground">
             <span>{chainName}</span> {fullAddress !== "shown" && <span aria-hidden>·</span>}{" "}
-            {fullAddress !== "shown" && (
-              <AddressDisplayRoot address={token.walletAddress} className="gap-1.5">
-                <AddressDisplayAvatar className="size-3.5" />
-                {fullAddress === "on-tap" ? (
-                  <button
-                    type="button"
-                    aria-expanded={isOpen}
-                    aria-controls={isOpen ? fullAddressId : undefined}
-                    onClick={() => setIsOpen(!isOpen)}
-                    // A finger needs more room than the line has.
-                    className="relative flex min-w-0 cursor-pointer items-center gap-0.5 rounded-sm outline-none after:absolute after:-inset-x-2 after:-inset-y-3 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                  >
+            {fullAddress !== "shown" && isLink ? (
+              <AddressLink
+                address={token.walletAddress}
+                chainId={token.chainId}
+                name={name ?? undefined}
+                avatarClassName="size-3.5"
+                // A finger needs more room than the line has.
+                className="relative after:absolute after:-inset-x-2 after:-inset-y-3"
+              />
+            ) : (
+              fullAddress !== "shown" && (
+                <AddressDisplayRoot address={token.walletAddress} className="gap-1.5">
+                  <AddressDisplayAvatar className="size-3.5" />
+                  {fullAddress === "short" ? (
+                    <button
+                      type="button"
+                      aria-expanded={isOpen}
+                      aria-controls={isOpen ? fullAddressId : undefined}
+                      onClick={() => setIsOpen(!isOpen)}
+                      className="relative flex min-w-0 cursor-pointer items-center gap-0.5 rounded-sm outline-none after:absolute after:-inset-x-2 after:-inset-y-3 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <AddressDisplayText />
+                      <span className="sr-only">, full address</span>
+                      <ChevronDown aria-hidden className={cn("size-3.5 shrink-0", isOpen && "rotate-180")} />
+                    </button>
+                  ) : (
                     <AddressDisplayText />
-                    <span className="sr-only">, full address</span>
-                    <ChevronDown aria-hidden className={cn("size-3.5 shrink-0", isOpen && "rotate-180")} />
-                  </button>
-                ) : (
-                  <AddressDisplayText />
-                )}
-              </AddressDisplayRoot>
+                  )}
+                </AddressDisplayRoot>
+              )
             )}
           </div>
-          {showFullAddress && (
-            <AddressDisplayRoot address={token.walletAddress} className="mt-1 items-start gap-1.5">
-              {/* After a tap the icon is already next to the short one. */}
-              {fullAddress === "shown" && <AddressDisplayAvatar className="mt-0.5 size-3.5 shrink-0" />}
-              <span id={fullAddressId} className="min-w-0 font-mono text-xs break-all text-foreground">
-                {token.walletAddress}
-              </span>
-            </AddressDisplayRoot>
+          {fullAddress === "shown" && isLink ? (
+            <AddressLink
+              address={token.walletAddress}
+              chainId={token.chainId}
+              isFull
+              avatarClassName="size-3.5"
+              className="mt-1"
+            />
+          ) : (
+            showFullAddress && (
+              <AddressDisplayRoot address={token.walletAddress} className="mt-1 items-start gap-1.5">
+                {/* After a tap the icon is already next to the short one. */}
+                {fullAddress === "shown" && <AddressDisplayAvatar className="mt-0.5 size-3.5 shrink-0" />}
+                <span id={fullAddressId} className="min-w-0 font-mono text-xs break-all text-foreground">
+                  {token.walletAddress}
+                </span>
+              </AddressDisplayRoot>
+            )
           )}
         </div>
         {value && <div className="shrink-0 text-sm tabular-nums">{value}</div>}

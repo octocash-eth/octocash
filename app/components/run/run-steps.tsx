@@ -1,19 +1,10 @@
-import {
-  Check,
-  Circle,
-  CirclePause,
-  Clock,
-  ExternalLink,
-  Forward,
-  Loader2,
-  PencilLine,
-  TriangleAlert,
-  X,
-} from "lucide-react";
-import { type ComponentType, Fragment, type ReactNode, useEffect, useState } from "react";
+import { Check, CirclePause, Clock, ExternalLink, Forward, Loader2, PencilLine, TriangleAlert, X } from "lucide-react";
+import { type ComponentType, Fragment, type ReactNode } from "react";
+import { AddressLink } from "~/components/address/address-link";
 import { ChainIcon } from "~/components/chain/chain-icon";
 import { TokenIcon } from "~/components/token";
 import { InfoTip } from "~/components/ui/info-tip";
+import { SolidArrow } from "~/components/ui/solid-arrow";
 import { useFormatFiat } from "~/context/currency-provider";
 import { safeAppQueueUrl } from "~/data/safe-contracts";
 import { supportedChains } from "~/data/supported-chains";
@@ -21,13 +12,14 @@ import type { LiveProgress, StepLiveProgress } from "~/hooks/use-consolidation-e
 import { lookLabel, lookLine } from "~/lib/look-words";
 import { formatExactAmount } from "~/lib/payment";
 import { runOutcome, type StepOutcome } from "~/lib/run-outcome";
-import { type StepTense, type StepWord, stepFeeUsd, stepWords } from "~/lib/run-totals";
+import { type StepEstimate, type StepTense, type StepWord, stepEstimate, stepWords, usdValue } from "~/lib/run-totals";
 import { sharesSignature } from "~/lib/safe-rounds";
 import { isOver, type SafeWait, waitLabel } from "~/lib/safe-wait";
+import { shortAmount } from "~/lib/short-amount";
 import { formatAdaptiveAmount, formatTokenAmount, getChainName, getTokenIconUrl } from "~/lib/tokens";
 import type { ConsolidationState, StepStatus, TokenAmount, TransactionStep } from "~/lib/types";
-import { cn, formatAddress } from "~/lib/utils";
-import { feeText } from "./run-summary";
+import { cn } from "~/lib/utils";
+import { costText, feeText, RunCost } from "./run-cost";
 
 const STATUS: Record<
   Exclude<StepStatus, "pending">,
@@ -74,7 +66,7 @@ interface RunStepsProps {
   isInCard?: boolean;
 }
 
-/** The steps of a plan: numbered before the start, and with their status after it. */
+/** The steps of a plan: numbered, and from the moment that something happens to one with its status instead. */
 export function RunSteps({ state, liveProgress, isStopped = false, wait = null, isInCard = false }: RunStepsProps) {
   const Heading = isInCard ? "h3" : "h2";
   const { steps } = runOutcome(state);
@@ -107,7 +99,8 @@ export function RunSteps({ state, liveProgress, isStopped = false, wait = null, 
               key={outcome.step.id}
               state={state}
               outcome={outcome}
-              number={hasStarted ? undefined : index + 1}
+              number={index + 1}
+              hasStarted={hasStarted}
               progress={liveProgress?.[outcome.step.id]}
               isStopped={isStopped}
               wait={wait}
@@ -124,7 +117,9 @@ export function RunSteps({ state, liveProgress, isStopped = false, wait = null, 
 interface StepRowProps {
   state: ConsolidationState;
   outcome: StepOutcome;
-  number?: number;
+  number: number;
+  /** The run, not this step. */
+  hasStarted: boolean;
   progress?: StepLiveProgress;
   isStopped: boolean;
   wait: SafeWait | null;
@@ -141,7 +136,7 @@ function signatureMark(state: ConsolidationState, index: number): string | null 
   return `Signed together with the ${above === "swap" || above === "transfer" ? above : "step"} above`;
 }
 
-function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrapsLink }: StepRowProps) {
+function StepRow({ state, outcome, number, hasStarted, progress, isStopped, wait, mark, wrapsLink }: StepRowProps) {
   const { step, fate, mayBeSent, look, hash, undone } = outcome;
   // Skipped, and the chain shows that it went through.
   const isDoneAfterAll = fate === "done" && step.status !== "success";
@@ -179,35 +174,38 @@ function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrap
       )}
     >
       <span className="flex size-5 shrink-0 items-center justify-center">
-        {number !== undefined ? (
-          <span
-            aria-hidden
-            className="flex size-5 items-center justify-center rounded-full bg-violet-50 text-xs font-semibold text-violet-500 dark:bg-violet-400 dark:text-white"
-          >
-            {number}
-          </span>
-        ) : status ? (
+        {status ? (
           <>
             <status.Icon className={cn("size-4", status.className)} />
             <span className="sr-only">{status.label}: </span>
           </>
         ) : (
           <>
-            <Circle className="size-3.5 text-muted-foreground" />
-            <span className="sr-only">Not started: </span>
+            <span
+              aria-hidden
+              className="flex size-5 items-center justify-center rounded-full bg-violet-50 text-xs font-semibold text-violet-500 dark:bg-muted dark:text-white"
+            >
+              {number}
+            </span>
+            {hasStarted && <span className="sr-only">Not started: </span>}
           </>
         )}
       </span>
 
       <div className={cn("min-w-0 flex-1 leading-5", isLinkBelow && "max-md:basis-[calc(100%-2rem)]")}>
         <span>
-          <Words words={what} />
+          <Words words={what} state={state} chainId={step.chainId} />
         </span>{" "}
         {/* Goes to the next line as a whole, if it doesn't fit. */}
         <span className="ml-1.5 inline-flex max-w-full flex-wrap items-center gap-x-1 align-bottom text-muted-foreground max-sm:ml-0">
-          <Words words={where} isPlace />
-        </span>
-        {step.gasFunding && !isDone && step.status !== "skipped" && <GasDepositDetails step={step} />}
+          <Words words={where} state={state} chainId={step.chainId} />
+        </span>{" "}
+        <StepWallets step={step} state={state} />
+        {step.gasFunding && !isDone && step.status !== "skipped" && (
+          <InfoTip about="this gas top-up" className="ml-1.5 align-[-2px]">
+            <GasDepositDetails step={step} />
+          </InfoTip>
+        )}
         {mayBeSent && step.status === "skipped" && look !== "checking" && (
           <p className="text-[13px] text-muted-foreground">Skipped. {lookLine(look)}</p>
         )}
@@ -240,7 +238,7 @@ function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrap
         )}
       >
         <StepAside
-          fee={step.status === "pending" ? stepFeeUsd(state, step) : undefined}
+          estimate={step.status === "pending" ? stepEstimate(state, outcome) : undefined}
           status={step.status}
           txUrl={txUrl}
         />
@@ -249,8 +247,7 @@ function StepRow({ state, outcome, number, progress, isStopped, wait, mark, wrap
   );
 }
 
-function StepAside({ fee, status, txUrl }: { fee?: number; status: StepStatus; txUrl?: string }) {
-  const formatFiat = useFormatFiat();
+function StepAside({ estimate, status, txUrl }: { estimate?: StepEstimate; status: StepStatus; txUrl?: string }) {
   if (txUrl) {
     return (
       <a href={txUrl} target="_blank" rel="noopener noreferrer" className={linkClass}>
@@ -268,27 +265,105 @@ function StepAside({ fee, status, txUrl }: { fee?: number; status: StepStatus; t
       </span>
     );
   }
-  return fee ? (
-    <span className="text-muted-foreground">
-      <span className="sr-only">Network fee: </span>
-      {feeText(fee, formatFiat)}
-    </span>
-  ) : null;
+  return (
+    estimate && (
+      <span className="text-xs leading-5">
+        <RunCost estimate={estimate} about="the cost of this step" />
+      </span>
+    )
+  );
 }
 
-function Words({ words, isPlace = false }: { words: StepWord[]; isPlace?: boolean }) {
+function Words({ words, ...props }: { words: StepWord[] } & Omit<WordProps, "word">) {
   return words.map((word, index) => (
     <Fragment key={index}>
       {index > 0 && " "}
-      <Word word={word} isFirstOfPlace={isPlace && index === 0} />
+      {word === "to" ? <Arrow /> : typeof word === "string" ? word : <Word word={word} {...props} />}
     </Fragment>
   ));
 }
 
-function Word({ word, isFirstOfPlace }: { word: StepWord; isFirstOfPlace: boolean }) {
-  // "on" and "from" are clear from the icon that follows.
-  if (typeof word === "string") return isFirstOfPlace ? <span className="sr-only">{word}</span> : word;
-  if ("address" in word) return <span title={word.address}>{formatAddress(word.address)}</span>;
+/** From → to. */
+function Arrow() {
+  return (
+    <span className="inline-flex text-muted-foreground">
+      <SolidArrow className="size-2.5" />
+      <span className="sr-only">to</span>
+    </span>
+  );
+}
+
+/** Of which wallets the money is, and to which it goes when that is another one: "(0x1234..7890 → 0xabcd..ef01)". */
+function StepWallets({ step, state }: { step: TransactionStep; state: ConsolidationState }) {
+  const unique = (addresses: string[]) => [...new Map(addresses.map((a) => [a.toLowerCase(), a])).values()];
+  const from = unique(step.inputTokens.map(({ walletAddress }) => walletAddress));
+  const output = step.outputToken.walletAddress;
+  let wallets: { from: string[]; to: string[] };
+  switch (step.type) {
+    case "swap":
+    case "route":
+    case "bridge":
+    case "gnosis-bridge":
+      wallets = { from, to: [output] };
+      break;
+    case "claim":
+    case "gnosis-claim":
+      wallets = { from: [output], to: [] };
+      break;
+    // Who gets it is in the sentence.
+    case "transfer":
+    case "shield":
+      wallets = { from, to: [] };
+      break;
+    case "gas-topup":
+      wallets = { from, to: unique((step.gasTopUpDestinations ?? []).map(({ address }) => address)) };
+      break;
+    default:
+      return null;
+  }
+  const to = wallets.to.filter((address) => !wallets.from.some((own) => own.toLowerCase() === address.toLowerCase()));
+  if (wallets.from.length === 0) return null;
+  // Who gets gas gets it on the network of that deposit.
+  const chainOf = (address: string) =>
+    step.gasTopUpDestinations?.find((to) => to.address.toLowerCase() === address.toLowerCase())?.chainId ??
+    step.outputToken.chainId;
+  const list = (addresses: string[], chainIdOf: (address: string) => number) =>
+    addresses.map((address, index) => (
+      <Fragment key={address}>
+        {index > 0 && ", "}
+        <Word word={{ address }} state={state} chainId={chainIdOf(address)} />
+      </Fragment>
+    ));
+  return (
+    <span className="inline-block max-w-full text-xs leading-5 text-muted-foreground">
+      ({list(wallets.from, () => step.chainId)}
+      {to.length > 0 && (
+        <>
+          {" "}
+          <Arrow /> {list(to, chainOf)}
+        </>
+      )}
+      )
+    </span>
+  );
+}
+
+interface WordProps {
+  word: Exclude<StepWord, string>;
+  state: ConsolidationState;
+  /** The network that an address is about, for its link. */
+  chainId: number;
+}
+
+function Word({ word, state, chainId }: WordProps) {
+  const formatFiat = useFormatFiat();
+  if ("address" in word) {
+    const { payment } = state;
+    const isRecipient = payment?.recipient.toLowerCase() === word.address.toLowerCase();
+    return (
+      <AddressLink address={word.address} chainId={chainId} name={isRecipient ? payment?.recipientName : undefined} />
+    );
+  }
   if ("chainId" in word) {
     const name = getChainName(word.chainId);
     return (
@@ -298,12 +373,14 @@ function Word({ word, isFirstOfPlace }: { word: StepWord; isFirstOfPlace: boolea
     );
   }
   const token = "token" in word ? word.token : word.symbol;
+  const hasAmount = "token" in word || word.hasAmount === true;
   const amount =
-    "token" in word &&
-    (word.exact
+    hasAmount &&
+    ("token" in word && word.exact
       ? formatExactAmount(token.amount, token.decimals)
       : formatAdaptiveAmount(Number(formatTokenAmount(token))));
-  return (
+  const usd = hasAmount ? usdValue(state, token) : undefined;
+  const text = (
     <IconText icon={<InlineTokenIcon token={token} />}>
       {amount && <span>{amount}</span>}{" "}
       {/* Anyone can name a token, so a long name is cut. With "hidden" it would drop below the line. */}
@@ -311,6 +388,13 @@ function Word({ word, isFirstOfPlace }: { word: StepWord; isFirstOfPlace: boolea
         {token.symbol}
       </span>
     </IconText>
+  );
+  if (usd === undefined) return text;
+  return (
+    <>
+      {text}{" "}
+      <span className="whitespace-nowrap text-xs text-muted-foreground tabular-nums">({feeText(usd, formatFiat)})</span>
+    </>
   );
 }
 
@@ -337,20 +421,11 @@ function IconText({ icon, children }: { icon: ReactNode; children: ReactNode }) 
   );
 }
 
-/** What the step is waiting for, and how long already. */
+/** What the step is waiting for. */
 function StageLine({ progress }: { progress: StepLiveProgress }) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  const seconds = Math.max(0, Math.floor((now - progress.startedAt) / 1000));
   return (
     <p className="text-[13px] text-muted-foreground">
-      {progress.stage}{" "}
-      <span className="tabular-nums">
-        {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}
-      </span>
+      {progress.stage}
       {progress.note && <span> · {progress.note}</span>}
     </p>
   );
@@ -378,36 +453,49 @@ function SafeQueueLink({ step }: { step: TransactionStep }) {
   );
 }
 
-/** Use exact native amounts so a small shortfall never rounds down to zero. */
-export function GasDepositDetails({ step }: { step: TransactionStep }) {
-  const fiat = useFormatFiat();
+/** What is behind the (i) of a gas top-up. Nothing for one of an older run, that doesn't have it. */
+function GasDepositDetails({ step }: { step: TransactionStep }) {
+  const formatFiat = useFormatFiat();
   const funding = step.gasFunding;
   const dest = step.gasTopUpDestinations?.[0];
   const currency = supportedChains.find((c) => c.id === dest?.chainId)?.nativeCurrency;
   if (!funding || !dest || !currency) return null;
   const source = step.inputTokens[0];
-  const local = step.chainId === dest.chainId;
-  const amount = (raw: string) => `${formatExactAmount(BigInt(raw), currency.decimals)} ${currency.symbol}`;
-  const sent = (raw: string | bigint) => `${formatExactAmount(BigInt(raw), source.decimals)} ${source.symbol}`;
+  const lines = [
+    ["Sends at most", `${shortAmount(BigInt(funding.maxDepositWei), source.decimals, "up")} ${source.symbol}`],
+    ["Arrives", `~${shortAmount(BigInt(funding.expectedWei), currency.decimals, "down")} ${currency.symbol}`],
+    // On its own network it is only sent.
+    ...(step.chainId === dest.chainId
+      ? []
+      : [["Provider cost", costText(funding.estimatedProviderCostUsd, formatFiat, "~")]]),
+  ];
   return (
-    <div className="mt-1 grid gap-0.5 break-words text-[13px] leading-5 text-muted-foreground tabular-nums">
+    <>
+      <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 tabular-nums">
+        {lines.map(([label, value]) => (
+          <div key={label} className="contents">
+            <dt>{label}</dt>
+            <dd className="text-right">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {funding.minimumApplied && <p className="mt-2">The provider has a minimum. You keep the extra gas.</p>}
+    </>
+  );
+}
+
+/** A gas top-up that is asked for on its own: what it does, and its details. */
+export function GasDeposit({ step, state }: { step: TransactionStep; state: ConsolidationState }) {
+  const { what, where } = stepWords({ step, areInputsKnown: true, isOutputKnown: true }, "will");
+  return (
+    <div className="space-y-2 text-sm leading-5">
       <p>
-        Maximum deposit {sent(funding.maxDepositWei)} from {formatAddress(source.walletAddress)} on{" "}
-        {getChainName(step.chainId)}
-        {funding.minimumApplied && (
-          <InfoTip about="the deposit" className="ml-1.5 align-[-2px]">
-            The service has a minimum deposit. The extra gas stays in the receiving wallet.
-          </InfoTip>
-        )}
+        <Words words={[...what, ...where]} state={state} chainId={step.chainId} />{" "}
+        <StepWallets step={step} state={state} />
       </p>
-      <p>
-        Shortfall {amount(dest.amountWei)} · Expected {amount(funding.expectedWei)} at {formatAddress(dest.address)} on{" "}
-        {getChainName(dest.chainId)}
-      </p>
-      <p>
-        {step.estimatedGas && <>Estimated network fee {sent(step.estimatedGas.gasCostWei)}</>}
-        {!local && <> · Estimated provider cost {fiat(funding.estimatedProviderCostUsd, 4)} (included)</>}
-      </p>
+      <div className="text-[13px] text-muted-foreground">
+        <GasDepositDetails step={step} />
+      </div>
     </div>
   );
 }

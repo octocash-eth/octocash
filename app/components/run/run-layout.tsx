@@ -1,7 +1,6 @@
-import { Info } from "lucide-react";
+import { Info, TriangleAlert } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "react-router";
-import { Alert, AlertTitle } from "~/components/ui/alert";
 import { useActiveRun } from "~/context/run-provider";
 import { SAFES_ENABLED } from "~/data/features";
 import { runScope } from "~/lib/run-scope";
@@ -9,8 +8,8 @@ import type { ConsolidationState } from "~/lib/types";
 import { cn, formatAddress } from "~/lib/utils";
 
 /**
- * What needs attention and the steps, with the summary beside them. When there is no room the summary goes between
- * them. On mobile the support button floats on the right, so the values keep clear of it, unless a bar at the bottom
+ * The steps and below them what needs attention, with the summary beside them. When there is no room the summary goes
+ * first. On mobile the support button floats on the right, so the values keep clear of it, unless a bar at the bottom
  * holds that button.
  */
 export function RunLayout({
@@ -19,7 +18,7 @@ export function RunLayout({
   aside,
   hasBottomBar = false,
 }: {
-  /** What needs attention, above everything else. */
+  /** What needs attention, below the steps. Without steps it is first. */
   children?: ReactNode;
   steps?: ReactNode;
   aside: ReactNode;
@@ -34,8 +33,8 @@ export function RunLayout({
       )}
     >
       <div className="contents lg:block lg:min-w-0 lg:space-y-6">
-        {children}
         {steps && <div className="min-w-0 max-lg:order-2">{steps}</div>}
+        <div className={cn("min-w-0 space-y-6 empty:hidden", steps && "max-lg:order-3")}>{children}</div>
       </div>
       <aside aria-label="Summary and next step" className="space-y-4 max-lg:order-1">
         {aside}
@@ -60,11 +59,14 @@ export function homeOf(state: ConsolidationState | null): { to: string; name: st
   return { to: "/dashboard", name: "Dashboard", back: "Back to dashboard", history: "/history" };
 }
 
-export function InfoCard({ children }: { children: ReactNode }) {
+export function InfoCard({ children, action }: { children: ReactNode; action?: ReactNode }) {
   return (
     <div className="flex gap-2.5 rounded-xl border border-border bg-card px-4 py-3.5 text-sm leading-5 text-muted-foreground">
       <Info aria-hidden className="mt-0.5 size-4 shrink-0 text-pink-700 dark:text-pink-400" />
-      <p>{children}</p>
+      <div className="min-w-0 flex-1">
+        <p>{children}</p>
+        {action && <div className="mt-3">{action}</div>}
+      </div>
     </div>
   );
 }
@@ -107,9 +109,10 @@ export function Obstacles({ otherRun, missingSigners, neededTo = "continue", sta
   return (
     <>
       {error && (
-        <Alert variant="destructive" className="block px-3 py-2">
-          <AlertTitle className="line-clamp-none font-normal">{withHistoryLink(error, history)}</AlertTitle>
-        </Alert>
+        <p role="alert" className="flex gap-2 text-sm font-medium">
+          <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-yellow-900 dark:text-yellow-500" />
+          <span className="min-w-0 wrap-break-word">{withHistoryLink(error, history)}</span>
+        </p>
       )}
       {otherRun && (
         <p className="text-sm">
