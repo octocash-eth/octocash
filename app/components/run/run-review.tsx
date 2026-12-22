@@ -6,7 +6,6 @@ import { WarningBox } from "~/components/ui/warning-box";
 import type { RunView } from "~/context/run-store";
 import { createTransactionError } from "~/lib/errors";
 import type { RunRequest } from "~/lib/run-record";
-import { runScope } from "~/lib/run-scope";
 import { receiverTitle } from "~/lib/run-totals";
 import { signatureNeeds } from "~/lib/safe-rounds";
 import { type ConsolidationState, ERROR_CODES, type TokenAmount } from "~/lib/types";
@@ -79,7 +78,6 @@ export function RunReview({
   const hasPlan = view.phase === "review";
   const isPayment = state.payment !== undefined;
   const needs = signatureNeeds(state);
-  const holder = runScope(state).kind === "safe" ? "this Safe" : "your wallet";
 
   return (
     <RunLayout
@@ -167,11 +165,7 @@ export function RunReview({
             </Button>
           </ActionBar>
           <div className="space-y-2 text-[13px] text-muted-foreground md:text-center">
-            <p>
-              {isPayment
-                ? `If prices move and there isn't enough, nothing is sent to them. The money stays in ${holder}.`
-                : "Your wallet will ask you to confirm each transaction."}
-            </p>
+            <p>Your wallet will ask you to confirm each transaction.</p>
             {needs.length > 0 && <p>{feePayersText(state)}</p>}
           </div>
         </div>

@@ -167,6 +167,7 @@ export function UsedSection({
             value={value !== undefined && formatFiat(value)}
             usdPrice={usdValue(state, { ...token, amount: 10n ** BigInt(token.decimals) })}
             shown={used.amount}
+            canBeZero={sources.some((other) => other !== source && other.token.amount > 0n)}
             editing={editing}
             {...remarksOf(source)}
           />
@@ -181,8 +182,9 @@ function UsedCard({
   editing,
   usdPrice,
   shown,
+  canBeZero,
   ...card
-}: AmountCardProps & { editing?: AmountEditing; usdPrice?: number; shown: bigint }) {
+}: AmountCardProps & { editing?: AmountEditing; usdPrice?: number; shown: bigint; canBeZero: boolean }) {
   const pencil = useRef<HTMLButtonElement>(null);
   const [wasClosed, setWasClosed] = useState(false);
   const { token } = card;
@@ -205,6 +207,7 @@ function UsedCard({
             token={token}
             usdPrice={usdPrice}
             shown={shown}
+            canBeZero={canBeZero}
             onStatus={editing.onStatus}
             onSave={(amount) => editing.onSave(id, amount)}
             onClose={(isByKey) => {
@@ -476,8 +479,8 @@ export function AmountCard({
                 chainId={token.chainId}
                 name={name ?? undefined}
                 avatarClassName="size-3.5"
-                // A finger needs more room than the line has.
-                className="relative after:absolute after:-inset-x-2 after:-inset-y-3"
+                // A finger needs more room than the line has. Not above it: the pencil and the arrow are there.
+                className="relative after:absolute after:-inset-x-2 after:top-0 after:-bottom-3"
               />
             ) : (
               fullAddress !== "shown" && (
@@ -489,7 +492,7 @@ export function AmountCard({
                       aria-expanded={isOpen}
                       aria-controls={isOpen ? fullAddressId : undefined}
                       onClick={() => setIsOpen(!isOpen)}
-                      className="relative flex min-w-0 cursor-pointer items-center gap-0.5 rounded-sm outline-none after:absolute after:-inset-x-2 after:-inset-y-3 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                      className="relative flex min-w-0 cursor-pointer items-center gap-0.5 rounded-sm outline-none after:absolute after:-inset-x-2 after:top-0 after:-bottom-3 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <AddressDisplayText />
                       <span className="sr-only">, full address</span>

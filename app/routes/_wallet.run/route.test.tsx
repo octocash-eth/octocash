@@ -532,6 +532,32 @@ describe("review", () => {
       expect(run.actions.openDraft).not.toHaveBeenCalled();
     });
 
+    test("0 leaves the token out, and its row stays to change it back", async () => {
+      const view = draft();
+      const { user, update } = await open(view);
+      await replace(user, "0");
+      expect(field()).toBeValid();
+      await user.keyboard("{Enter}");
+      const next = vi.mocked(run.actions.openDraft).mock.calls[0][0] as RunRequest;
+      expect(next.sourceTokens.map(({ amount }) => amount)).toEqual([eth.amount, 0n]);
+      // On the dashboard an empty field leaves it out.
+      expect(next.form?.amounts).toEqual({ [getTokenId(next.sourceTokens[1])]: "" });
+
+      // The plan itself is without it.
+      update({ ...draft({ sourceTokens: [eth] }), request: next });
+      expect(text(within(region("You use")).getAllByRole("listitem")[1])).toMatch(/^0(\.0+)? USDC.*\$0\.00$/);
+      await user.click(pencil("USDC") as HTMLElement);
+      await replace(user, "5{Enter}");
+      expect(planned().at(-1)).toBe(5_000_000n);
+    });
+
+    test("the only token with an amount can't be 0", async () => {
+      const { user } = await open(draft({ sourceTokens: [{ ...eth, amount: 0n }, usdcBase(1250.19)] }));
+      await replace(user, "0{Enter}");
+      expect(screen.getAllByText("Enter an amount above 0")).toHaveLength(2);
+      expect(run.actions.openDraft).not.toHaveBeenCalled();
+    });
+
     test("the arrow switches to '$ worth of USDC' and back", async () => {
       const { user } = await open();
       await user.click(button("Amount in USDC. Change."));
@@ -1714,11 +1740,7 @@ describe("payments", () => {
     expect(line("Stays in 0x1234..7890")).toBe("~6.75 USDC");
     expect(line("They receive exactly")).toBe("2,000.00 USDC");
     expect(text(steps().at(-1) ?? null)).toContain(`Send 2,000.00 USDC ($2,000.00) to ${TO} on Base`);
-    expect(
-      screen.getByText(
-        "If prices move and there isn't enough, nothing is sent to them. The money stays in your wallet.",
-      ),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Your wallet will ask you to confirm each transaction.")).toBeInTheDocument();
 
     expect(buttons()).toHaveLength(1);
     await userEvent.click(button("Send 2,000.00 USDC"));
@@ -2242,17 +2264,12 @@ describe("a run from a Safe", () => {
       expect(run.actions.start).toHaveBeenCalledTimes(1);
     });
 
-    test("a payment: one signature round, what stays, and no word about your wallet", () => {
+    test("a payment: one signature round, and what stays", () => {
       show(safeDraft(safePayment(null, null)));
       expect(screen.getByRole("heading", { name: "2 of 3 owners must sign, once" })).toBeInTheDocument();
       expect(screen.getByText("You sign first, then you get a link to send to the others.")).toBeInTheDocument();
       expect(line("Stays in this Safe")).toBe("~8.00 USDC");
-      expect(
-        screen.getByText(
-          "If prices move and there isn't enough, nothing is sent to them. The money stays in this Safe.",
-        ),
-      ).toBeInTheDocument();
-      expect(document.body.textContent).not.toMatch(/your wallet/i);
+      expect(screen.getByText("Your wallet will ask you to confirm each transaction.")).toBeInTheDocument();
       expect(button("Sign and ask the others")).toBeEnabled();
     });
 

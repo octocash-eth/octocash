@@ -48,7 +48,9 @@ function useShownState({ state, request }: RunView): ConsolidationState | null {
   const { priceFor } = usePriceMap();
   const connected = useConnectedAddresses();
   if (request && !state?.prices) {
-    const plan: ConsolidationState = state ?? {
+    // A plan is without the tokens that were set to 0, but their rows are needed to change that.
+    const planned = state && { ...state, sourceTokens: request.sourceTokens };
+    const plan: ConsolidationState = planned ?? {
       id: request.id,
       status: "planning",
       plan: [],

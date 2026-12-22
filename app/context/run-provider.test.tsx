@@ -485,6 +485,20 @@ describe("a draft", () => {
     expect(locks.requests).toEqual([]);
   });
 
+  test("a token with 0 is left out of the plan and of what is saved", async () => {
+    const run = holdExecution();
+    await renderApp();
+    const used = makeToken(DAI_ADDRESS, 7n, 1);
+    const unused = makeToken(OTHER, 0n, 1);
+    await review(makeRequest({ sourceTokens: [unused, used] }));
+    expect(mockPlan.mock.calls[0][0]).toEqual([used]);
+    expect(view.state?.sourceTokens).toEqual([used]);
+    expect(view.request?.sourceTokens).toEqual([unused, used]);
+    await call(actions.start);
+    expect(readRecords()["run-1"].sourceTokens).toEqual([used]);
+    await run.end("completed");
+  });
+
   test("a new draft replaces one that wasn't started, also with the same id", async () => {
     await renderApp();
     await review();

@@ -209,7 +209,9 @@ function FormGuard() {
 
 function DraftPlanner({ request, revision }: { request: RunRequest; revision: number }) {
   const { store, engine } = useRunContext();
-  const { sourceTokens, destinationToken, accounts, scope } = request;
+  const { destinationToken, accounts, scope } = request;
+  // One with 0 is left out, and only the review still shows it.
+  const sourceTokens = React.useMemo(() => request.sourceTokens.filter(({ amount }) => amount > 0n), [request]);
 
   // Planning itself never compares amounts with balances.
   const beforePlanning = React.useCallback(async () => {

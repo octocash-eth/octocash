@@ -26,17 +26,25 @@ export interface AmountEditing {
   onSave: (tokenId: string, amount: string) => void;
 }
 
-/** The request with another amount of one of its tokens, also for the dashboard after "Back". */
+/**
+ * The request with another amount of one of its tokens, also for the dashboard after "Back". One with 0 stays in the
+ * request, so that the review can still change it, but it isn't planned.
+ */
 export function withAmount(request: RunRequest, tokenId: string, amount: string): RunRequest {
   const form = request.form ?? EMPTY_FORM;
+  // On the dashboard an empty field leaves the token out.
+  const entered = isZero(amount) ? "" : amount;
   return {
     ...request,
     sourceTokens: request.sourceTokens.map((token) =>
       getTokenId(token) === tokenId ? { ...token, amount: parseUnits(amount, token.decimals) } : token,
     ),
-    form: { ...form, amounts: { ...form.amounts, [tokenId]: amount } },
+    form: { ...form, amounts: { ...form.amounts, [tokenId]: entered } },
   };
 }
+
+/** "0", "0.00" or ".0". */
+const isZero = (text: string) => /^(0+\.?0*|\.0+)$/.test(text.trim());
 
 interface EditButtonProps {
   token: TokenAmount;
@@ -52,7 +60,7 @@ export function EditAmountButton({ token, ref, onClick }: EditButtonProps) {
       aria-label={`Change the amount of ${token.symbol} on ${getChainName(token.chainId)}, ${formatAddress(token.walletAddress)}`}
       onClick={onClick}
       // A finger needs more room than the icon has.
-      className="relative ml-0.5 shrink-0 cursor-pointer rounded-sm text-pink-700 outline-none after:absolute after:-inset-2.5 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring dark:text-pink-400"
+      className="relative -my-1 -mr-1 -ml-0.5 shrink-0 cursor-pointer rounded-md p-1 text-pink-700 outline-none transition-colors after:absolute after:-inset-1.5 hover:bg-pink-500/10 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring dark:text-pink-400"
     >
       <Pencil aria-hidden className="size-3.5" />
     </button>
@@ -69,6 +77,8 @@ interface EditAmountProps {
   shown: bigint;
   /** Of one whole token. Without it, the amount can only be entered in tokens. */
   usdPrice?: number;
+  /** Another token has an amount, so this one can be left out with 0. */
+  canBeZero: boolean;
   onStatus: (status: AmountStatus) => void;
   onSave: (amount: string) => void;
   /** With `isByKey` the focus was still here. */
@@ -79,7 +89,7 @@ interface EditAmountProps {
  * The amount as text that can be typed in, where it was. Enter or going elsewhere saves, Escape cancels. The arrow
  * switches to the currency of the header.
  */
-export function EditAmount({ token, shown, usdPrice, onStatus, onSave, onClose }: EditAmountProps) {
+export function EditAmount({ token, shown, usdPrice, canBeZero, onStatus, onSave, onClose }: EditAmountProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const errorId = useId();
   const { currency } = useSelectedCurrency();
@@ -109,7 +119,12 @@ export function EditAmount({ token, shown, usdPrice, onStatus, onSave, onClose }
   const fiatUnit = `${sign ?? currency.code} worth of ${token.symbol}`;
 
   const isSame = value === planned;
-  const problem = isSame ? null : value.trim() === "" ? "Enter an amount above 0" : checkAmount(value, held);
+  const problem =
+    isSame || (canBeZero && isZero(value))
+      ? null
+      : value.trim() === ""
+        ? "Enter an amount above 0"
+        : checkAmount(value, held);
   const error =
     problem && fiat && usdPrice && balance !== undefined && isOverBalance(value, held)
       ? `More than your balance of ${formatFiat(Number(formatUnits(balance, token.decimals)) * usdPrice)}`
