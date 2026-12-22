@@ -33,7 +33,7 @@ function requestIn({ wait, state }: HistoryEntry): SafeTodo["request"] {
 export function safeTodos(entries: readonly HistoryEntry[]): ReadonlyMap<string, SafeTodo> {
   const runs = new Map<string, HistoryEntry[]>();
   for (const entry of entries) {
-    if (!entry.needsAttention && entry.status !== "running") continue;
+    if (!entry.isUnfinished && entry.status !== "running") continue;
     const scope = runScope(entry.state);
     if (scope.kind !== "safe") continue;
     const key = scope.safe.toLowerCase();
@@ -43,7 +43,7 @@ export function safeTodos(entries: readonly HistoryEntry[]): ReadonlyMap<string,
 }
 
 function todoOf(runs: HistoryEntry[]): SafeTodo {
-  const toDo = runs.filter(({ needsAttention }) => needsAttention);
+  const toDo = runs.filter(({ isUnfinished }) => isUnfinished);
   const ready = toDo.filter(({ status }) => status === "ready-to-continue").length;
   // Only when the Safe said so: before that, and when it can't be read, nobody knows what the run waits for.
   const waiting = toDo.filter(({ wait }) => wait?.kind === "waiting" || wait?.kind === "not-owner").length;

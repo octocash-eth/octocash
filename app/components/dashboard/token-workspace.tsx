@@ -276,7 +276,7 @@ export function TokenWorkspace({
             // Beside the list it stays in place below the site header. On a low screen it scrolls by itself, with the
             // scrollbar in the page margin, so that the cards keep their width. It ends 56 px above the bottom of the
             // screen: that room is for the support button, and nothing scrolls under it below the sticky Review bar.
-            <div className="max-lg:order-first lg:sticky lg:top-[89px] lg:-mr-4 lg:max-h-[calc(100dvh-161px)] lg:overflow-y-auto lg:[scrollbar-width:thin]">
+            <div className="max-lg:order-first lg:sticky lg:top-[calc(89px+var(--run-bar,0px))] lg:-mr-4 lg:max-h-[calc(100dvh-161px-var(--run-bar,0px))] lg:overflow-y-auto lg:[scrollbar-width:thin]">
               <div className="lg:w-[368px]">
                 <BalanceSidebar
                   {...balanceProps}

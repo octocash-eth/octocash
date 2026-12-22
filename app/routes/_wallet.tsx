@@ -1,5 +1,4 @@
 import { Outlet } from "react-router";
-import { RunBar } from "~/components/run/run-bar";
 import { SupportWidget } from "~/components/site/support-widget";
 import { CurrencyProvider } from "~/context/currency-provider";
 import { RunProvider } from "~/context/run-provider";
@@ -17,7 +16,6 @@ export default function WalletLayout() {
         <CurrencyProvider>
           <RunProvider>
             <Outlet />
-            <RunBar />
           </RunProvider>
           <SupportWidget />
         </CurrencyProvider>

@@ -15,6 +15,7 @@ import { noteBlock } from "./open-sends";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 import type { SendGate } from "./send-gate";
 import { spendPermission } from "./send-permission";
+import { watchWalletRequest } from "./wallet-request";
 
 /**
  * Context describing how a transaction was submitted, attached to errors so a
@@ -634,7 +635,7 @@ export const estimateAndSendTransaction = async (
         nonce,
         calls: [call],
       });
-      hash = await client.sendTransaction({
+      const request = client.sendTransaction({
         account: params.account,
         to,
         data,
@@ -645,6 +646,8 @@ export const estimateAndSendTransaction = async (
         nonce,
         chain,
       });
+      watchWalletRequest(request);
+      hash = await request;
     } catch (error) {
       if (isSurelyNotSent(error)) gate.onNotSent?.();
       else if (isNonceTooLowError(error)) {
@@ -738,7 +741,7 @@ export const sendCallsBundle = async (
     const permission = await params.gate.askCalls({ chainId, from, calls, callsAfter });
     try {
       spendPermission(permission, { kind: "calls", chainId, wallet: from, calls });
-      const sent = await client.sendCalls({
+      const request = client.sendCalls({
         account: from,
         chain,
         forceAtomic: params.forceAtomic,
@@ -747,6 +750,8 @@ export const sendCallsBundle = async (
         experimental_fallback: !params.forceAtomic,
         calls,
       });
+      watchWalletRequest(request);
+      const sent = await request;
       bundleId = sent.id;
     } catch (error) {
       if (isSurelyNotSent(error)) params.hooks?.onNotSent?.();

@@ -481,6 +481,8 @@ function createTabRuns(): TabRuns {
         run,
         startingId: null,
         runningId: id,
+        // However it stops now, that is news again.
+        seenId: null,
         liveProgress: {},
         elsewhereId: null,
         isElsewhereKnown: true,

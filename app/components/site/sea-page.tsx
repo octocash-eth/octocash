@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { RunBar } from "~/components/run/run-bar";
 import { SiteHeader } from "~/components/site";
 import { cn } from "~/lib/utils";
 import { SiteFooter } from "./site-footer";
@@ -16,12 +17,14 @@ export function SeaPage({ children, isInSafe, isWelcome = false }: SeaPageProps)
   return (
     <div
       // Grey text is directly on the sea in places, and needs to be darker there than on white.
-      className="relative isolate flex min-h-svh flex-col not-dark:[--muted-foreground:var(--color-neutral-600)]"
+      // `--run-bar` is the height of that bar while it is there, for what sticks to the top of the page.
+      className="relative isolate flex min-h-svh flex-col has-[[data-slot=run-bar]]:[--run-bar:61px] md:has-[[data-slot=run-bar]]:[--run-bar:55px] not-dark:[--muted-foreground:var(--color-neutral-600)]"
       // app.css gives the header, and what is past the top of the page, the colour of the sea there.
       data-sea={isWelcome ? "welcome" : ""}
     >
       <Sea isWelcome={isWelcome} />
       <SiteHeader isInSafe={isInSafe} />
+      <RunBar />
       {children}
       {/* Octo's chest stands on the floor of the welcome page, so that floor goes up behind it. */}
       <div className={isWelcome ? "relative -z-[5] -mt-20 saved-wallet:invisible md:-mt-[17vw]" : undefined}>

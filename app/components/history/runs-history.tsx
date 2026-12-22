@@ -147,7 +147,7 @@ function HistoryMenu({ entries, isSafe, request, activeId, clearAll, title }: Hi
   const menuButton = useRef<HTMLButtonElement>(null);
   const [isAsking, setIsAsking] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
-  const unfinished = entries.filter(({ id, needsAttention }) => needsAttention && id !== activeId).length;
+  const unfinished = entries.filter(({ id, isUnfinished }) => isUnfinished && id !== activeId).length;
   const isRunning = entries.some(({ id }) => id === activeId);
 
   const clear = async () => {

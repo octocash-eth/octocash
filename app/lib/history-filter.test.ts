@@ -36,6 +36,7 @@ function entry(over: Partial<HistoryEntry> = {}): HistoryEntry {
     id: "run-1",
     kind: "consolidation",
     status: "completed",
+    isUnfinished: false,
     needsAttention: false,
     statusLine: null,
     wait: null,
@@ -357,7 +358,7 @@ describe("filters", () => {
 describe("groups", () => {
   const NEW_YORK = "America/New_York";
 
-  test("running and paused go to attention, newest first; the rest by month", () => {
+  test("running and what needs attention first, newest first; the rest by month", () => {
     const run = entry({ id: "run", status: "running", finishedAt: Date.UTC(2026, 11, 10, 15) });
     const paused = entry({
       id: "paused",
@@ -373,6 +374,12 @@ describe("groups", () => {
       ["December 2026", ["done"]],
       ["November 2026", ["older"]],
     ]);
+  });
+
+  test("one that is only paused goes by month", () => {
+    const groups = groupHistory([entry({ id: "paused", status: "paused", isUnfinished: true })]);
+    expect(groups.attention).toEqual([]);
+    expect(groups.months.flatMap((month) => ids(month.entries))).toEqual(["paused"]);
   });
 
   test("whatever needs attention is in that group, also with a status that usually doesn't", () => {

@@ -16,6 +16,7 @@ import { ACCOUNTS, type RunScope } from "~/lib/run-scope";
 import { savedDraft } from "~/lib/saved-draft";
 import type { ConsolidationState, TransactionError, TransactionStep } from "~/lib/types";
 import { ERROR_CODES } from "~/lib/types";
+import { watchWalletRequest } from "~/lib/wallet-request";
 import {
   RunProvider,
   type RunView,
@@ -1874,8 +1875,8 @@ describe("RunBar", () => {
   );
 
   test.each([
-    ["consolidation", "Consolidating… View"],
-    ["payment", "Sending… View"],
+    ["consolidation", "Consolidating"],
+    ["payment", "Sending"],
   ] as const)("a %s running elsewhere is linked on other pages, not on /run", async (kind, text) => {
     writeRecord(makeRecord({ kind }));
     locks.held.add(LOCK);
@@ -1883,7 +1884,7 @@ describe("RunBar", () => {
     path.current = "/dashboard";
     const { container, unmount } = render(bar);
     await waitFor(() => expect(container).toHaveTextContent(text));
-    expect(screen.getByRole("link", { name: "View" })).toHaveAttribute("href", "/run?id=run-1");
+    expect(screen.getByRole("link", { name: /Open$/ })).toHaveAttribute("href", "/run?id=run-1");
     unmount();
 
     // Its own page shows it already.
@@ -1901,15 +1902,121 @@ describe("RunBar", () => {
     path.current = "/run";
     path.search = "?id=run-2";
     const { container } = render(bar);
-    await waitFor(() => expect(container).toHaveTextContent("Consolidating… View"));
-    expect(screen.getByRole("link", { name: "View" })).toHaveAttribute("href", "/run?id=run-1");
+    await waitFor(() => expect(container).toHaveTextContent("Consolidating"));
+    expect(screen.getByRole("link", { name: /Open$/ })).toHaveAttribute("href", "/run?id=run-1");
   });
 
   test.each([
-    ["consolidation", "Consolidation paused · View"],
-    ["payment", "Payment paused · View"],
-  ] as const)("a %s of this tab that paused stays in view, but another can start", async (kind, text) => {
+    ["consolidation", "Consolidation paused"],
+    ["payment", "Payment paused"],
+  ] as const)(
+    "a %s that paused out of sight is shown until its page is opened, and another can start",
+    async (kind, text) => {
+      const run = holdExecution();
+      const client = new QueryClient();
+      const app = () => (
+        <QueryClientProvider client={client}>
+          <RunProvider>
+            <Always />
+            <Page id="run-1" />
+            <RunBar />
+          </RunProvider>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(app());
+      await act(async () => {});
+      await review(makeRequest({ kind }));
+      await call(actions.start);
+      await run.end("paused");
+
+      expect(view.phase).toBe("paused");
+      expect(active).toBeNull();
+      expect(screen.getByRole("status")).toHaveTextContent(text);
+      expect(screen.getByRole("link", { name: /Open$/ })).toHaveAttribute("href", "/run?id=run-1");
+
+      // Not on its own page.
+      path.current = "/run";
+      path.search = "?id=run-1";
+      rerender(app());
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+      // It was seen, so it isn't shown again.
+      path.search = "?id=run-2";
+      rerender(app());
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+      // Going on, it is shown again, and so is how it ends.
+      await call(() => actions.resume("run-1"));
+      expect(screen.getByRole("status")).toHaveTextContent(kind === "payment" ? "Sending" : "Consolidating");
+      await run.end("completed");
+      expect(screen.getByRole("link", { name: /View$/ })).toHaveAttribute("href", "/run?id=run-1");
+
+      // Until its result is opened.
+      path.search = "?id=run-1";
+      rerender(app());
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      path.search = "?id=run-2";
+      rerender(app());
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    },
+  );
+
+  test("it says when the wallet asks something", async () => {
     const run = holdExecution();
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RunProvider>
+          <Always />
+          <Page id="run-1" />
+          <RunBar />
+        </RunProvider>
+      </QueryClientProvider>,
+    );
+    await act(async () => {});
+    await review(makeRequest({}));
+    await call(actions.start);
+    expect(screen.getByRole("status")).toHaveTextContent("Consolidating");
+
+    let answer = () => {};
+    await act(async () => void watchWalletRequest(new Promise<void>((resolve) => (answer = resolve))));
+    expect(screen.getByRole("status")).toHaveTextContent("Confirm in your wallet");
+    await act(async () => answer());
+    expect(screen.getByRole("status")).toHaveTextContent("Consolidating");
+    await run.end("completed");
+  });
+
+  test.each(["completed", "partial", "paused"] as const)(
+    "a run that ends %s on its own page isn't shown afterwards",
+    async (status) => {
+      const run = holdExecution();
+      path.current = "/run";
+      path.search = "?id=run-1";
+      const client = new QueryClient();
+      const app = () => (
+        <QueryClientProvider client={client}>
+          <RunProvider>
+            <Always />
+            <Page id="run-1" />
+            <RunBar />
+          </RunProvider>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(app());
+      await act(async () => {});
+      await review(makeRequest({}));
+      await call(actions.start);
+      await run.end(status);
+      path.current = "/dashboard";
+      path.search = "";
+      rerender(app());
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    },
+  );
+
+  test("a run that was seen paused, went on and paused again out of sight is shown", async () => {
+    const run = holdExecution();
+    path.current = "/run";
+    path.search = "?id=run-1";
     const client = new QueryClient();
     const app = () => (
       <QueryClientProvider client={client}>
@@ -1922,27 +2029,16 @@ describe("RunBar", () => {
     );
     const { rerender } = render(app());
     await act(async () => {});
-    await review(makeRequest({ kind }));
+    await review(makeRequest({}));
     await call(actions.start);
     await run.end("paused");
-
-    expect(view.phase).toBe("paused");
-    expect(active).toBeNull();
-    expect(screen.getByRole("status")).toHaveTextContent(text);
-    expect(screen.getByRole("link", { name: "View" })).toHaveAttribute("href", "/run?id=run-1");
-
-    // Not on its own page.
-    path.current = "/run";
-    path.search = "?id=run-1";
-    rerender(app());
-    expect(screen.queryByRole("status")).not.toBeInTheDocument();
-
-    // Once it is done, there is nothing to show.
-    path.search = "?id=run-2";
     await call(() => actions.resume("run-1"));
-    expect(screen.getByRole("status")).toHaveTextContent(kind === "payment" ? "Sending… View" : "Consolidating… View");
-    await run.end("completed");
-    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    path.current = "/dashboard";
+    path.search = "";
+    rerender(app());
+    expect(screen.getByRole("status")).toHaveTextContent("Consolidating");
+    await run.end("paused");
+    expect(screen.getByRole("status")).toHaveTextContent("Consolidation paused");
   });
 
   test("a paused record of another tab or an earlier visit isn't shown", async () => {

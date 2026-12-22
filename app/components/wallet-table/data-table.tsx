@@ -183,7 +183,10 @@ export function DataTable({
   return (
     <div className="space-y-3">
       {/* On mobile, keep the toolbar pinned below the sticky site header. */}
-      <div className="space-y-3 max-md:sticky max-md:top-[57px] max-md:z-30 max-md:-mx-4 max-md:bg-bar/92 max-md:px-4 max-md:pt-3 max-md:pb-2 max-md:backdrop-blur">
+      <div
+        data-slot="token-toolbar"
+        className="space-y-3 max-md:sticky max-md:top-[calc(57px+var(--run-bar,0px))] max-md:z-30 max-md:-mx-4 max-md:bg-bar/92 max-md:px-4 max-md:pt-3 max-md:pb-2 max-md:backdrop-blur"
+      >
         <TokenToolbar
           table={table}
           filterConfigs={filterConfigs}

@@ -171,7 +171,7 @@ describe("closed card", () => {
     expect(card).not.toHaveTextContent("skipped");
   });
 
-  test("attention: Resume for a consolidation, Finish payment for a payment, both link to /run?id=…", () => {
+  test("unfinished: Resume for a consolidation, Finish payment for a payment, both link to /run?id=…", () => {
     show(consolidation({ id: "run 1", status: "paused" }));
     expect(screen.getByRole("link", { name: "Resume" })).toHaveAttribute("href", "/run?id=run%201");
     document.body.innerHTML = "";
@@ -486,10 +486,10 @@ test("a name that is cut can be read with the mouse, and a click on it still ope
 describe("a run that waits in a Safe", () => {
   const link = (name: string) => screen.getByRole("link", { name });
 
-  test("history: both statuses need attention; Continue opens the run page", () => {
+  test("history: both statuses are unfinished; Continue opens the run page", () => {
     waits.now = { kind: "ready", link: QUEUE };
     const { card } = show(waitingRun());
-    expect(entryOf(waitingRun()).needsAttention).toBe(true);
+    expect(entryOf(waitingRun()).isUnfinished).toBe(true);
     expect(card).toHaveTextContent("Ready to continue");
     expect(card).toHaveTextContent("Swap of USDT on Base: enough owners have signed.");
     expect(link("Continue")).toHaveAttribute("href", "/run?id=run-1");
@@ -499,7 +499,7 @@ describe("a run that waits in a Safe", () => {
   test("waiting: the link to sign, and the run page", async () => {
     waits.now = { kind: "waiting", missing: 1, owners: [], link: QUEUE };
     const { card, user } = show(safePayment());
-    expect(entryOf(safePayment()).needsAttention).toBe(true);
+    expect(entryOf(safePayment()).isUnfinished).toBe(true);
     expect(card).toHaveTextContent("Waiting for signatures");
     expect(link("View")).toHaveAttribute("href", "/run?id=run-1");
     expect(screen.queryByRole("link", { name: /Finish payment|Resume|Continue/ })).not.toBeInTheDocument();

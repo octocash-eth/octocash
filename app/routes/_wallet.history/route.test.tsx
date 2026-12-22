@@ -24,6 +24,7 @@ import History, { meta } from "./route";
 // The real records, in the real localStorage; only the wallet and the run that is going on are replaced.
 const active = vi.hoisted(() => ({ run: null as { id: string; kind: "consolidation" | "payment" } | null }));
 vi.mock("~/context/run-provider", () => ({ useActiveRun: () => active.run }));
+vi.mock("~/components/run/run-bar", () => ({ RunBar: () => null }));
 vi.mock("wagmi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wagmi")>()),
   useConfig: () => ({}),
@@ -119,6 +120,15 @@ test("a payment that may have been sent is looked up, and the card says what the
 });
 
 const paused = (id: string) => consolidation({ id, status: "paused" });
+/** Paused, with its last bridge not claimed yet. */
+const toClaim = (id: string) => {
+  const { plan } = consolidation();
+  return consolidation({
+    id,
+    status: "paused",
+    plan: [...plan.slice(0, -1), { ...plan[plan.length - 1], status: "pending" }],
+  });
+};
 /** Opens the menu and its question. */
 async function askToClear(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "More history options" }));
@@ -301,7 +311,7 @@ describe("a run in progress whose id isn't known", () => {
 
 describe("list", () => {
   test("counts the runs, with those that need attention first and the rest by month", () => {
-    show(consolidation({ id: "a" }), paused("b"), payment());
+    show(consolidation({ id: "a" }), toClaim("b"), payment());
     expect(screen.getByRole("status")).toHaveTextContent("2 consolidations, 1 payment");
     const headings = screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent);
     expect(headings).toEqual(["Needs attention", "December 2026"]);
@@ -309,7 +319,7 @@ describe("list", () => {
   });
 
   test("10 entries per page; attention isn't split over pages", async () => {
-    const { user } = show(...Array.from({ length: 11 }, (_, i) => paused(`paused-${i}`)), ...finishedRuns(12));
+    const { user } = show(...Array.from({ length: 11 }, (_, i) => toClaim(`paused-${i}`)), ...finishedRuns(12));
     expect(cards()).toHaveLength(21);
     expect(screen.getByText("Page 1 of 2")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Go to next page" }));
@@ -784,18 +794,19 @@ describe("runs that wait in a Safe", () => {
     expect(screen.getByText("What you send or consolidate from this Safe will show up here.")).toBeInTheDocument();
   });
 
-  test("looked up, shown under Needs attention, and found by their status", async () => {
+  test("looked up, shown by month, and found by their status", async () => {
     signed(hash(70));
     const { user } = show(
       { ...waitingRun(), id: "ready" },
       { ...safePayment({ safeTxHash: hash(80) }), id: "waiting" },
       consolidation(),
     );
-    const attention = screen.getByRole("region", { name: "Needs attention" });
-    expect(within(attention).getAllByText("Waiting for signatures")).toHaveLength(2);
-    expect(await within(attention).findByText("Ready to continue")).toBeInTheDocument();
-    expect(within(attention).getAllByText("Waiting for signatures")).toHaveLength(1);
-    expect(within(attention).getByRole("link", { name: "Continue" })).toHaveAttribute("href", "/run?id=ready");
+    const list = screen.getByRole("group", { name: "Runs" });
+    expect(within(list).queryByText("Needs attention")).not.toBeInTheDocument();
+    expect(within(list).getAllByText("Waiting for signatures")).toHaveLength(2);
+    expect(await within(list).findByText("Ready to continue")).toBeInTheDocument();
+    expect(within(list).getAllByText("Waiting for signatures")).toHaveLength(1);
+    expect(within(list).getByRole("link", { name: "Continue" })).toHaveAttribute("href", "/run?id=ready");
     expect(getSafeTx).toHaveBeenCalledTimes(2);
 
     await user.type(search(), "ready to continue");

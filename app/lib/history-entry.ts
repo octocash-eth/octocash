@@ -3,7 +3,7 @@ import { checkedRecord, warnLeftOut } from "./history-record";
 import { lookStatus, lookTitle } from "./look-words";
 import { gatheredAmount, paymentNeed, paymentStep } from "./payment";
 import { missingText, paymentMayBeOut } from "./payment-topup";
-import { type Received, type RunOutcome, runOutcome, type StepOutcome, undoneOf } from "./run-outcome";
+import { hasToClaim, type Received, type RunOutcome, runOutcome, type StepOutcome, undoneOf } from "./run-outcome";
 import { holderWord } from "./run-scope";
 import { currentPhase, type RunTotals, runTotals, tokenText } from "./run-totals";
 import { type SafeWait, safeRequestOf, waitTitle } from "./safe-wait";
@@ -44,6 +44,8 @@ export interface HistoryEntry {
   kind: "consolidation" | "payment";
   status: HistoryStatus;
   /** Only a run that stopped: it waits for the person, or for the other owners of a Safe. */
+  isUnfinished: boolean;
+  /** One that stopped with money to claim from a bridge. The others can wait. */
   needsAttention: boolean;
   /** Where its request stands in a Safe, when it stopped at one. */
   wait: SafeWait | null;
@@ -363,7 +365,8 @@ export function toHistoryEntry(
       id: state.id,
       kind: isPayment ? "payment" : "consolidation",
       status,
-      needsAttention: savedStatus === "paused",
+      isUnfinished: savedStatus === "paused",
+      needsAttention: savedStatus === "paused" && hasToClaim(state, outcome),
       wait,
       statusLine: statusLineOf(state, status, outcome, pay, wait),
       sources,

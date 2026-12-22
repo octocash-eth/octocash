@@ -6,6 +6,7 @@ import { priceKey, WAIT_STEPS } from "./run-record";
 import { runScope } from "./run-scope";
 import { consolidateTokenAmounts, formatAdaptiveAmount, getChainName } from "./tokens";
 import type { ConsolidationState, TokenAmount, TransactionStep } from "./types";
+import { formatAddress } from "./utils";
 
 /** In USD, with the prices saved in the state. Undefined when a needed price is missing, or when it isn't certain. */
 export interface RunTotals {
@@ -307,6 +308,21 @@ export function stepWords(
     default:
       return { what: [verb], where: here };
   }
+}
+
+/** {@link stepWords} as plain text: "Bridging 526.12 USDC", and "from Polygon to Ethereum". */
+export function stepText(step: Parameters<typeof stepWords>[0], tense: StepTense): { what: string; where: string } {
+  const text = (words: StepWord[]) =>
+    words
+      .map((word) => {
+        if (typeof word === "string") return word;
+        if ("token" in word) return tokenText(word.token);
+        if ("symbol" in word) return word.symbol.symbol;
+        return "address" in word ? formatAddress(word.address) : getChainName(word.chainId);
+      })
+      .join(" ");
+  const { what, where } = stepWords(step, tense);
+  return { what: text(what), where: text(where) };
 }
 
 /** A step as a line of a sum: "Swap GNO on Gnosis". */

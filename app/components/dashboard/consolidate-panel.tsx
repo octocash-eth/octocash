@@ -35,13 +35,13 @@ interface Reviewable {
   preparingLabel?: string;
 }
 
-/** "A consolidation is paused.", and whose it is when it isn't of the page's scope. */
+/** "A consolidation has tokens to claim.", and whose it is when it isn't of the page's scope. */
 function pausedText({ kind, scope }: PausedRun, safe: Address | undefined): string {
   const what = kind === "payment" ? "A payment" : "A consolidation";
   const isHere = scope.kind === "safe" ? scope.safe.toLowerCase() === safe?.toLowerCase() : safe === undefined;
-  if (isHere) return `${what} is paused.`;
-  if (scope.kind === "accounts") return `${what} from your wallets is paused.`;
-  return `${what} from ${safe ? "another" : "a"} Safe is paused.`;
+  if (isHere) return `${what} has tokens to claim.`;
+  if (scope.kind === "accounts") return `${what} from your wallets has tokens to claim.`;
+  return `${what} from ${safe ? "another" : "a"} Safe has tokens to claim.`;
 }
 
 /** Review: opens the plan on its own page. It doesn't wait for anything there. `safe`: the page is that Safe's. */
@@ -86,9 +86,9 @@ export function useReview(form: Reviewable, safe?: Address) {
   ) : (
     <>
       {form.blockedReason}
-      {form.blockedReason && pausedRun && " "}
-      {/* It doesn't keep another from starting, but it shouldn't be forgotten. */}
-      {pausedRun && (
+      {form.blockedReason && pausedRun?.toClaim && " "}
+      {/* It doesn't keep another from starting, but money that waits in a bridge shouldn't be forgotten. */}
+      {pausedRun?.toClaim && (
         <>
           {pausedText(pausedRun, safe)}{" "}
           <Link

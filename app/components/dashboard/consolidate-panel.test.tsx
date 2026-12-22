@@ -14,7 +14,7 @@ const THIS_SAFE = "0x5afe5afe5afe5afe5afe5afe5afe5afe5afe5afe" as const;
 const OTHER_SAFE = "0x0afe5afe5afe5afe5afe5afe5afe5afe5afe5afe" as const;
 const run = vi.hoisted(() => ({
   active: null as { id: string; kind: "consolidation" | "payment" } | null,
-  paused: null as { id: string; kind: "consolidation" | "payment"; scope: RunScope } | null,
+  paused: null as { id: string; kind: "consolidation" | "payment"; scope: RunScope; toClaim: boolean } | null,
   openDraft: vi.fn(),
   navigate: vi.fn(),
 }));
@@ -143,43 +143,61 @@ describe("ConsolidatePanel", () => {
   });
 
   test.each([
-    ["consolidation", "A consolidation is paused. View it"],
-    ["payment", "A payment is paused. View it"],
-  ] as const)("a paused %s is linked, and Review can still start another", async (kind, text) => {
-    run.paused = { id: "consolidation-1", kind, scope: { kind: "accounts" } };
+    ["consolidation", "A consolidation has tokens to claim. View it"],
+    ["payment", "A payment has tokens to claim. View it"],
+  ] as const)("a paused %s with tokens to claim is linked, and Review can still start another", async (kind, text) => {
+    run.paused = { id: "consolidation-1", kind, scope: { kind: "accounts" }, toClaim: true };
     const user = userEvent.setup();
     render(<ConsolidatePanel form={formWith()} />);
-    expect(screen.getByText(/is paused/)).toHaveTextContent(text);
+    expect(screen.getByText(/tokens to claim/)).toHaveTextContent(text);
     expect(screen.getByRole("link", { name: "View it" })).toHaveAttribute("href", "/run?id=consolidation-1");
     await user.click(review());
     expect(run.openDraft).toHaveBeenCalledWith(REQUEST);
   });
 
   test.each([
-    ["the wallets'", { kind: "accounts" } as const, THIS_SAFE, "A consolidation from your wallets is paused. View it"],
+    [
+      "the wallets'",
+      { kind: "accounts" } as const,
+      THIS_SAFE,
+      "A consolidation from your wallets has tokens to claim. View it",
+    ],
     [
       "another Safe's",
       { kind: "safe", safe: OTHER_SAFE } as const,
       THIS_SAFE,
-      "A consolidation from another Safe is paused. View it",
+      "A consolidation from another Safe has tokens to claim. View it",
     ],
-    ["this Safe's", { kind: "safe", safe: THIS_SAFE } as const, THIS_SAFE, "A consolidation is paused. View it"],
+    [
+      "this Safe's",
+      { kind: "safe", safe: THIS_SAFE } as const,
+      THIS_SAFE,
+      "A consolidation has tokens to claim. View it",
+    ],
     [
       "a Safe's, on the dashboard",
       { kind: "safe", safe: THIS_SAFE } as const,
       undefined,
-      "A consolidation from a Safe is paused. View it",
+      "A consolidation from a Safe has tokens to claim. View it",
     ],
   ])("a paused run that is %s says whose it is", (_, scope, safe, text) => {
-    run.paused = { id: "consolidation-1", kind: "consolidation", scope };
+    run.paused = { id: "consolidation-1", kind: "consolidation", scope, toClaim: true };
     render(<ConsolidatePanel form={formWith()} safe={safe} />);
-    expect(screen.getByText(/is paused/)).toHaveTextContent(text);
+    expect(screen.getByText(/tokens to claim/)).toHaveTextContent(text);
+  });
+
+  test("a paused run without anything to claim isn't mentioned", () => {
+    run.paused = { id: "consolidation-1", kind: "consolidation", scope: { kind: "accounts" }, toClaim: false };
+    render(<ConsolidatePanel form={formWith()} />);
+    expect(screen.queryByRole("link", { name: "View it" })).not.toBeInTheDocument();
   });
 
   test("a paused run is also linked next to the form's reason", () => {
-    run.paused = { id: "consolidation-1", kind: "consolidation", scope: { kind: "accounts" } };
+    run.paused = { id: "consolidation-1", kind: "consolidation", scope: { kind: "accounts" }, toClaim: true };
     render(<ConsolidatePanel form={formWith({ request: null, blockedReason: "Choose a chain and a token." })} />);
-    expect(review()).toHaveAccessibleDescription("Choose a chain and a token. A consolidation is paused. View it");
+    expect(review()).toHaveAccessibleDescription(
+      "Choose a chain and a token. A consolidation has tokens to claim. View it",
+    );
   });
 
   test("an address that isn't theirs is labelled External and shown in full", () => {

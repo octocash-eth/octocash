@@ -315,7 +315,7 @@ function StatusLine({ entry, status }: { entry: HistoryEntry; status: Exclude<Hi
   const action =
     isActive || status === "running"
       ? "View"
-      : !entry.needsAttention
+      : !entry.isUnfinished
         ? null
         : entry.wait
           ? status === "ready-to-continue"
@@ -443,7 +443,7 @@ function DeleteRun({ entry, onDelete, onDeleted }: Pick<HistoryCardProps, "entry
             <DialogTitle>Delete {entry.kind}?</DialogTitle>
             <DialogDescription>
               This will permanently delete this {entry.kind} from your history. This can't be undone.
-              {entry.needsAttention && " You won't be able to finish it."}
+              {entry.isUnfinished && " You won't be able to finish it."}
               {isInSafe && " The request stays in the Safe, where the owners can still execute it."}
             </DialogDescription>
           </DialogHeader>

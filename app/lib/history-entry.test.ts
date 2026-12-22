@@ -125,15 +125,50 @@ describe("status", () => {
     ["partial", { ...consolidation(), status: "partial" as const }, false, "partial", false],
     ["partial, payment not sent", partialPayment, false, "not-sent", false],
     ["completed", consolidation(), false, "completed", false],
-  ])("%s is %s", (_name, state, running, status, needsAttention) => {
+  ])("%s is %s", (_name, state, running, status, isUnfinished) => {
     const entry = entryOf(state, ctx({ running }));
     expect(entry.status).toBe(status);
-    expect(entry.needsAttention).toBe(needsAttention);
+    expect(entry.isUnfinished).toBe(isUnfinished);
+    // Nothing of these waits in a bridge.
+    expect(entry.needsAttention).toBe(false);
     expect(STATUS_LABELS[entry.status]).toBe(
       { running: "In progress", paused: "Paused", partial: "Partial", "not-sent": "Not sent", completed: "Completed" }[
         status as string
       ],
     );
+  });
+
+  describe("needs attention only with money to claim", () => {
+    const burn = (over: Partial<TransactionStep> = {}) =>
+      step("burn", {
+        type: "bridge",
+        status: "success",
+        chainId: 42161,
+        inputTokens: [usdc(100, { chainId: 42161 })],
+        outputToken: usdc(100, { provenance: "burn" }),
+        ...over,
+      });
+    const claim = (over: Partial<TransactionStep> = {}) =>
+      step("claim", {
+        type: "claim",
+        status: "pending",
+        inputTokens: [usdc(100, { provenance: "burn" })],
+        outputToken: usdc(100, { provenance: "claim" }),
+        ...over,
+      });
+    const refused = error(ERROR_CODES.USER_REJECTED, "Transaction cancelled");
+    const lost = error(ERROR_CODES.SEND_UNCERTAIN, "We can't tell if this was sent");
+    test.each([
+      ["bridged, the claim is still to come", [burn(), claim()], "paused", true],
+      ["bridged, the claim was refused", [burn(), claim({ status: "failed", error: refused })], "paused", true],
+      ["the bridge may have been sent", [burn({ status: "failed", error: lost }), claim()], "paused", true],
+      ["the bridge was refused", [burn({ status: "failed", error: refused }), claim()], "paused", false],
+      ["nothing was sent yet", [burn({ status: "pending" }), claim()], "paused", false],
+      ["claimed already", [burn(), claim({ status: "success" }), swap({ status: "failed" })], "paused", false],
+      ["over, the claim was skipped", [burn(), claim({ status: "skipped" })], "partial", false],
+    ] as const)("%s", (_name, plan, status, expected) => {
+      expect(entryOf(consolidation({ plan: [...plan], status })).needsAttention).toBe(expected);
+    });
   });
 
   test("a payment nobody can confirm is not certain, and needs no attention", () => {
@@ -845,7 +880,8 @@ describe("a run that waits in a Safe", () => {
   ])("%o: %s", (wait, status, line) => {
     expect(withWait(wait)).toMatchObject({
       status,
-      needsAttention: true,
+      isUnfinished: true,
+      needsAttention: false,
       wait,
       statusLine: `Swap of USDT on Base: ${line}.`,
     });

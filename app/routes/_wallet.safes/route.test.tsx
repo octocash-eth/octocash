@@ -69,6 +69,7 @@ vi.mock("~/hooks/use-wallet-tokens", () => ({
 }));
 const active = vi.hoisted(() => ({ run: null as { id: string } | null }));
 vi.mock("~/context/run-provider", () => ({ useActiveRun: () => active.run, useOnRunEnd: () => {} }));
+vi.mock("~/components/run/run-bar", () => ({ RunBar: () => null }));
 vi.mock("wagmi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("wagmi")>()),
   useEnsName: () => ({ data: undefined }),

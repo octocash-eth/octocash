@@ -2,6 +2,7 @@ import type { Address } from "viem";
 import { type LiveProgress, withRetry, withSkip } from "~/hooks/use-consolidation-execution";
 import { findRecord } from "~/lib/consolidation-store";
 import type { PlanningPhase } from "~/lib/planning-progress";
+import { hasToClaim, runOutcome } from "~/lib/run-outcome";
 import { type DashboardForm, missingSigners, type RunRequest } from "~/lib/run-record";
 import { type RunScope, runScope } from "~/lib/run-scope";
 import type { ConsolidationState } from "~/lib/types";
@@ -78,6 +79,8 @@ export interface RunSnapshot {
   /** The run this tab is busy with now. */
   runningId: string | null;
   liveProgress: LiveProgress;
+  /** The last run that the person saw stopped: paused or over, on its own page. */
+  seenId: string | null;
   /** The run another tab is busy with. */
   elsewhereId: string | null;
   /** Whether `elsewhereId` has been looked up. */
@@ -105,6 +108,7 @@ const EMPTY: RunSnapshot = {
   startingId: null,
   runningId: null,
   liveProgress: {},
+  seenId: null,
   elsewhereId: null,
   isElsewhereKnown: false,
   startError: null,
@@ -152,8 +156,8 @@ export function missingToGoOn(
 }
 
 /**
- * The last run of this tab when it stopped before it was done. It doesn't keep another run from starting, but it
- * shouldn't go out of sight while money may be halfway.
+ * The last run of this tab when it stopped before it was done. It doesn't keep another run from starting, but
+ * `toClaim` says whether money waits in a bridge.
  */
 export function pausedRunOf(
   { run, runningId, elsewhereId }: RunSnapshot,
@@ -169,7 +173,22 @@ export function pausedRunOf(
   } catch {
     // A record too damaged to say whose it is: it is shown as the accounts'.
   }
-  return { id, kind: stored.kind ?? "consolidation", scope };
+  let toClaim = false;
+  try {
+    toClaim = hasToClaim(stored, runOutcome(stored));
+  } catch {
+    // Nothing certain to say about its money.
+  }
+  return { id, kind: stored.kind ?? "consolidation", scope, toClaim };
+}
+
+/** The last run of this tab when it paused or is over, until the person sees that on its page. */
+export function unseenRunOf(snapshot: RunSnapshot, records: Record<string, ConsolidationState>): string | null {
+  const { run, runningId, seenId } = snapshot;
+  if (!run || runningId !== null || run.state.id === seenId) return null;
+  const status = findRecord(records, run.state.id)?.status;
+  const isOver = status === "completed" || status === "partial";
+  return isOver || pausedRunOf(snapshot, records) ? run.state.id : null;
 }
 
 /** This tab's last run, which is paused. */
@@ -178,6 +197,8 @@ export interface PausedRun {
   kind: "consolidation" | "payment";
   /** Whose money it uses. */
   scope: RunScope;
+  /** Money left over a bridge and still has to be claimed. */
+  toClaim: boolean;
 }
 
 /** What to show for a run, from this tab's snapshot and the stored records. */

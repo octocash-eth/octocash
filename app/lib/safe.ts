@@ -24,6 +24,7 @@ import { multiSendCallOnlyFor } from "~/data/safe-contracts";
 import { getPublicClient, retryOnRateLimit } from "~/lib/public-client";
 import type { SafeProposalRecord } from "~/lib/types";
 import { type Permission, spendPermission } from "./send-permission";
+import { watchWalletRequest } from "./wallet-request";
 
 /**
  * Minimal Gnosis Safe (>=1.3.0) transaction primitives, hand-rolled on viem —
@@ -252,7 +253,9 @@ export async function signSafeTx(
 ): Promise<Hex> {
   const safeTxHash = hashSafeTx(chainId, safe, tx);
   spendPermission(permission, { kind: "sign", chainId, wallet: owner, safe, number: tx.nonce, safeTxHash });
-  return client.signTypedData({ account: owner, ...safeTxTypedData(chainId, safe, tx) });
+  const request = client.signTypedData({ account: owner, ...safeTxTypedData(chainId, safe, tx) });
+  watchWalletRequest(request);
+  return request;
 }
 
 /**

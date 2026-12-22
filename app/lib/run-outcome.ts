@@ -308,6 +308,24 @@ const feedsUnnoted = (bridge: TransactionStep, claim: TransactionStep) =>
   CLAIMS.has(claim.type) &&
   goesAcross(bridge) &&
   isSameToken(bridge.outputToken, claim.outputToken);
+/** Whether money left over a bridge, or may have, and waits for a claim that is still to be made. */
+export function hasToClaim({ plan }: ConsolidationState, { steps }: RunOutcome): boolean {
+  const hasLeft = (bridge: TransactionStep) => {
+    const outcome = steps.get(bridge.id);
+    return goesAcross(bridge) && (outcome?.fate === "done" || outcome?.mayBeSent === true);
+  };
+  return plan.some(
+    (claim) =>
+      CLAIMS.has(claim.type) &&
+      steps.get(claim.id)?.fate === "open" &&
+      plan.some(
+        (bridge) =>
+          hasLeft(bridge) &&
+          (claim.inputTokens.some((input) => input.provenance === bridge.outputToken.provenance) ||
+            feedsUnnoted(bridge, claim)),
+      ),
+  );
+}
 const total = (tokens: TokenAmount[]) => tokens.reduce((sum, { amount }) => sum + amount, 0n);
 
 /** These give exactly what goes in. */

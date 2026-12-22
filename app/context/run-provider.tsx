@@ -20,7 +20,7 @@ import { ACTIVE_RUN_KEY } from "~/lib/run-lock";
 import { type DashboardForm, EMPTY_FORM, involvedTokens, type RunRequest } from "~/lib/run-record";
 import { type RunScope, scopeKey } from "~/lib/run-scope";
 import { type ConsolidationState, ERROR_CODES } from "~/lib/types";
-import { type PausedRun, pausedRunOf, type RunSnapshot, type RunView, viewOf } from "./run-store";
+import { type PausedRun, pausedRunOf, type RunSnapshot, type RunView, unseenRunOf, viewOf } from "./run-store";
 import { getTabRuns, type RunActions, saveRun, type TabRuns, type WalletStatus } from "./tab-runs";
 
 export type { RunPhase, RunView } from "./run-store";
@@ -373,6 +373,19 @@ export function usePausedRun(): PausedRun | null {
     () => null,
   );
   return React.useMemo(() => (key === null ? null : (JSON.parse(key) as PausedRun)), [key]);
+}
+
+/** The last run of this tab when it stopped, paused or over, and that wasn't seen yet. With `isOpen`, it is being looked at. */
+export function useUnseenRun(isOpen: (id: string) => boolean): { id: string } | null {
+  const { store } = useRunContext();
+  const snapshot = React.useSyncExternalStore(store.subscribe, store.get, store.getServer);
+  const records = React.useSyncExternalStore(subscribeToRecords, getRecords, getServerRecords);
+  const id = unseenRunOf(snapshot, records);
+  const isSeen = id !== null && isOpen(id);
+  React.useEffect(() => {
+    if (isSeen) store.set({ seenId: id });
+  }, [store, id, isSeen]);
+  return id === null || isSeen ? null : { id };
 }
 
 /** Calls back when a run of this tab is done, partly done, or stops before that. */
