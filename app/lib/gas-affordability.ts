@@ -1,10 +1,12 @@
-import { formatUnits, isAddressEqual } from "viem";
+import { isAddressEqual } from "viem";
 import { chains } from "~/data/supported-chains";
 import { toAccountsMap } from "./accounts";
 import { getNativeBalance } from "./gas";
 import { fetchMaxFeePerGas } from "./gas-estimation";
 import { gapKey, gasRequirements } from "./gas-requirements";
+import { shortAmount } from "./short-amount";
 import type { ConsolidationState, TransactionStep } from "./types";
+import { formatAddress } from "./utils";
 
 type Destination = NonNullable<TransactionStep["gasTopUpDestinations"]>[number];
 const chainFor = (id: number) => chains[id as keyof typeof chains];
@@ -13,7 +15,7 @@ export class GasFundingRequired extends Error {
   constructor(dest: Destination, amount: bigint) {
     const chain = chainFor(dest.chainId);
     super(
-      `Add ${formatUnits(amount, chain.nativeCurrency.decimals)} ${chain.nativeCurrency.symbol} to ${dest.address} on ${chain.name} and retry. The approved deposit limit stays the same.`,
+      `Add ${shortAmount(amount, chain.nativeCurrency.decimals, "up")} ${chain.nativeCurrency.symbol} to ${formatAddress(dest.address)} on ${chain.name} and retry.`,
     );
   }
 }

@@ -8,6 +8,7 @@ import { estimateFundingGas, fetchMaxFeePerGas, GAS_BUDGETS, type GasContext } f
 import { type GasRefuelQuote, getGasRefuelQuote } from "./gas-refuel";
 import { depositRange, type GasZipChain, getGasZipChains } from "./gas-zip";
 import type { StepGasEstimate, TransactionStep } from "./types";
+import { formatAddress } from "./utils";
 
 type Gap = { chainId: number; walletAddress: Address; deficitWei: bigint };
 interface GasFundingInput {
@@ -68,11 +69,11 @@ function amountToAdd(deficitWei: bigint, decimals: number) {
 function cannotFund(gap: Gap, isRefused: boolean) {
   const { name, nativeCurrency } = chainFor(gap.chainId);
   const reason = isRefused
-    ? `Gas.zip and Delora can't deliver ${nativeCurrency.symbol} to ${name} right now.`
-    : `Your connected wallets can't cover the gas on ${name}.`;
+    ? `We can't get ${nativeCurrency.symbol} for gas to ${name} right now.`
+    : `Not enough gas on ${name}.`;
   const amount = amountToAdd(gap.deficitWei, nativeCurrency.decimals);
   return new Error(
-    `PlanningError: ${reason} Add about ${amount} ${nativeCurrency.symbol} to ${gap.walletAddress} on ${name} and try again.`,
+    `PlanningError: ${reason} Add about ${amount} ${nativeCurrency.symbol} to ${formatAddress(gap.walletAddress)} there and try again.`,
   );
 }
 

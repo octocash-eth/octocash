@@ -48,6 +48,7 @@ import { routeShapeDestinationGas, routeShapeGasBudget } from "./route-shape-gas
 import { getOwnQuote, type OwnQuote } from "./routing";
 import { orderRouteLegs, RouteLegConflictError } from "./routing/route-calls";
 import { assertOneScope, holdersForScope, type RunScope } from "./run-scope";
+import { shortAmount } from "./short-amount";
 import {
   chooseGroupShape,
   decisionFor,
@@ -173,8 +174,8 @@ async function reconcileGasGaps(
       // (their native can't be sent with a quick EOA transfer) — hard error.
       const chainName = chains[group.chainId as keyof typeof chains]?.name ?? `chain ${group.chainId}`;
       throw new Error(
-        `PlanningError: Safe ${group.wallet} holds ${formatGasCostNative(balance)} native on ${chainName} but the ` +
-          `plan spends ${formatGasCostNative(group.nativeSpendWei)}. Reduce the selected native amount.`,
+        `PlanningError: Safe ${formatAddress(group.wallet)} holds ${formatGasCostNative(balance)} native on ${chainName}, ` +
+          `less than the plan spends. Enter a smaller amount.`,
       );
     }
 
@@ -298,10 +299,9 @@ function throwNativeAmountTooSmall(chainId: number, walletAddress: Address, amou
   const chainName = chain?.name ?? `chain ${chainId}`;
   const symbol = chain?.nativeCurrency?.symbol ?? "ETH";
   throw new Error(
-    `The ${symbol} amount selected on ${chainName} from ${walletAddress} ` +
-      `(~${formatGasCostNative(amount)} ${symbol}) is smaller than the gas needed to move it ` +
-      `(~${formatGasCostNative(gasCost)} ${symbol}). Topping up gas to consolidate it would cost ` +
-      `more than it's worth. Deselect ${symbol}, increase its amount, or add more ${symbol} to the wallet.`,
+    `The ${symbol} amount selected on ${chainName} from ${formatAddress(walletAddress)} ` +
+      `(~${formatGasCostNative(amount)}) is smaller than the gas needed to move it ` +
+      `(~${formatGasCostNative(gasCost)}). Deselect it, or use more.`,
   );
 }
 
@@ -448,9 +448,9 @@ async function assertOmnibridgeMinPerTx(
   const below = walletAmounts.find((w) => w.amount < min);
   if (below) {
     throw new Error(
-      `PlanningError: The ${route.symbol} amount from ${below.walletAddress} ` +
-        `(${formatUnits(below.amount, route.decimals)} ${route.symbol}) is below the Omnibridge minimum of ` +
-        `${formatUnits(min, route.decimals)} ${route.symbol} per transaction. Add more value from that wallet.`,
+      `PlanningError: The ${route.symbol} amount from ${formatAddress(below.walletAddress)} ` +
+        `(${shortAmount(below.amount, route.decimals, "down")}) is below the Omnibridge minimum of ` +
+        `${shortAmount(min, route.decimals, "up")}. Use more from that wallet.`,
     );
   }
 }
@@ -534,7 +534,7 @@ async function assertAccountUsableOnChain(
   if (account.kind === "smart") {
     if (!deployedOn(account, chainId)) {
       throw new Error(
-        `SmartAccountNotDeployedError: Smart wallet ${address} has no verified contract code on ${chainName} — ` +
+        `SmartAccountNotDeployedError: Smart wallet ${formatAddress(address)} has no verified contract code on ${chainName} — ` +
           `it can only send and receive on chains where it is deployed.`,
       );
     }
@@ -543,7 +543,7 @@ async function assertAccountUsableOnChain(
     const code = await getPublicClient(chainId).getCode({ address });
     if (code === undefined || code === "0x") {
       throw new Error(
-        `SmartAccountNotDeployedError: Smart wallet ${address} has no contract code on ${chainName} — refusing to route funds there.`,
+        `SmartAccountNotDeployedError: Smart wallet ${formatAddress(address)} has no contract code on ${chainName} — refusing to route funds there.`,
       );
     }
     return;
@@ -701,7 +701,7 @@ async function resolveIntermediateWallet(
   }
 
   throw new Error(
-    `PlanningError: Destination wallet ${destinationWallet} is not connected and no connected wallet found for ${chainName}`,
+    `PlanningError: Destination wallet ${formatAddress(destinationWallet)} is not connected and no connected wallet found for ${chainName}`,
   );
 }
 

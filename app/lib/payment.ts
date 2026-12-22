@@ -1,6 +1,7 @@
 import { type Address, formatUnits, isAddressEqual, zeroAddress } from "viem";
 import { type AccountsMap, accountFor, deployedOn } from "./accounts";
 import { SLIPPAGE_LIMIT } from "./delora";
+import { shortAmount } from "./short-amount";
 import { type ConsolidationState, ERROR_CODES, type StepResult, type TokenAmount, type TransactionStep } from "./types";
 
 /**
@@ -24,7 +25,7 @@ export class PaymentShortfallError extends Error {
     readonly token: Pick<TokenAmount, "symbol" | "decimals" | "chainId">,
   ) {
     super(
-      `PlanningError: You need ${formatUnits(missing, token.decimals)} ${token.symbol ?? "tokens"} more for this payment.`,
+      `PlanningError: You need ${shortAmount(missing, token.decimals, "up")} ${token.symbol ?? "tokens"} more for this payment.`,
     );
     this.name = "PaymentShortfallError";
   }

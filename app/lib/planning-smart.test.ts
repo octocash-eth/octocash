@@ -321,7 +321,7 @@ test("a connected smart wallet cannot donate on a chain without deployment", asy
       undefined,
       smartAccounts([1]),
     ),
-  ).rejects.toThrow(/Your connected wallets can't cover the gas on/);
+  ).rejects.toThrow(/Not enough gas on/);
 });
 
 test("each smart donor reserves one account wrapper before allocating a transfer", async () => {
@@ -346,7 +346,7 @@ test("each smart donor reserves one account wrapper before allocating a transfer
   expect(send.estimatedGas?.gasUnits).toBe(130000n);
   expect(send.estimatedGas?.gasCostWei).toBe(1300000000000n);
   balance = send.inputTokens[0].amount + 1300000000000n - 1n;
-  await expect(plan()).rejects.toThrow(/Your connected wallets can't cover the gas on/);
+  await expect(plan()).rejects.toThrow(/Not enough gas on/);
 });
 
 test("a small regular wallet cannot displace a solvent smart donor on the same chain", async () => {

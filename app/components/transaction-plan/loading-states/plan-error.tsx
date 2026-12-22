@@ -1,8 +1,7 @@
-import { AlertCircle } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Alert, AlertDescription, AlertTitle } from "~/components/ui/alert";
 import { Button } from "~/components/ui/button";
-import { ScrollArea } from "~/components/ui/scroll-area";
+import { WarningBox } from "~/components/ui/warning-box";
+import { planErrorText } from "~/lib/errors";
 
 const COUNTDOWN_SECONDS = 5;
 
@@ -19,7 +18,7 @@ export function PlanError({ error, onRetry, autoRetry = false, attemptNumber }: 
 
   // Reset the countdown whenever a new failure arrives. `attemptNumber` is a
   // monotonic counter from the planning hook; we key on it (not read it) so
-  // consecutive failures restart the timer cleanly. Clicking "Retry now" also
+  // consecutive failures restart the timer cleanly. Clicking the button also
   // routes through this path: refetch fails -> attemptNumber++ -> timer resets.
   useEffect(() => {
     setSecondsLeft(COUNTDOWN_SECONDS);
@@ -35,23 +34,22 @@ export function PlanError({ error, onRetry, autoRetry = false, attemptNumber }: 
     return () => clearTimeout(timer);
   }, [showCountdown, secondsLeft, onRetry]);
 
+  const { title, message } = planErrorText(error);
   return (
-    <Alert variant="destructive">
-      <AlertCircle className="h-4 w-4" />
-      <AlertTitle>Planning Error</AlertTitle>
-      <AlertDescription>
-        <ScrollArea className="max-h-[300px] w-full">
-          <p className="whitespace-pre-wrap break-words pr-3">{error.replace(/^PlanningError:\s*/, "")}</p>
-        </ScrollArea>
-      </AlertDescription>
-      {onRetry !== undefined && (
-        <div className="mt-3 flex items-center gap-2">
-          {showCountdown && <span className="text-sm">Retrying in {secondsLeft}s…</span>}
-          <Button size="sm" onClick={() => onRetry()}>
-            Retry now
-          </Button>
-        </div>
-      )}
-    </Alert>
+    <WarningBox
+      title={title}
+      actions={
+        onRetry !== undefined && (
+          <div className="flex items-center gap-3 max-sm:w-full max-sm:flex-col max-sm:items-stretch max-sm:pr-[3px]">
+            {showCountdown && <span className="text-sm tabular-nums">Retrying in {secondsLeft}s…</span>}
+            <Button onClick={() => onRetry()} className="h-11 px-6 max-sm:h-12">
+              {showCountdown ? "Retry now" : "Try again"}
+            </Button>
+          </div>
+        )
+      }
+    >
+      {message && <p className="wrap-break-word">{message}</p>}
+    </WarningBox>
   );
 }

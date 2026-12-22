@@ -547,6 +547,27 @@ export function createTransactionError(
   };
 }
 
+/** What planning says about these is about a service, and nothing the person can use. */
+const SERVICE_ERRORS = new Set<string>([ERROR_CODES.EXTERNAL_API_ERROR, ERROR_CODES.RPC_ERROR, ERROR_CODES.TIMEOUT]);
+
+/** Why there is no plan: the first sentence is the title, and what to do about it the text. */
+export function planErrorText(error: string): { title: string; message?: string } {
+  const failed = "We couldn't make a plan";
+  const name = /^(\w+Error):\s*/.exec(error);
+  // Libraries put requests and stack traces on the lines after the first.
+  const text = error
+    .slice(name?.[0].length ?? 0)
+    .split("\n")[0]
+    .trim();
+  const isOurs = name !== null && name[1] !== "ExternalAPIError";
+  if (!isOurs && SERVICE_ERRORS.has(createTransactionError(new Error(error)).code))
+    return { title: failed, message: "A service didn't answer. Try again in a moment." };
+  if (!text) return { title: failed };
+  const [, first, rest] = /^(.+?[.!?])\s+(\S.*)$/.exec(text) ?? [null, text, undefined];
+  if (first.length > 90) return { title: failed, message: text };
+  return { title: first.replace(/\.$/, ""), message: rest };
+}
+
 /** These stop before anything is sent, and the person can go on after them. */
 const QUESTIONS = new Set<string>([
   ERROR_CODES.EARLIER_SEND_OPEN,

@@ -1,9 +1,11 @@
-import { type Address, type Chain, formatUnits, type Hex } from "viem";
+import type { Address, Chain, Hex } from "viem";
 import { chains, transports } from "~/data/supported-chains";
 import { getNativeBalance } from "./gas";
 
 import { getDeloraRefuelQuote } from "./gas-delora";
 import { getGasZipRefuelQuote, type QuoteOptions } from "./gas-zip";
+import { shortAmount } from "./short-amount";
+import { formatAddress } from "./utils";
 
 /** A quoted refuel ready to send from the source wallet. */
 export interface GasRefuelQuote {
@@ -114,7 +116,7 @@ export async function waitForRefuelDelivery(
 
   if (missing !== undefined)
     throw new Error(
-      `GAS_TOPUP_TIMEOUT: Still short ${formatUnits(missing, chain.nativeCurrency.decimals)} ${chain.nativeCurrency.symbol} at ${refuel.toAddress} on ${chain.name}. Retry to keep waiting.`,
+      `GAS_TOPUP_TIMEOUT: Still short ${shortAmount(missing, chain.nativeCurrency.decimals, "up")} ${chain.nativeCurrency.symbol} at ${formatAddress(refuel.toAddress)} on ${chain.name}. Retry to keep waiting.`,
     );
   throw new Error("GAS_TOPUP_TIMEOUT: Gas refuel delivery confirmation timed out");
 }

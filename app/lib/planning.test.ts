@@ -1,8 +1,10 @@
 // @vitest-environment node
+
 import { ETH_ADDRESS, USDC_ETHEREUM as USDC_ADDRESS, USDC_OPTIMISM, WALLET, WBTC_ADDRESS } from "test/test-helpers";
 import { type Address, zeroAddress } from "viem";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { TokenAmount, TransactionStep } from "./types";
+import { formatAddress } from "./utils";
 
 // Mock external dependencies BEFORE imports
 vi.mock("./delora");
@@ -2160,7 +2162,7 @@ describe("planConsolidation", () => {
       };
 
       await expect(planConsolidation(sourceTokens, destinationToken, [WALLET])).rejects.toThrow(
-        /PlanningError: Your connected wallets can't cover the gas/,
+        /PlanningError: Not enough gas on/,
       );
       expect(getGasRefuelQuote).not.toHaveBeenCalled();
 
@@ -3968,7 +3970,7 @@ describe("per-wallet funding", () => {
     );
     // Short of 0.0001 ETH: a fifth more, so that a small rise of the fees doesn't stop it again.
     await expect(plan()).rejects.toThrow(
-      `Gas.zip and Delora can't deliver ETH to OP Mainnet right now. Add about 0.00012 ETH to ${WALLET} on OP Mainnet and try again.`,
+      `We can't get ETH for gas to OP Mainnet right now. Add about 0.00012 ETH to ${formatAddress(WALLET)} there and try again.`,
     );
 
     // Refused only because the wallet has too little: that isn't the service.
@@ -3976,7 +3978,7 @@ describe("per-wallet funding", () => {
       new Error("GasRefuelError: GasZipError: Insufficient output at deposit cap"),
     );
     await expect(plan()).rejects.toThrow(
-      `Your connected wallets can't cover the gas on OP Mainnet. Add about 0.00012 ETH to ${WALLET} on OP Mainnet and try again.`,
+      `Not enough gas on OP Mainnet. Add about 0.00012 ETH to ${formatAddress(WALLET)} there and try again.`,
     );
   });
   test("plans the deposit through Delora when Gas.zip can't deliver, from a wallet that can pay it", async () => {
@@ -4023,7 +4025,7 @@ describe("per-wallet funding", () => {
     expect(cap).toBe(10n ** 18n - 300000n * 10000000n);
 
     vi.mocked(getDeloraRefuelQuote).mockRejectedValue(new Error("DeloraRefuelError: Route unavailable"));
-    await expect(plan()).rejects.toThrow(/Gas.zip and Delora can't deliver ETH to OP Mainnet/);
+    await expect(plan()).rejects.toThrow(/We can't get ETH for gas to OP Mainnet/);
     vi.mocked(fetchDeloraPrices).mockResolvedValue(new Map());
   });
   test("100 cannot cover two deposits of 45 plus 6 gas each", async () => {
@@ -4052,7 +4054,7 @@ describe("per-wallet funding", () => {
         minDeliveredWei: 45n * unit,
         tx: { to: donor, data: "0x", value: 45n * unit },
       }));
-    await expect(plan()).rejects.toThrow(/Your connected wallets can't cover the gas on/);
+    await expect(plan()).rejects.toThrow(/Not enough gas on/);
     expect(getGasRefuelQuote).toHaveBeenCalledTimes(2);
   });
 });

@@ -2,6 +2,7 @@ import type { Account, Address, Chain, HttpTransport, WalletClient } from "viem"
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { consumeGenerator, executeWithSkips, makeState, makeStep, makeToken, WALLET } from "../../test/test-helpers";
 import type { ConsolidationState, StepResult, TokenAmount, TransactionStep } from "./types";
+import { formatAddress } from "./utils";
 
 // Mock dependencies BEFORE imports
 // Keep `deriveSwapOutputAmount` real so the verify-before-retry reconcile path
@@ -3267,7 +3268,7 @@ describe("Additional edge cases for complete coverage", () => {
         expect(result.results.bounded.error).toMatchObject({
           code: "GAS_FUNDING_REQUIRED",
           recoverable: true,
-          message: expect.stringContaining(dest),
+          message: expect.stringContaining(formatAddress(dest)),
         });
       });
       test("re-quotes only the remaining shortfall and retains the original cap", async () => {
@@ -3397,7 +3398,7 @@ describe("Additional edge cases for complete coverage", () => {
         });
         const result = await run([funding(8453)]);
         expect(result.status).toBe("paused");
-        expect(result.plan[0].error?.message).toContain(dest);
+        expect(result.plan[0].error?.message).toContain(formatAddress(dest));
         expect(mockWalletClient.sendTransaction).toHaveBeenCalledOnce();
       });
       test.each([90n, 89n])(

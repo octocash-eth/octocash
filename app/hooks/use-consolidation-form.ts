@@ -1,6 +1,6 @@
 import type { RowSelectionState } from "@tanstack/react-table";
 import * as React from "react";
-import { type Address, formatUnits, getAddress, isAddress, parseUnits, zeroAddress } from "viem";
+import { type Address, getAddress, isAddress, parseUnits, zeroAddress } from "viem";
 import {
   type DestinationNote,
   type DestinationSelection,
@@ -17,6 +17,7 @@ import { type AccountsMap, accountFor, controlledChainIds, controlledOn } from "
 import { isRailgunAddress } from "~/lib/railgun";
 import type { DashboardForm, RunRequest } from "~/lib/run-record";
 import type { RunScope } from "~/lib/run-scope";
+import { shortAmount } from "~/lib/short-amount";
 import { capToBalance, getTokenId } from "~/lib/tokens";
 import type { DestinationToken, SourceToken, TokenAmount } from "~/lib/types";
 
@@ -96,7 +97,7 @@ export function checkAmount(value: string, token: TokenAmount): string | null {
   const units = parseUnits(text, token.decimals);
   if (units === 0n) return "Enter an amount above 0";
   if (units > token.amount) {
-    return `More than your balance of ${formatUnits(token.amount, token.decimals)} ${token.symbol}`;
+    return `More than your balance of ${shortAmount(token.amount, token.decimals, "down")} ${token.symbol}`;
   }
   return null;
 }

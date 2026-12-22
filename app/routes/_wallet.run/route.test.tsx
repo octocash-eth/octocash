@@ -423,11 +423,11 @@ describe("review", () => {
       const { state: _state, ...view } = draft();
       const failed = { ...view, phase: "plan-error" as const, attemptCount: 1 };
       const { update } = show({ ...failed, planError: "Not enough ETH in this wallet." });
-      expect(screen.getByText("Not enough ETH in this wallet.")).toBeInTheDocument();
+      expect(screen.getByText("Not enough ETH in this wallet")).toBeInTheDocument();
       expect(document.body.textContent).not.toMatch(/attempt \d/);
       act(() => void vi.advanceTimersByTime(20_000));
       expect(run.actions.replan).not.toHaveBeenCalled();
-      act(() => button("Retry now").click());
+      act(() => button("Try again").click());
       expect(run.actions.replan).toHaveBeenCalledTimes(1);
 
       update({ ...failed, planError: "ExternalAPIError: Delora is down", attemptCount: 2 });
