@@ -2189,10 +2189,15 @@ export class Story {
         .map((move) => ({ ...move, order: orderOf(move) }))
         .sort((a, b) => a.order - b.order);
       for (const [index, later] of found.entries()) {
-        const runs = this.issued
-          .filter(({ hash }) => hash === this.rootOf(later.hash) || hash === later.request)
-          .map(({ run }) => run);
+        const runsOf = (move: Move) =>
+          this.issued
+            .filter(({ hash }) => hash === this.rootOf(move.hash) || hash === move.request)
+            .map(({ run }) => run);
+        const runs = runsOf(later);
         for (const first of found.slice(0, index)) {
+          // Whoever plans the same again wants it again. Only within one run it may not happen twice.
+          const others = runsOf(first);
+          if (runs.length > 0 && others.length > 0 && !runs.some((run) => others.includes(run))) continue;
           const isAgreed = this.agreed.some(
             ({ from, run, wish: about, about: hashes }) =>
               about === wish &&

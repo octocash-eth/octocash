@@ -283,14 +283,19 @@ describe("what finished a step", () => {
     closeSends(`run-${n}`, "swap", hash(n));
   };
 
-  test("is kept with its hash, nonce and block, however old it is, until its block is final", () => {
+  test("is kept with its hash, nonce and block until its block is final, or for a month once its run is over", () => {
     finish(1, { askedAt: Date.now() - 400 * DAY });
     expect(openSends()).toEqual([]);
     const kept = { hashes: [hash(1)], nonce: 5, doneBy: { hash: hash(1), block: 1, blockHash: hash(1001) } };
-    pruneSends([]);
+    pruneSends([{ id: "run-1", createdAt: 1, isOpen: true }]);
     forgetUnsavedSends();
     expect(finishedSends()).toMatchObject([kept]);
     isFinalNow(1);
+    expect(finishedSends()).toEqual([]);
+    finish(2, { askedAt: Date.now() - 40 * DAY });
+    pruneSends([{ id: "run-2", createdAt: 1, isOpen: true }]);
+    expect(finishedSends()).toHaveLength(1);
+    pruneSends([{ id: "run-2", createdAt: 1, isOpen: false }]);
     expect(finishedSends()).toEqual([]);
   });
 
@@ -335,7 +340,7 @@ describe("what finished a step", () => {
     claimProof({ chainId: 1, hash: hash(7) }, { runId: "gone", stepIds: ["swap"] });
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 40 * DAY });
     finish(1);
-    pruneSends([]);
+    pruneSends([{ id: "run-1", createdAt: 1, isOpen: true }]);
     expect(isClaimedByOther({ chainId: 1, hash: hash(7) }, { runId: "run-1", stepIds: ["swap"] }, 1)).toBe("yes");
     vi.useRealTimers();
   });

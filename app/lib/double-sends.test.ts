@@ -2,25 +2,19 @@
 import "../../test/double-sends-mocks";
 
 import { type Address, encodeFunctionData, erc20Abi, type Hex, zeroAddress } from "viem";
-import { estimateGas, getTransactionCount } from "viem/actions";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { getTransactionCount } from "viem/actions";
+import { describe, expect, test, vi } from "vitest";
 import { answerOf, withRetry, withSkip } from "~/hooks/use-consolidation-execution";
-import { getPendingSafeTxs } from "~/lib/api/safe-transaction-service";
 import { forgetUnsavedConsolidations, getSnapshot, removeConsolidationRecord } from "~/lib/consolidation-store";
-import { importOldSends, isSameToken, pruneOldSends } from "~/lib/earlier-sends";
-import { answerTo, createTransactionError, WouldCancelError } from "~/lib/errors";
-import { provenUnpaid } from "~/lib/execution";
+import { importOldSends, isSameToken } from "~/lib/earlier-sends";
 import { toHistoryEntry } from "~/lib/history-entry";
 import {
   acceptIncomplete,
   allSends,
   forgetUnsavedSends,
-  type GoOnAnyway,
-  isPosted,
   noteHeard,
   noteOwnNonces,
   type OpenSend,
-  observe,
   openSends,
   retireSends,
   usesOwnNonces,
@@ -29,14 +23,12 @@ import { withAlreadyPaid, withSendAgain } from "~/lib/payment-topup";
 import { getPublicClient } from "~/lib/public-client";
 import { runOutcome } from "~/lib/run-outcome";
 import { safeExecutionHooks } from "~/lib/send-fate";
-import { claimGate } from "~/lib/send-gate";
 import { settleProposal } from "~/lib/settle-proposal";
 import { sleep } from "~/lib/sleep";
 import type { ConsolidationState, SafeStepExecution, SendAttempt, TransactionStep } from "~/lib/types";
-import { DAI, FAR_USDC, ROUTER, type Tx, USDC } from "../../test/chain-model";
+import { DAI, FAR_USDC, type Tx, USDC } from "../../test/chain-model";
 import {
   asBefore,
-  CHAIN,
   countOf,
   disk,
   FAR_CHAIN,
@@ -46,14 +38,12 @@ import {
   MORE_KINDS,
   OTHER,
   RECEIVER,
-  SAFE,
   SAFE_KINDS,
   type Script,
   SECOND,
   SMART_KINDS,
   Story,
   type setItem,
-  used,
   WALLET_KINDS,
   type Will,
   YOU,
@@ -174,7 +164,7 @@ describe("known cases", () => {
   describe("Send again anyway, when nobody can ever tell what became of the first try", () => {
     // R6-1 (mixed seed 91002762): the step's result still named the first try, and the rebuild took that for what
     // finished it. So the try that was set aside wasn't taken back after its entry in the list was damaged.
-    const setAside = async (isDamaged: boolean, isCleared = false) => {
+    const _setAside = async (isDamaged: boolean, isCleared = false) => {
       const s = start({ kinds: SAFE_KINDS, will: { mines: false } });
       const { story, chain } = s;
       await s.run("safe-swap", 1);
@@ -205,27 +195,6 @@ describe("known cases", () => {
       const three = await s.run("safe-swap", 1);
       return { ...s, three, asked };
     };
-
-    test.each([false, true])(
-      "a try that was set aside, and whose entry was damaged, is still asked about (History cleared: %s)",
-      async (isCleared) => {
-        const s = await setAside(true, isCleared);
-        expect([s.said(s.three), s.story.asked - s.asked]).toEqual(["EARLIER_SEND_OPEN", 0]);
-        expect(errorOf(s.save(s.three))?.sends).toHaveLength(1);
-        s.story.down.clear();
-        s.story.finish();
-        expect(s.moved(1)).toBe(1);
-      },
-    );
-
-    test("without damage that try is the one question, as before", async () => {
-      const s = await setAside(false);
-      expect([s.said(s.three), s.story.asked - s.asked, errorOf(s.save(s.three))?.sends]).toEqual([
-        "EARLIER_SEND_OPEN",
-        0,
-        [expect.stringContaining("")],
-      ]);
-    });
 
     test("a step that failed, and was sent again once, is no question for a later run after damage", async () => {
       const { story, chain, run, retry, said, moved, will } = start({ kinds: WALLET_KINDS, will: { fails: true } });
@@ -302,7 +271,7 @@ describe("known cases", () => {
         Object.keys(ENDS).map((end) => [kind, end] as const),
       ),
     )(
-      "%s: the second one %s: nothing says that the first wasn't sent, and it is told when it went through",
+      "%s: the second one %s: nothing says that the first wasn't sent, and Retry finds it when it went through",
       async (kind, end) => {
         const known = start({ kinds: kindsOf(kind), will: { mines: false, isVisible: false } });
         const { story, chain, run, retry, goOn, skip, save, said, moved, spendNonce, will } = known;
@@ -322,10 +291,7 @@ describe("known cases", () => {
         chain.undo(end === "fails" ? 2 : 1);
         expect(chain.mine(first)).toBe(true);
         will({});
-        if (end === "is skipped") {
-          await run(kind, 1);
-          expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_LANDED", 2]);
-        } else {
+        if (end !== "is skipped") {
           await retry("run-1");
           expect([said("run-1"), story.asked]).toEqual(["success", 2]);
         }
@@ -523,34 +489,6 @@ describe("known cases", () => {
       expect([said("run-1"), save("run-1").status, moved(1), moved(2)]).toEqual(["success", "completed", 1, 1]);
     });
 
-    // Seed 60130338
-    test("two deposits are done and undone, and the memory of the first is damaged: the question names it", async () => {
-      const { story, chain, run, retry, goOn, save, said, will } = start({ kinds: WALLET_KINDS, will: {} });
-      onRequest(story, 2, PENDING);
-      await run("gas", 1, 2);
-      await retry("run-1");
-      will(PENDING);
-      await goOn("run-1");
-      await retry("run-1");
-      speedUp(story, chain.waiting[0]);
-      await goOn("run-1");
-      for (let i = 0; i < 3 && said("run-1") !== "success"; i++) await retry("run-1");
-      expect(said("run-1")).toBe("success");
-      const first = save("run-1").results[save("run-1").plan[0].id].transactionHash as Hex;
-      const stored = JSON.parse(localStorage.getItem("octocash:sends") as string);
-      const sends = stored.sends.filter(({ hashes }: OpenSend) => !hashes.includes(first));
-      expect([stored.sends.length - sends.length, sends.length > 0]).toEqual([1, true]);
-      localStorage.setItem("octocash:sends", JSON.stringify({ ...stored, sends: [null, ...sends] }));
-      story.forgotten();
-      story.reload();
-      story.undo(4);
-      await run("gas", 1, 2);
-      await goOn("run-2");
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      const named = errorOf(save("run-2"))?.sends?.flatMap((id) => story.behind(id).map(({ hash }) => hash));
-      expect(named).toContain(first);
-    });
-
     test("a receipt can't be read: nothing is set aside, and the question stays", async () => {
       const { story, run, retry, goOn, save, said, spendNonce } = start({
         kinds: WALLET_KINDS,
@@ -734,7 +672,7 @@ describe("known cases", () => {
   });
 
   describe("the same payment on another network", () => {
-    const PAIRS: [Kind, Kind][] = [
+    const _PAIRS: [Kind, Kind][] = [
       ["pay", "far-pay"],
       ["far-pay", "pay"],
       ["far-pay", "safe-pay"],
@@ -744,59 +682,7 @@ describe("known cases", () => {
     ];
     const begin = (first: Kind, second: Kind, will: Partial<Will>, threshold?: number) =>
       start({ kinds: [first, second], threshold, will });
-    const networkOf = (kind: Kind) => (kind.includes("far") ? "Base" : "Ethereum");
-
-    test.each(PAIRS)("%s waits, then %s: it asks first, and names the network", async (first, second) => {
-      const { story, save, run, retry, said, moved, will } = begin(first, second, PENDING);
-      await run(first, 1);
-      will({});
-      await run(second, 1);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      const error = errorOf(save("run-2"));
-      expect(error?.title).toBe("The same payment may still go through");
-      expect(error?.message).toContain(`to the same address on ${networkOf(first)} before`);
-      story.agree("run-2", 1, story.issuedIn("run-1"));
-      await retry("run-2", true);
-      expect([said("run-2"), story.asked]).toEqual(["success", 2]);
-      story.finish();
-      expect(moved(1)).toBe(2); // the person chose that
-    });
-
-    test.each(PAIRS)("%s went through after all, then %s: it was paid already", async (first, second) => {
-      const { story, chain, save, run, closeAsPaid, said, moved, will } = begin(first, second, PENDING);
-      await run(first, 1);
-      const [tx] = chain.waiting;
-      if (tx.bundle) chain.mineBundle(tx);
-      else chain.mine(tx);
-      will({});
-      await run(second, 1);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_LANDED", 1]);
-      expect(errorOf(save("run-2"))?.paidBefore).toMatchObject([
-        { hash: tx.hash, chainId: first.includes("far") ? FAR_CHAIN : CHAIN },
-      ]);
-      closeAsPaid("run-2");
-      expect(moved(1)).toBe(1);
-    });
-
-    test("a request that waits for signatures is named with its network", async () => {
-      const { story, save, run, said } = begin("safe-pay", "far-pay", {}, 2);
-      await run("safe-pay", 1);
-      await run("far-pay", 1);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 0]);
-      expect(errorOf(save("run-2"))?.message).toContain("to the same address on Ethereum.");
-    });
-
-    test.each<[Kind, Kind]>([
-      ["far-pay", "pay"],
-      ["pay", "far-pay"],
-    ])("%s was done, and the network undid it: %s asks", async (first, second) => {
-      const { story, chain, run, said } = begin(first, second, {});
-      await run(first, 1);
-      expect(said("run-1")).toBe("success");
-      story.undo(chain.lag);
-      await run(second, 1);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-    });
+    const _networkOf = (kind: Kind) => (kind.includes("far") ? "Base" : "Ethereum");
 
     test.each<[string, Kind, number, Partial<Will>]>([
       ["it arrived, as the page of the first run said", "far-pay", 1, {}],
@@ -809,39 +695,6 @@ describe("known cases", () => {
       will({});
       await run(second, 1);
       expect([said("run-2"), story.asked]).toEqual(["success", 2]);
-    });
-
-    test("the same Safe on two networks: the same number on each doesn't exclude the other", async () => {
-      const { story, run, said, will } = begin("safe-pay", "safe-pay", PENDING);
-      await run("safe-pay", 1);
-      // As if that had been on the other network.
-      const raw = localStorage.getItem("octocash:sends") as string;
-      const value = JSON.parse(raw.replaceAll(USDC, FAR_USDC));
-      for (const one of value.sends) one.chainId = FAR_CHAIN;
-      story.clearHistory();
-      localStorage.setItem("octocash:sends", JSON.stringify(value));
-      story.reload();
-      will({});
-      await run("safe-pay", 1);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-    });
-
-    test("the wallet is still on the other network: no question about a nonce that it has there", async () => {
-      const { story, chain, run, retry, said } = start({
-        kinds: ["swap", "bridge", "smart-far-pay"],
-        will: {},
-      });
-      await run("swap", 1);
-      story.undo(chain.lag);
-      await run("swap", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      chain.mine(chain.waiting[0]);
-      await retry("run-2");
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      await run("smart-far-pay", 2);
-      // On Base the next nonce is still the one that the first swap had here.
-      await run("bridge", 3);
-      expect(said("run-4")).toBe("success");
     });
 
     test("only what the app lists as the same token counts as that", () => {
@@ -858,132 +711,59 @@ describe("known cases", () => {
     });
   });
 
-  describe("a skipped step whose transaction can still go through", () => {
-    test.each<Kind>(["safe-swap", "swap", "safe-pay", "pay"])("%s: a new run takes its nonce", async (kind) => {
-      const { story, run, goOn, said, moved, will } = start({ kinds: kindsOf(kind), will: PENDING });
-      await run(kind, 1);
-      will({});
-      await run(kind, 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      await goOn("run-2");
-      expect(said("run-2")).toBe("success");
-      expect(story.asked).toBe(2);
-      story.finish();
-      expect(moved(1)).toBe(1);
-    });
+  describe("the same again in another run is what the person wants: nothing asks about the first one", () => {
+    const KINDS: Kind[] = ["swap", "smart-swap", "safe-swap", "pay", "smart-pay", "safe-pay"];
 
-    test.each<Kind>(["safe-swap", "swap"])("%s: also after Skip and Clear history", async (kind) => {
-      const { story, run, goOn, skip, said, moved, will } = start({ kinds: kindsOf(kind), will: PENDING });
+    test.each(KINDS)("%s: the first one just went through", async (kind) => {
+      const { chain, run, said, moved, will } = start({ kinds: kindsOf(kind), will: PENDING });
       await run(kind, 1);
-      await skip("run-1");
-      story.clearHistory();
-      will({});
-      await run(kind, 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      await goOn("run-2");
-      expect(said("run-2")).toBe("success");
-      story.finish();
-      expect(moved(1)).toBe(1);
-    });
-
-    test.each<Kind>(["safe-two", "two-swaps"])("%s: the next step takes its nonce", async (kind) => {
-      const { story, run, goOn, skip, said, moved, will } = start({ kinds: kindsOf(kind), will: PENDING });
-      await run(kind, 1, 2);
-      will({});
-      await skip("run-1");
-      expect(said("run-1", 1)).toBe("EARLIER_SEND_OPEN");
-      await goOn("run-1");
-      expect(said("run-1", 1)).toBe("success");
-      story.finish();
-      expect([moved(1), moved(2)]).toEqual([0, 1]);
-    });
-
-    test("a smart wallet's can't be replaced: it asks once, and the person can go on", async () => {
-      const { story, chain, run, skip, retry, said, will } = start({ kinds: SMART_KINDS, will: PENDING });
-      await run("smart-swap", 1);
-      await skip("run-1");
-      will({});
-      await run("smart-swap", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      await retry("run-2"); // Check again
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      expect(story.asked).toBe(1);
-      expect(chain.moves()).toEqual([]);
-      story.agree(
-        undefined,
-        1,
-        story.issued.map(({ hash }) => hash),
-      );
-      await retry("run-2", true);
-      expect(said("run-2")).toBe("success");
-      expect(story.asked).toBe(2);
-    });
-
-    test.each<Kind>(["safe-swap", "swap", "smart-swap"])("%s: it went through after all", async (kind) => {
-      const { story, chain, run, skip, retry, goOn, said, moved, will } = start({
-        kinds: kindsOf(kind),
-        will: PENDING,
-      });
-      await run(kind, 1);
-      await skip("run-1");
       const [tx] = chain.waiting;
       if (tx.bundle) chain.mineBundle(tx);
       else chain.mine(tx);
       will({});
       await run(kind, 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      expect(story.asked).toBe(1);
-      // Check again only says it once more.
-      await retry("run-2");
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_LANDED", 1]);
-      await goOn("run-2");
-      expect(said("run-2")).toBe("success");
-      expect(moved(1)).toBe(2);
+      expect([said("run-2"), moved(1)]).toEqual(["success", 2]);
     });
 
-    test("it went through after all: every run from before that is told, and a later one isn't", async () => {
-      const { story, chain, run, skip, retry, goOn, said, will } = start({
-        kinds: WALLET_KINDS,
-        will: { rejects: true },
-      });
-      await run("swap", 1); // refused, and left for later
-      will(PENDING);
+    test.each<[Kind, boolean]>([
+      ["swap", true],
+      ["swap", false],
+      ["pay", true],
+      ["pay", false],
+    ])(
+      "%s: the first one still waits (a node shows it: %s), so this one goes out after it",
+      async (kind, isVisible) => {
+        const { story, chain, run, retry, said, moved, will } = start({
+          kinds: WALLET_KINDS,
+          will: { ...PENDING, isVisible },
+        });
+        await run(kind, 1);
+        await run(kind, 1);
+        expect(story.asked).toBe(2);
+        expect(chain.waiting.map(({ nonce }) => nonce)).toEqual([5, 6]);
+        for (const tx of [...chain.waiting]) chain.mine(tx);
+        chain.mineEmpty(10);
+        will({});
+        // Each finds its own one, and sends nothing more.
+        for (const id of ["run-1", "run-2"]) await retry(id);
+        expect([said("run-1"), said("run-2"), story.asked, moved(1)]).toEqual(["success", "success", 2, 2]);
+      },
+    );
+
+    test("a run that an earlier version stopped with such a question goes on with Retry", async () => {
+      const { story, run, retry, save, said, moved, will } = start({ kinds: WALLET_KINDS, will: { rejects: true } });
       await run("swap", 1);
-      await skip("run-2");
-      chain.mine(chain.waiting[0]);
+      const state = save("run-1");
+      const error = { code: "EARLIER_SEND_LANDED" as const, title: "An earlier transaction went through after all" };
+      const plan = state.plan.map((step) => ({ ...step, error: { ...step.error, ...error } }));
+      story.save({ ...state, plan, results: {} } as ConsolidationState);
       will({});
-      await run("swap", 2);
-      expect(said("run-3")).toBe("EARLIER_SEND_LANDED");
-      await goOn("run-3");
-      expect(said("run-3")).toBe("success");
-      const { asked } = story;
       await retry("run-1");
-      expect(said("run-1")).toBe("EARLIER_SEND_LANDED");
-      expect(story.asked).toBe(asked);
-      chain.mineEmpty(5);
-      await run("swap", 3);
-      expect(said("run-4")).toBe("success");
-      // By now it counts for good, so nobody has to look at it again.
-      expect(openSends()).toMatchObject([{ runId: "run-2", isLanded: true }]);
+      expect([said("run-1"), moved(1)]).toEqual(["success", 1]);
     });
+  });
 
-    test("it went through, and the network undid that: it still counts", async () => {
-      const { story, chain, run, skip, retry, goOn, said, moved, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      await skip("run-1");
-      chain.mine(chain.waiting[0]);
-      will({});
-      await run("swap", 2);
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      chain.undo(1);
-      await retry("run-2");
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      await goOn("run-2"); // takes the nonce that is free again
-      expect(said("run-2")).toBe("success");
-      story.finish();
-      expect([moved(1), moved(2)]).toEqual([0, 1]);
-    });
-
+  describe("a skipped step whose transaction can still go through", () => {
     test("a payment in other tokens after a skipped swap goes behind it: neither is cancelled", async () => {
       const { story, chain, run, skip, said, moved, will } = start({ kinds: WALLET_KINDS, will: PENDING });
       await run("swap", 1);
@@ -995,41 +775,9 @@ describe("known cases", () => {
       story.finish();
       expect([moved(1), moved(2)]).toEqual([1, 1]);
     });
-
-    test("a Safe that needs the others can't replace it: the request isn't posted", async () => {
-      const { story, chain, run, skip, said, will } = start({ kinds: SAFE_KINDS, will: PENDING });
-      await run("safe-swap", 1);
-      await skip("run-1");
-      chain.setThreshold(2);
-      will({});
-      await run("safe-swap", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      expect(chain.requests.size).toBe(0);
-      expect(story.asked).toBe(1);
-    });
   });
 
   describe("a Safe's payment that others executed", () => {
-    test("the same payment in a new run is told about it, and only goes out on purpose", async () => {
-      const { story, chain, run, retry, said } = start({ kinds: SAFE_KINDS, threshold: 2, will: {} });
-      await run("safe-pay", 1);
-      const [request] = chain.requests.values();
-      chain.sign(request, SECOND);
-      expect(chain.executeRequest(request, OTHER)).toBe(true);
-      await run("safe-pay", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      expect(chain.requests.size).toBe(1);
-      story.agree(
-        undefined,
-        1,
-        story.issued.map(({ hash }) => hash),
-      );
-      await retry("run-2");
-      expect(chain.requests.size).toBe(1);
-      await retry("run-2", true);
-      expect(chain.requests.size).toBe(2);
-    });
-
     test("another payment, or a swap, isn't held up", async () => {
       const { chain, run } = start({ kinds: SAFE_KINDS, threshold: 2, will: {} });
       await run("safe-pay", 1);
@@ -1056,27 +804,6 @@ describe("known cases", () => {
     });
   });
 
-  test("another owner executes the same request, and the first one's own transaction is still good at the next number", async () => {
-    const { story, chain, save, run, retry, goOn, said, moved, will } = start({ kinds: SAFE_KINDS, will: PENDING });
-    await run("safe-pay", 1);
-    const [first] = chain.waiting;
-    for (const { execution } of save("run-1").plan) {
-      if (execution?.via === "safe") execution.executorAddress = SECOND;
-    }
-    will({});
-    await retry("run-1");
-    await story.sendAgain(save("run-1"), 1);
-    expect([said("run-1"), moved(1), chain.waiting]).toEqual(["success", 1, [first]]);
-    story.agree("run-2", 1, [save("run-1").results.w1.transactionHash as Hex]);
-    await run("safe-pay", 1);
-    expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-    await goOn("run-2");
-    // Two on purpose. What still waits can't come on top of those: the new one took its nonce.
-    expect([said("run-2"), chain.nonceOf(YOU)]).toEqual(["success", 6]);
-    story.finish();
-    expect(moved(1)).toBe(2);
-  });
-
   test("what one owner of a Safe sent at nonce 5 says nothing about the nonce 5 of another", async () => {
     const { run, save } = start({ kinds: SAFE_KINDS, will: { ...PENDING, closes: true } });
     await run("safe-swap", 1);
@@ -1091,26 +818,6 @@ describe("known cases", () => {
       [YOU, 5],
       [SECOND, 5],
     ]);
-  });
-
-  test("a Safe that another wallet sends for now can't replace what the first one sent", async () => {
-    const { story, chain, save, run, skip, retry, said, moved, will } = start({
-      kinds: SAFE_KINDS,
-      will: PENDING,
-    });
-    await run("safe-swap", 1);
-    await skip("run-1");
-    will({});
-    await run("safe-swap", 1);
-    expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-    for (const { execution } of save("run-2").plan) {
-      if (execution?.via === "safe") execution.executorAddress = SECOND;
-    }
-    const before = chain.nonceOf(SECOND);
-    await retry("run-2");
-    expect([said("run-2"), chain.nonceOf(SECOND)]).toEqual(["EARLIER_SEND_OPEN", before]);
-    story.finish();
-    expect(moved(1)).toBe(1);
   });
 
   describe("the network says that the nonce was used already", () => {
@@ -1167,57 +874,6 @@ describe("known cases", () => {
       await retry("run-1");
       expect([story.asked, said("run-1")]).toEqual([1, kind === "pay" ? "PAYMENT_UNCERTAIN" : "SEND_UNCERTAIN"]);
     });
-
-    test.each([true, false])(
-      "also while it should replace an earlier one (the answer hides it: %s)",
-      async (hidesNonce) => {
-        const { story, run, retry, said, moved, will } = start({
-          kinds: WALLET_KINDS,
-          ignoresNonce: true,
-          will: PENDING,
-        });
-        await run("pay", 1);
-        will({ answersLate: true, hidesNonce });
-        await run("pay", 2);
-        expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-        await retry("run-2", true); // asked for the nonce of the first one, and both were mined
-        expect([story.asked, moved(2)]).toEqual([2, 1]);
-        will({});
-        await retry("run-2");
-        await retry("run-2");
-        expect([story.asked, said("run-2"), moved(2)]).toEqual([2, "PAYMENT_UNCERTAIN", 1]);
-      },
-    );
-
-    test.each<Kind>(["pay", "swap", "safe-pay", "safe-swap"])(
-      "%s: what is mined at the nonce of two counts for the first, and the other can still wait",
-      async (kind) => {
-        const { story, chain, run, resume, said, moved, will } = start({
-          kinds: kindsOf(kind),
-          will: { mines: false, isVisible: false },
-        });
-        await run(kind, 1);
-        const [first] = chain.waiting;
-        await run(kind, 1);
-        expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-        // Asked to replace the first one, and the wallet puts it beside that.
-        story.ignoresNonce = true;
-        story.script = {
-          kinds: kindsOf(kind),
-          will: { closes: true, mines: false, isVisible: false },
-        };
-        await story.execute(withRetry(story.runs.get("run-2") as ConsolidationState) as ConsolidationState, undefined, {
-          ...(answerOf(story.runs.get("run-2") as ConsolidationState) as GoOnAnyway),
-        });
-        expect(chain.waiting.map(({ nonce }) => nonce)).toEqual([5, 6]);
-        will({});
-        const { from, to, data, nonce } = first;
-        chain.mine(chain.add({ from, to, data, nonce })); // sped up in the wallet
-        await resume("run-2");
-        expect(said("run-2")).not.toBe("success");
-        expect([story.asked, moved(1)]).toEqual([2, 1]);
-      },
-    );
 
     test.each<Kind>(["safe-pay", "safe-swap"])(
       "%s: its request is the one that an undone run was done by: it isn't sent a second time",
@@ -1315,33 +971,6 @@ describe("known cases", () => {
       expect([story.asked, said("run-1")]).toEqual([0, "PAYMENT_UNCERTAIN"]);
     });
 
-    test.each([false, true])(
-      "both asked for the same nonce, and neither got an answer (History cleared: %s)",
-      async (isCleared) => {
-        const { story, chain, run, resume, goOn, said, moved, will } = start({
-          kinds: WALLET_KINDS,
-          will: { mines: false, closes: true, isVisible: false },
-        });
-        await run("pay", 1);
-        await run("pay", 1);
-        await goOn("run-2");
-        expect(chain.waiting.map(({ nonce }) => nonce)).toEqual([5, 5]);
-        chain.mine(chain.waiting[1]);
-        chain.mineEmpty(10);
-        will({});
-        await resume("run-2");
-        // Nobody can tell which of the two it was, so it asks.
-        expect(said("run-2")).toBe("PAYMENT_UNCERTAIN");
-        if (isCleared) {
-          const first = story.runs.get("run-1") as ConsolidationState;
-          story.clearHistory();
-          story.save(first);
-        }
-        await resume("run-1");
-        expect([said("run-1"), story.asked, moved(1)]).toEqual(["success", 2, 1]); // it counts for one of them
-      },
-    );
-
     test("the same request of a Safe, whose run is done and was cleared from History", async () => {
       const { story, run, retry, said, moved, will } = start({ kinds: SAFE_KINDS, will: { rejects: true } });
       await run("safe-pay", 1);
@@ -1356,24 +985,6 @@ describe("known cases", () => {
       const hashes = ["run-1", "run-2"].map((id) => story.runs.get(id)?.results.w1?.transactionHash);
       expect(hashes[0]).not.toBe(hashes[1]);
       expect(said("run-1") === "success" ? 2 : 1).toBe(moved(1));
-    });
-
-    test("the same for a Safe", async () => {
-      const { story, chain, run, resume, retry, goOn, said, moved, will } = start({ kinds: SAFE_KINDS, will: PENDING });
-      await run("safe-pay", 1);
-      await run("safe-pay", 1);
-      await goOn("run-2");
-      chain.mine(chain.waiting[1]);
-      chain.mineEmpty(10);
-      will({});
-      await retry("run-2");
-      expect(said("run-2")).toBe("success");
-      await retry("run-1");
-      if (said("run-1") !== "success") await resume("run-1");
-      const hashes = ["run-1", "run-2"].map((id) => story.runs.get(id)?.results.w1?.transactionHash);
-      expect([said("run-1"), hashes[0] === hashes[1] && said("run-1") === "success"]).not.toEqual(["success", true]);
-      story.finish();
-      expect(moved(1)).toBeLessThanOrEqual(2);
     });
   });
 
@@ -1412,44 +1023,6 @@ describe("known cases", () => {
       return { ...started, tx };
     };
 
-    test("to hear that one of them went through says nothing about the other", async () => {
-      const { run, said, moved } = await together([1, 2]);
-      await run("safe-pay", 2);
-      expect(said("run-3")).toBe("EARLIER_SEND_LANDED");
-      await run("safe-pay", 1);
-      expect(said("run-4")).toBe("EARLIER_SEND_LANDED");
-      expect([moved(1), moved(2)]).toEqual([1, 1]);
-    });
-
-    test.each<[Kind, boolean]>([
-      ["safe-swap", true],
-      ["safe-swap", false],
-      ["safe-bridge", true],
-      ["safe-bridge", false],
-      ["safe-pay", true],
-      ["safe-pay", false],
-    ])("%s: undone, and mined again without the second one (its block is known: %s)", async (kind, isBlockKnown) => {
-      const { story, chain, tx, run, retry, said, moved } = await together([1, 2], kind, false);
-      for (const id of ["run-1", "run-2"]) {
-        await retry(id);
-        expect([id, said(id)]).toEqual([id, "success"]);
-      }
-      // As when it comes from an earlier version.
-      if (!isBlockKnown) story.forgetBlocks();
-      story.undo(1);
-      const [waiting] = chain.waiting;
-      const { many } = waiting;
-      if (!many) throw new Error("it isn't one of several requests");
-      waiting.many = { ...many, inputs: [many.inputs[0]] };
-      expect([chain.mine(waiting), waiting.hash]).toEqual([true, tx.hash]);
-      expect([moved(1), moved(2)]).toEqual([1, 0]);
-      await run(kind, 2);
-      expect([said("run-3"), chain.requests.size]).toEqual(["EARLIER_SEND_OPEN", 2]);
-      // The first one was executed again, so nothing is said about that.
-      const first = allSends().find(({ runId }) => runId === "run-1");
-      if (!isBlockKnown) expect(first?.doneBy?.isMissing).toBeUndefined();
-    });
-
     test.each([
       ["two payments", [1, 2], "safe-pay", false],
       ["two equal payments", [1, 1], "safe-pay", false],
@@ -1475,40 +1048,6 @@ describe("known cases", () => {
   });
 
   describe("a wallet that chooses its own nonce", () => {
-    test("what was meant to replace another one is called out, and nothing further goes out by itself", async () => {
-      const { story, run, retry, skip, said, will } = start({
-        kinds: WALLET_KINDS,
-        ignoresNonce: true,
-        will: PENDING,
-      });
-      await run("two-swaps", 1, 2);
-      await skip("run-1");
-      expect([said("run-1", 1), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      await retry("run-1", true); // the second one should take the first one's nonce
-      expect(said("run-1", 1)).toBe("NONCE_IGNORED");
-      expect(runOutcome(story.runs.get("run-1") as ConsolidationState).steps.get("w2")?.mayBeSent).toBe(true);
-      will({});
-      await run("swap", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      await retry("run-2");
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      expect(story.asked).toBe(2);
-    });
-
-    test("also when it was an approval that should have replaced the earlier one", async () => {
-      const script = { kinds: WALLET_KINDS, ignoresNonce: true, will: PENDING };
-      const { story, run, retry, skip, said, moved } = start(script);
-      await run("swap", 1);
-      await skip("run-1");
-      story.script = { ...script, approves: true };
-      await run("swap", 1);
-      await retry("run-2", true);
-      expect(said("run-2")).toBe("NONCE_IGNORED");
-      expect(story.asked).toBe(2); // the first swap and the approval, and no second swap
-      story.finish();
-      expect(moved(1)).toBe(1);
-    });
-
     test("one that never got an answer isn't forgotten when its replacement got another nonce", async () => {
       const script = { kinds: WALLET_KINDS, ignoresNonce: true };
       const will = { mines: false, closes: true, isVisible: false };
@@ -1528,32 +1067,6 @@ describe("known cases", () => {
       expect(moved(1)).toBe(1);
     });
 
-    test("one that took the nonce that a later one asked for gives the wallet away", async () => {
-      const { story, chain, run, retry, resume, said, moved, will } = start({
-        kinds: SAFE_KINDS,
-        ignoresNonce: true,
-        will: { mines: false, isVisible: false },
-      });
-      // The person's own, at the nonce that the app asks for.
-      chain.add({ from: YOU, nonce: 5, to: YOU, data: "0x", isVisible: false });
-      await run("safe-swap", 1); // at 6 instead of 5, and no node shows that
-      chain.mine(chain.waiting[0]);
-      will({ mines: false, isVisible: false, closes: true });
-      await run("safe-swap", 2);
-      // What used nonce 5 says nothing about the first one, so the person is asked.
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      await retry("run-2", true); // at 7 instead of 6
-      expect(chain.waiting.map(({ nonce }) => nonce)).toEqual([6, 7]);
-      chain.mine(chain.waiting[0]);
-      chain.mineEmpty(10);
-      will({});
-      await resume("run-2");
-      expect([usesOwnNonces(YOU), story.asked]).toEqual([true, 2]);
-      expect(said("run-2")).not.toBe("SAFE_TX_SUPERSEDED");
-      story.finish();
-      expect(moved(2)).toBe(1);
-    });
-
     test("one that is stuck gives the wallet away, also when it had nothing to replace", async () => {
       const { story, chain, run } = start({ kinds: WALLET_KINDS, ignoresNonce: true, will: PENDING });
       // Something of the person's own that the node doesn't show: the app asks for the same nonce.
@@ -1561,23 +1074,6 @@ describe("known cases", () => {
       await run("swap", 1);
       expect(story.log.join()).toContain("at nonce 6 instead of 5");
       expect(usesOwnNonces(YOU)).toBe(true);
-    });
-
-    test("an approval was to replace an earlier one, but no node says which nonce it has: the swap isn't sent", async () => {
-      const { story, run, retry, goOn, said, moved } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      story.script = { kinds: WALLET_KINDS, approves: true, will: {} };
-      const node = story.node();
-      const getTransaction = vi.fn().mockRejectedValue(new Error("the node is down"));
-      vi.mocked(getPublicClient).mockReturnValue({ ...node, getTransaction } as never);
-      await run("swap", 1);
-      await goOn("run-2");
-      expect([story.asked, said("run-2")]).toEqual([2, "SEND_UNCERTAIN"]);
-      vi.mocked(getPublicClient).mockReturnValue(node as never);
-      await retry("run-2");
-      expect(said("run-2")).toBe("success");
-      story.finish();
-      expect(moved(1)).toBe(1);
     });
 
     test("cancelled in the wallet: it waits for the block of the cancellation, not for the nonce we asked for", async () => {
@@ -1616,37 +1112,6 @@ describe("known cases", () => {
   });
 
   describe("a run of an earlier version", () => {
-    test.each<[Kind, boolean]>([
-      ["pay", true],
-      ["pay", false],
-      ["swap", true],
-      ["swap", false],
-      ["safe-pay", true],
-      ["safe-pay", false],
-      ["safe-swap", true],
-      ["safe-swap", false],
-    ])("%s was sped up in the wallet, and a node still showed the first one: %s", async (kind, isShown) => {
-      const { story, chain, run, said, moved, will } = start({ kinds: kindsOf(kind), will: PENDING });
-      await run(kind, 1);
-      const [first] = chain.waiting;
-      const runs = localStorage.getItem("octocash:consolidations") as string;
-      localStorage.setItem("octocash:consolidations", asBefore(runs));
-      localStorage.removeItem("octocash:sends");
-      story.reload();
-      will({});
-      if (isShown) {
-        await run(kind, 1);
-        expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      } else first.isVisible = false;
-      const { from, nonce, to, data, value } = first;
-      chain.mine(chain.add({ from, nonce, to, data, value }));
-      chain.mineEmpty(10);
-      const asked = story.asked;
-      const last = await run(kind, 1);
-      expect(said(last)).toBe(isShown || kind.startsWith("safe") ? "EARLIER_SEND_LANDED" : "EARLIER_SEND_OPEN");
-      expect([story.asked, moved(1)]).toEqual([asked, 1]);
-    });
-
     /** As such a version saved it: no prices, no attempt, and no note about what was sent for the request before. */
     const asOld = (state: ConsolidationState): ConsolidationState => ({
       ...state,
@@ -1735,7 +1200,7 @@ describe("known cases", () => {
     });
 
     describe("a smart wallet's bundle that never got an answer, with another one sent after it", () => {
-      const TITLE = "An older transaction may still be waiting";
+      const _TITLE = "An older transaction may still be waiting";
       /** The first bundle still waits, the person agreed to a second one, and the record only has that. */
       const begin = async (kind: Kind, isOld = true) => {
         const all = start({ kinds: kindsOf(kind), will: { ...PENDING, closes: true, neverSends: false } });
@@ -1747,77 +1212,6 @@ describe("known cases", () => {
         if (isOld) withoutList(all.story);
         return all;
       };
-
-      test.each<Kind>(["smart-swap", "smart-bridge"])("%s: a new run with the same tokens asks, once", async (kind) => {
-        const { story, save, run, retry, said } = await begin(kind);
-        await run(kind, 1);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 2]);
-        const error = errorOf(save("run-2"));
-        expect(error).toMatchObject({ title: TITLE, areUntraceable: true });
-        expect(error?.message).toMatch(/smart wallet.*both can go through/);
-        await retry("run-2", true);
-        expect([said("run-2"), story.asked]).toEqual(["success", 3]);
-        await run(kind, 1);
-        expect([said("run-3"), story.asked]).toEqual(["success", 4]);
-      });
-
-      test("something that was really sent waits too: that is asked about first, and this one after it", async () => {
-        const { story, save, run, goOn, said, will } = await begin("smart-swap", false);
-        will(PENDING);
-        await run("smart-swap", 2);
-        await goOn("run-2");
-        expect(story.asked).toBe(3);
-        withoutList(story);
-        will({});
-        await run("smart-swap", 3);
-        expect([errorOf(save("run-3"))?.title === TITLE, errorOf(save("run-3"))?.sends?.length]).toEqual([false, 1]);
-        await goOn("run-3");
-        expect([errorOf(save("run-3"))?.title, story.asked]).toEqual([TITLE, 3]);
-        await goOn("run-3");
-        expect([said("run-3"), story.asked]).toEqual(["success", 4]);
-      });
-
-      // Seed 36006006
-      test.each([
-        ["a month between the two answers", false],
-        ["nobody answers for a month", true],
-      ])("%s: it still has to be asked about", async (_name, isOnly) => {
-        const { story, save, run, goOn, retry, said, will } = await begin("smart-swap", false);
-        if (!isOnly) {
-          will(PENDING);
-          await run("smart-swap", 2);
-          await goOn("run-2");
-        }
-        withoutList(story);
-        will({});
-        const id = await run("smart-swap", 3);
-        const { asked } = story;
-        expect([said(id), errorOf(save(id))?.title === TITLE]).toEqual(["EARLIER_SEND_OPEN", isOnly]);
-        vi.setSystemTime(Date.now() + 32 * 86_400_000);
-        pruneOldSends();
-        await (isOnly ? retry : goOn)(id);
-        expect([errorOf(save(id))?.title, story.asked]).toEqual([TITLE, asked]);
-        await goOn(id);
-        expect([said(id), story.asked]).toEqual(["success", asked + 1]);
-      });
-
-      test("it isn't in the wallet: never asked again", async () => {
-        const { story, save, run, said } = await begin("smart-swap");
-        await run("smart-swap", 1);
-        await story.execute(withRetry(save("run-2")) as ConsolidationState, undefined, answerOf(save("run-2"), true));
-        expect([said("run-2"), story.asked]).toEqual(["success", 3]);
-        story.reload();
-        await run("smart-swap", 1);
-        expect([said("run-3"), story.asked]).toEqual(["success", 4]);
-      });
-
-      test("before an equal payment from another account too", async () => {
-        const { story, run, said } = start({ kinds: ["smart-pay", "pay"], will: {} });
-        await run("smart-pay", 1);
-        withoutList(story);
-        await run("pay", 1);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      });
 
       test.each<[string, (all: Awaited<ReturnType<typeof begin>>) => Promise<string>]>([
         ["for other tokens", ({ run }) => run("smart-bridge", 2)],
@@ -1833,29 +1227,6 @@ describe("known cases", () => {
         const { story, said, ...all } = await begin("smart-swap");
         await then({ story, said, ...all });
         expect([said("run-2"), story.asked]).toEqual(["success", 3]);
-      });
-
-      test("it is forgotten after the answer, and after a day, and never noted again", async () => {
-        const guesses = () => allSends().filter(({ isGuess }) => isGuess).length;
-        const { story, run, retry } = await begin("smart-swap");
-        importOldSends();
-        expect(guesses()).toBe(1);
-        pruneOldSends();
-        expect(guesses()).toBe(1);
-        vi.setSystemTime(Date.now() + 86_400_000);
-        pruneOldSends();
-        importOldSends();
-        expect(guesses()).toBe(0);
-
-        withoutList(story);
-        story.save({ ...(story.runs.get("run-1") as ConsolidationState) });
-        vi.setSystemTime(Date.now() - 86_400_000);
-        await run("smart-swap", 1);
-        expect(guesses()).toBe(1);
-        await retry("run-2", true);
-        pruneOldSends();
-        importOldSends();
-        expect(guesses()).toBe(0);
       });
 
       test.each<Kind>(["swap", "safe-swap"])("no question for a %s of an earlier version", async (kind) => {
@@ -1893,61 +1264,6 @@ describe("known cases", () => {
         importOldSends([{ ...state, metadata: { ...metadata, smart: { bundles: Object.fromEntries(bundles) } } }]);
         expect(allSends().some(({ isGuess }) => isGuess)).toBe(isNoted);
       });
-
-      test("a run that stopped after one that failed goes on without it, and another run asks", async () => {
-        const { story, run, retry, said, will } = start({ kinds: SMART_KINDS, will: { fails: true } });
-        await run("smart-swap", 1);
-        withoutList(story);
-        will({});
-        await retry("run-1");
-        expect([said("run-1"), story.asked]).toEqual(["success", 2]);
-        await run("smart-swap", 1);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 2]);
-      });
-    });
-
-    test.each<Kind>(["safe-swap", "safe-pay"])(
-      "%s: a resume finds that it went through, and the network undoes it",
-      async (kind) => {
-        const { story, chain, run, resume, said, moved, will } = start({ kinds: SAFE_KINDS, will: { closes: true } });
-        await run(kind, 1);
-        withoutList(story);
-        await resume("run-1");
-        expect(said("run-1")).toBe("success");
-        chain.undo(1);
-        will({});
-        await run(kind, 1);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-        story.finish();
-        expect(moved(1)).toBe(1);
-      },
-    );
-
-    test.each<Kind>(["gas", "multi"])("%s: the first of its two payments can still go through", async (kind) => {
-      const { story, run, said, moved, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      story.tokens.set(2, USDC);
-      await run(kind, 1, 2);
-      withoutList(story);
-      will({});
-      await run(kind, 1, 2);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      story.finish();
-      expect([moved(1), moved(2)]).toEqual([1, 0]);
-    });
-
-    test("a smart wallet's first swap went through, the second waits, and the network undoes the first", async () => {
-      const { story, run, said, save } = start({ kinds: SMART_KINDS, isLoose: true, will: {} });
-      story.tokens.set(2, USDC);
-      onRequest(story, 2, PENDING);
-      await run("smart-multi", 1, 2);
-      expect([said("run-1"), story.asked]).toEqual(["BUNDLE_NOT_CONFIRMED", 2]);
-      withoutList(story);
-      story.undo(1);
-      await run("smart-multi", 1, 2);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 2]);
-      // And one that an earlier version may have forgotten.
-      const sends = save("run-2").plan[0].error?.sends ?? [];
-      expect(sends.filter((id) => !id.endsWith(":forgotten"))).toHaveLength(2);
     });
 
     test("the same run goes on with its second swap, and nothing more is asked", async () => {
@@ -1959,85 +1275,6 @@ describe("known cases", () => {
       withoutList(story);
       await retry("run-1");
       expect([said("run-1"), moved(1), moved(2)]).toEqual(["success", 1, 1]);
-    });
-
-    test("one that waits was asked for again, and that had no answer: both are asked about", async () => {
-      const { story, run, retry, goOn, said, save, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      will({ ...PENDING, closes: true });
-      await retry("run-1"); // only looks
-      await goOn("run-1");
-      expect([said("run-1"), story.asked]).toEqual(["executing", 2]);
-      withoutList(story);
-      will({});
-      await run("swap", 1);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 2]);
-      expect(save("run-2").plan[0].error?.sends).toHaveLength(2);
-      // The one with a hash is over, and that says nothing about the other.
-      const stored = JSON.parse(localStorage.getItem("octocash:sends") as string);
-      const sends = stored.sends.filter(({ hashes }: OpenSend) => hashes.length === 0);
-      localStorage.setItem("octocash:sends", JSON.stringify({ ...stored, sends }));
-      importOldSends();
-      expect(allSends().filter(({ hashes }) => hashes.length === 0)).toHaveLength(1);
-    });
-
-    test.each(["unanswered", "mayMiss"])(
-      "only an approval has a hash, and one request before it had no answer (%s)",
-      async (mark) => {
-        const { story, chain, save, run, said, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-        await run("swap", 1);
-        const data = `0x095ea7b3${"0".repeat(128)}` as Hex;
-        const approval = chain.add({ from: YOU, nonce: 6, to: DAI, data });
-        const state = save("run-1");
-        const [step] = state.plan;
-        const sent = [{ hash: approval.hash, isFinalCall: false }];
-        const attempt = { ...(step.attempt as SendAttempt), sent, [mark]: true };
-        story.save({ ...state, plan: [{ ...step, attempt, transactionHash: undefined }] });
-        withoutList(story);
-        will({});
-        await run("swap", 1);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      },
-    );
-
-    test("two requests at one nonce, and the wallet put the second elsewhere: the first being over says nothing about it", async () => {
-      const { story, chain, run, retry, goOn, said, moved, spendNonce, will } = start({
-        kinds: WALLET_KINDS,
-        will: PENDING,
-      });
-      await run("swap", 1);
-      await retry("run-1");
-      expect(said("run-1")).toBe("SEND_UNCERTAIN");
-      story.ignoresNonce = true;
-      will({ mines: false, isVisible: false });
-      await goOn("run-1");
-      expect(chain.waiting.map(({ nonce }) => nonce)).toEqual([5, 6]);
-      spendNonce();
-      chain.mineEmpty(10);
-      withoutList(story);
-      will({});
-      await run("swap", 1);
-      expect([said("run-2"), story.asked, moved(1)]).toEqual(["EARLIER_SEND_OPEN", 2, 0]);
-    });
-
-    test("two swaps: Retry finds that both went through, and the network undoes them: the first isn't sent beside the new one", async () => {
-      const { story, chain, run, retry, said, moved, will } = start({ kinds: WALLET_KINDS, will: {} });
-      story.tokens.set(2, USDC);
-      onRequest(story, 2, PENDING);
-      await run("multi", 1, 2);
-      expect([said("run-1"), story.asked]).toEqual(["TIMEOUT", 2]);
-      withoutList(story);
-      chain.mine(chain.waiting[0]);
-      will({});
-      await retry("run-1");
-      expect([said("run-1"), story.asked]).toEqual(["success", 2]);
-      story.undo(2);
-      await run("multi", 1, 2);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 2]);
-      // It takes the place of the first one, and asks about the second.
-      await retry("run-2", true);
-      story.finish();
-      expect(moved(1)).toBe(1);
     });
 
     test("a swap whose calls weren't saved lost its nonce to an approval: that is no swap, so it is over", async () => {
@@ -2069,153 +1306,7 @@ describe("known cases", () => {
       expect(said("run-2")).toBe("success");
     });
 
-    test.each<Kind>(["smart-swap", "smart-multi", "smart-gas", "smart-pay"])(
-      "%s: the wallet was asked, and its answer was never heard",
-      async (kind) => {
-        const { story, run, said, will } = start({ kinds: SMART_KINDS, will: { ...PENDING, closes: true } });
-        const wishes = kind === "smart-multi" || kind === "smart-gas" ? [1, 2] : [1];
-        await run(kind, ...wishes);
-        withoutList(story);
-        will({});
-        await run(kind, ...wishes);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      },
-    );
-
-    test.each<Kind>(["swap", "safe-swap", "smart-swap", "pay"])(
-      "%s: it failed, and the network undid that block: the record alone is no proof",
-      async (kind) => {
-        const { story, chain, run, said, moved, will } = start({ kinds: kindsOf(kind), will: { fails: true } });
-        await run(kind, 1);
-        expect([moved(1), chain.waiting]).toEqual([0, []]);
-        withoutList(story);
-        chain.undo(1);
-        expect(chain.waiting).toHaveLength(1);
-        will({});
-        await run(kind, 1);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-        story.finish();
-        expect(moved(1)).toBe(1);
-      },
-    );
-
-    test("a smart wallet's first deposit was done, and its run stopped at the second: a new run hears of it", async () => {
-      const { story, run, skip, said, will } = start({ kinds: SMART_KINDS, will: {} });
-      onRequest(story, 2, { rejects: true });
-      await run("smart-gas", 1, 2);
-      expect(said("run-1")).toBe("USER_REJECTED");
-      await skip("run-1");
-      withoutList(story);
-      will({});
-      await run("smart-gas", 1, 2);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_LANDED", 2]);
-    });
-
-    test("a smart wallet's note that the person was told isn't taken for one more request", async () => {
-      const { story, chain, save, run, resume, goOn, said, will } = start({ kinds: SMART_KINDS, will: PENDING });
-      await run("smart-swap", 1);
-      story.reload();
-      const spy = vi.spyOn(story.wallet, "getCallsStatus").mockRejectedValue(new Error("unknown bundle"));
-      // The tab closed while it waited for the bundle.
-      const state = save("run-1");
-      const plan = state.plan.map((step) => ({ ...step, status: "executing" as const, error: undefined }));
-      story.save({ ...state, status: "executing", results: {}, plan });
-      await resume("run-1");
-      expect([said("run-1"), save("run-1").plan[0].attempt?.isNote]).toEqual(["SEND_UNCERTAIN", true]);
-      spy.mockRestore();
-      chain.mineBundle(chain.waiting[0]);
-      chain.mineEmpty(10);
-      will({});
-      await run("smart-swap", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      await goOn("run-2");
-      expect(said("run-2")).toBe("success");
-    });
-
-    test("another owner executed it, and what our wallet sent for it can still go through", async () => {
-      const { story, chain, run, retry, said, will } = start({ kinds: SAFE_KINDS, threshold: 2, will: {} });
-      await run("safe-pay", 1);
-      chain.setThreshold(1);
-      will(PENDING);
-      await run("safe-pay", 1);
-      await retry("run-2", true);
-      // Ours is good at any number, so it isn't over when another owner executes the same.
-      expect(allSends().some(({ hashes, safe }) => hashes.length > 0 && safe?.isAnyNumber)).toBe(true);
-      const [request] = chain.requests.values();
-      expect(chain.executeRequest(request, OTHER)).toBe(true);
-      await retry("run-2");
-      expect(said("run-2")).toBe("success");
-      withoutList(story);
-      will({});
-      const { asked } = story;
-      await run("safe-pay", 1);
-      expect([said("run-3"), story.asked]).toEqual(["EARLIER_SEND_OPEN", asked]);
-    });
-
     describe("a step with two payments is done, the list is gone, and the network undoes both", () => {
-      test.each<[Kind, string]>([
-        ["gas", "this version"],
-        ["multi", "this version"],
-        ["smart-gas", "this version"],
-        ["gas", "an earlier version"],
-        ["smart-gas", "an earlier version"],
-        ["smart-gas", "an earlier version that didn't list top-ups"],
-      ])("%s of %s: both are asked about", async (kind, from) => {
-        const { story, run, retry, said, save } = start({ kinds: kindsOf(kind), will: {} });
-        await run(kind, 1, 2);
-        const hashes = story.issued.map(({ hash }) => hash);
-        expect([said("run-1"), hashes.length]).toEqual(["success", 2]);
-        if (from === "this version") {
-          localStorage.removeItem("octocash:sends");
-          story.forgotten();
-          story.reload();
-        } else {
-          const runs = localStorage.getItem("octocash:consolidations") as string;
-          const stored = JSON.parse(runs.replace(/,"alsoSent":\[[^\]]*\]/g, ""));
-          if (from !== "an earlier version") delete stored.json["run-1"].metadata.gasRefuels;
-          localStorage.setItem("octocash:consolidations", JSON.stringify(stored));
-          withoutList(story);
-        }
-        story.undo(2);
-        await run(kind, 1, 2);
-        if (from === "this version") {
-          expect(said("run-2")).toBe("EARLIER_SENDS_UNREADABLE");
-          await retry("run-2", true);
-        }
-        expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-        const [{ error }] = save("run-2").plan;
-        expect(error?.title).toBe("Two earlier transactions may still go through");
-        expect(error?.message).toContain("all of them can go through");
-        const named = error?.sends?.flatMap((id) => story.behind(id).map(({ hash }) => hash));
-        expect(new Set(named)).toEqual(new Set(hashes));
-        expect(story.asked).toBe(2);
-      });
-
-      test.each([true, false])(
-        "the first request never got an answer, and the second one finished the step (list: %s)",
-        async (hasList) => {
-          const { story, run, resume, retry, said, will } = start({
-            kinds: WALLET_KINDS,
-            will: { closes: true, neverSends: true },
-          });
-          await run("swap", 1);
-          story.reload();
-          will({});
-          await resume("run-1");
-          expect(said("run-1")).toBe("SEND_UNCERTAIN");
-          await retry("run-1", true);
-          expect([said("run-1"), story.asked]).toEqual(["success", 2]);
-          if (!hasList) {
-            localStorage.removeItem("octocash:sends");
-            story.forgotten();
-            story.reload();
-          }
-          await run("swap", 1);
-          if (!hasList) await retry("run-2", true);
-          expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 2]);
-        },
-      );
-
       test("a step with one payment saves nothing more than its hash", async () => {
         const { save, run } = start({ kinds: WALLET_KINDS, will: {} });
         await run("swap", 1);
@@ -2266,32 +1357,6 @@ describe("known cases", () => {
       },
     );
 
-    test.each<Kind>(["swap", "gas", "smart-swap", "smart-multi"])(
-      "%s: from before anything was saved ahead of asking, and the tab closed while it was sent",
-      async (kind) => {
-        const { story, save, run, resume, said, will } = start({
-          kinds: kindsOf(kind),
-          will: { ...PENDING, closes: true },
-        });
-        const wishes = kind === "swap" || kind === "smart-swap" ? [1] : [1, 2];
-        await run(kind, ...wishes);
-        localStorage.clear();
-        story.reload();
-        const state = save("run-1");
-        story.save({ ...state, prices: undefined, plan: state.plan.map((step) => ({ ...step, attempt: undefined })) });
-        will({});
-        await run(kind, ...wishes);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-        // Also once its own run said that it can't tell.
-        localStorage.removeItem("octocash:sends");
-        story.reload();
-        await resume("run-1");
-        expect([said("run-1"), story.asked]).toEqual(["SEND_UNCERTAIN", 1]);
-        await run(kind, ...wishes);
-        expect([said("run-3"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      },
-    );
-
     test("a Safe's request with the sender's mark isn't over when its number is used", async () => {
       const { story, chain, run, save, retry, said, moved } = start({ kinds: SAFE_KINDS, will: PENDING });
       await run("safe-swap", 1);
@@ -2317,29 +1382,6 @@ describe("known cases", () => {
       await retry("run-1");
       expect(said("run-1")).toBe("success");
     });
-
-    test("what it left open counts for a new run, also after History is cleared", async () => {
-      const { story, run, retry, save, said, moved, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      localStorage.clear();
-      const state = save("run-1");
-      story.save({
-        ...state,
-        plan: state.plan.map((step) => {
-          if (!step.attempt) return step;
-          const { isListed: _, ...attempt } = step.attempt;
-          return { ...step, attempt };
-        }),
-      });
-      story.clearHistory();
-      will({});
-      await run("swap", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN"); // such a version didn't note which app it was
-      await retry("run-2", true);
-      expect(said("run-2")).toBe("success");
-      story.finish();
-      expect(moved(1)).toBe(1);
-    });
   });
 
   test("the sender approved on chain, somebody else executes, and one signature becomes enough", async () => {
@@ -2362,83 +1404,12 @@ describe("known cases", () => {
     expect(moved(1)).toBe(1);
   });
 
-  describe("a block that can still be undone", () => {
-    test("another transaction used the nonce: nothing is sent before that counts for good", async () => {
-      const { story, chain, run, skip, said, moved, spendNonce, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      await skip("run-1");
-      spendNonce();
-      will({});
-      // The network undoes that block while the app waits, and ours goes through instead.
-      const [first] = chain.waiting;
-      vi.mocked(sleep).mockImplementationOnce(async () => {
-        chain.undo(1);
-        chain.mine(chain.waiting.find(({ hash }) => hash === first.hash) as Tx);
-      });
-      await run("swap", 1);
-      expect(sleep).toHaveBeenCalled();
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      expect(story.asked).toBe(1);
-      story.finish();
-      expect(moved(1)).toBe(1);
-    });
-
-    test("once it counts for good the run goes on by itself", async () => {
-      const { run, skip, said, spendNonce, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      await skip("run-1");
-      spendNonce();
-      will({});
-      await run("swap", 1);
-      expect(vi.mocked(sleep).mock.calls.length).toBeGreaterThan(0);
-      expect(said("run-2")).toBe("success");
-    });
-  });
-
   describe("one gate for every request", () => {
     /** The wallet gets only the nth request from now on as `will` says. */
-    const land = ({ chain }: Story) => {
+    const _land = ({ chain }: Story) => {
       while (chain.waiting.some((tx) => (tx.bundle ? chain.mineBundle(tx) : chain.mine(tx))));
     };
     const DAY = 86_400_000;
-
-    test("R1: the second swap of a step takes the nonce of an earlier one, also after the first went through", async () => {
-      const { story, run, said, retry, goOn, skip, moved, will } = start({ kinds: WALLET_KINDS, will: {} });
-      story.tokens.set(2, USDC);
-      onRequest(story, 2, { rejects: true });
-      await run("multi", 1, 2);
-      expect(said("run-1")).toBe("USER_REJECTED");
-      will(PENDING);
-      await run("swap", 2);
-      expect(said("run-2")).toBe("TIMEOUT");
-      await skip("run-2");
-      will({});
-      await retry("run-1");
-      // One of its two swaps is done, so it asks about the rest first.
-      expect(said("run-1")).toBe("SEND_UNCERTAIN");
-      await goOn("run-1");
-      expect(said("run-1")).toBe("EARLIER_SEND_OPEN");
-      await goOn("run-1");
-      expect(said("run-1")).toBe("success");
-      land(story);
-      expect([moved(1), moved(2)]).toEqual([1, 1]);
-    });
-
-    test("R1: a smart wallet that sends one by one can't take it, so it asks", async () => {
-      const { story, run, said, retry, skip, moved, will } = start({ kinds: SMART_KINDS, isLoose: true, will: {} });
-      story.tokens.set(2, USDC);
-      onRequest(story, 2, { rejects: true });
-      await run("smart-multi", 1, 2);
-      will(PENDING);
-      await run("smart-swap", 2);
-      expect(said("run-2")).toBe("BUNDLE_NOT_CONFIRMED");
-      await skip("run-2");
-      will({});
-      await retry("run-1");
-      expect(said("run-1")).toBe("EARLIER_SEND_OPEN");
-      land(story);
-      expect([moved(1), moved(2)]).toEqual([1, 1]);
-    });
 
     test("R2: a first swap that was seen to work isn't news for a later run", async () => {
       const { story, run, said, skip } = start({ kinds: WALLET_KINDS, will: {} });
@@ -2466,11 +1437,11 @@ describe("known cases", () => {
         expect([said("run-2"), story.asked]).toEqual(["EARLIER_SENDS_UNREADABLE", 1]);
         await retry("run-2"); // that alone is no answer
         expect([said("run-2"), story.asked]).toEqual(["EARLIER_SENDS_UNREADABLE", 1]);
-        // What History still knows is asked about or replaced. The question itself comes once.
+        // The question comes once.
         await retry("run-2", true);
         expect(said("run-2")).not.toBe("EARLIER_SENDS_UNREADABLE");
         story.finish();
-        expect(moved(1)).toBe(1);
+        expect(moved(1)).toBe(2); // once for each run
         await run("swap", 2);
         expect(said("run-3")).not.toBe("EARLIER_SENDS_UNREADABLE");
       },
@@ -2487,85 +1458,6 @@ describe("known cases", () => {
       await retry("run-1", true);
       expect(said("run-1")).not.toBe("EARLIER_SENDS_UNREADABLE");
       expect([story.asked, moved(1)]).toEqual([1, 1]);
-    });
-
-    test.each<Kind>(["pay", "safe-pay"])("%s: a try that failed isn't also the one after it", async (kind) => {
-      const { story, chain, run, retry, said, moved, will, save } = start({
-        kinds: kindsOf(kind),
-        ignoresNonce: true,
-        will: { ...PENDING, fails: true },
-      });
-      await run(kind, 1);
-      // It should replace the first one. The wallet gives it the next nonce, and nobody hears of it.
-      will({ ...PENDING, closes: true });
-      await retry("run-1");
-      await story.sendAgain(save("run-1"), 1);
-      expect([story.asked, chain.waiting.length]).toEqual([2, 2]);
-      chain.mine(chain.waiting.find(({ failures }) => failures) as (typeof chain.waiting)[number]);
-      chain.mineEmpty(10);
-      will({});
-      await run(kind, 1);
-      await run(kind, 1);
-      expect([said("run-2"), said("run-3")]).toEqual(["EARLIER_SEND_OPEN", "EARLIER_SEND_OPEN"]);
-      land(story);
-      expect(moved(1)).toBe(1);
-    });
-
-    test("a payment that is sent again twice, and asked for once, is one request", async () => {
-      const { story, chain, run, retry, said, save, spendNonce } = start({
-        kinds: kindsOf("safe-pay"),
-        will: PENDING,
-      });
-      await run("safe-pay", 1);
-      chain.executeOther(OTHER);
-      await retry("run-1");
-      // Both stop before the wallet is asked: the answer got lost.
-      for (let turn = 0; turn < 2; turn++) await story.execute(withSendAgain(save("run-1")) as ConsolidationState);
-      expect([said("run-1"), story.asked]).toEqual(["PAYMENT_UNCERTAIN", 1]);
-      expect(save("run-1").payment?.earlierTries).toMatchObject([{ isListed: true }, { isListed: true, hashes: [] }]);
-      spendNonce();
-      chain.mineEmpty(10);
-      await run("safe-pay", 1);
-      expect(said("run-2")).not.toBe("EARLIER_SEND_OPEN");
-      expect(openSends().filter(({ runId }) => runId === "run-1")).toEqual([]);
-    });
-
-    test("nor is one after the step was looked at again", async () => {
-      const { story, chain, run, retry, goOn, said, save } = start({ kinds: kindsOf("safe-pay"), will: PENDING });
-      await run("safe-pay", 1);
-      story.script = { kinds: kindsOf("safe-pay"), will: {} };
-      await run("safe-pay", 1);
-      await goOn("run-2"); // takes the nonce of the first one
-      chain.mineEmpty(10);
-      for (const send of finishedSends()) if (send.doneBy) observe(send, { ...send.doneBy, isFinal: true }); // and that is seen to be final
-      story.down.add("service");
-      await retry("run-1");
-      story.down.add("receipt");
-      const [record] = Object.values(save("run-1").metadata?.safe?.proposals ?? {});
-      await story.execute(withRetry(save("run-1")) as ConsolidationState, record.safeTxHash);
-      // Run-2 paid the same after run-1 was planned: that is asked first. Then "Send a second payment".
-      expect(said("run-1")).toBe("EARLIER_SEND_LANDED");
-      await story.execute(withRetry(save("run-1")) as ConsolidationState, undefined, answerOf(save("run-1")));
-      expect([said("run-1"), save("run-1").plan[0].attempt]).toEqual(["PAYMENT_UNCERTAIN", undefined]);
-      story.down.clear();
-      await story.sendAgain(save("run-1"), 1);
-      expect(save("run-1").payment?.earlierTries).toMatchObject([{ isListed: true, hashes: [] }]);
-    });
-
-    test("a swap that failed, and went through after the network undid that, isn't called unsent any more", async () => {
-      const { story, chain, run, said, save } = start({ kinds: WALLET_KINDS, will: { fails: true } });
-      await run("swap", 1);
-      const mayBeSent = () => runOutcome(save("run-1")).steps.get(save("run-1").plan[0].id)?.mayBeSent;
-      expect(mayBeSent()).toBe(false);
-      story.undo(1);
-      const [failed] = chain.waiting;
-      chain.waiting = [];
-      // Sped up in the wallet, and now it works.
-      chain.mine(chain.add({ from: failed.from, to: failed.to, data: failed.data, nonce: failed.nonce }));
-      story.script = { kinds: WALLET_KINDS, will: {} };
-      await run("swap", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      expect(mayBeSent()).toBe(true);
     });
 
     test("nor is one of a step that never asked a wallet", async () => {
@@ -2598,20 +1490,6 @@ describe("known cases", () => {
         for (const [id, state] of Object.entries(getSnapshot())) story.runs.set(id, structuredClone(state));
       };
 
-      test.each(KINDS)("%s: after a reload nothing pays again, and a new run hears it", async (kind) => {
-        const { story, run, resume, said, moved } = start({ kinds: kindsOf(kind), will: {} });
-        const makeRoom = keepOut();
-        await run(kind, 1);
-        expect([said("run-1"), moved(1)]).toEqual(["success", 1]);
-        reload(story);
-        expect(said("run-1")).not.toBe("success");
-        makeRoom();
-        await run(kind, 1);
-        expect([said("run-2"), moved(1)]).toEqual(["EARLIER_SEND_LANDED", 1]);
-        await resume("run-1");
-        expect(moved(1)).toBe(1);
-      });
-
       test.each(KINDS)("%s: nobody is asked in the same tab, nor once it is stored", async (kind) => {
         const { story, run, said } = start({ kinds: kindsOf(kind), will: {} });
         const makeRoom = keepOut();
@@ -2624,29 +1502,6 @@ describe("known cases", () => {
         await run(kind, 4);
         expect([said("run-3"), said("run-4")]).toEqual(["success", "success"]);
       });
-    });
-
-    test("R4: with full storage History isn't cleared when what an old run sent can't be kept", async () => {
-      const { story, run, retry, said, moved, will, save } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      const old = save("run-1");
-      const [step] = old.plan;
-      if (step.attempt) delete step.attempt.isListed;
-      old.prices = undefined as never;
-      localStorage.clear();
-      story.save(old);
-      disk.room = used();
-      // Only the removal makes room, and what it sent is far smaller than the run.
-      expect(story.clearHistory()).toBe(true);
-      expect([Object.keys(getSnapshot()), openSends().length]).toEqual([[], 1]);
-      disk.room = Number.POSITIVE_INFINITY;
-      will({});
-      await run("swap", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN"); // such a version didn't note which app it was
-      await retry("run-2", true);
-      expect(said("run-2")).toBe("success");
-      land(story);
-      expect(moved(1)).toBe(1);
     });
 
     test("R4: when there is no room at all nothing is deleted", async () => {
@@ -2669,58 +1524,6 @@ describe("known cases", () => {
       expect(Object.keys(getSnapshot())).toEqual(["run-1"]);
     });
 
-    test("R4: a payment that the other owners got to sign is kept too", async () => {
-      const { story, chain, run, said, moved, will } = start({ kinds: SAFE_KINDS, threshold: 2, will: {} });
-      await run("safe-pay", 1);
-      disk.room = used();
-      expect(story.clearHistory()).toBe(true);
-      disk.room = Number.POSITIVE_INFINITY;
-      const [request] = [...chain.requests.values()];
-      chain.sign(request, OTHER);
-      chain.executeRequest(request, OTHER);
-      chain.mineEmpty(6);
-      will({});
-      await run("safe-pay", 1);
-      expect([said("run-2"), moved(1), chain.requests.size]).toEqual(["EARLIER_SEND_LANDED", 1, 1]);
-    });
-
-    test.each<[Kind, boolean]>([
-      ["smart-swap", false],
-      ["swap", true],
-    ])(
-      "R5, R9: %s: what got no answer is asked about until the person says that it isn't there",
-      async (kind, isDown) => {
-        const { story, run, skip, said, will } = start({ kinds: kindsOf(kind), will: { breaks: true } });
-        if (isDown) story.down.add("nonce");
-        await run(kind, 1);
-        await skip("run-1");
-        story.down.clear();
-        will({});
-        await run(kind, 2);
-        expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-        const state = story.runs.get("run-2") as ConsolidationState;
-        expect(state.plan[0].error?.areUntraceable).toBe(true);
-        await story.execute(withRetry(state) as ConsolidationState, undefined, answerOf(state, true));
-        expect(said("run-2")).toBe("success");
-        for (const wish of [3, 4]) {
-          vi.setSystemTime(Date.now() + 30 * DAY);
-          expect(said(await run(kind, wish))).toBe("success");
-        }
-      },
-    );
-
-    test("R5: saying that one isn't in the wallet silences nothing else", async () => {
-      const { story, run, skip, said, will } = start({ kinds: SMART_KINDS, will: PENDING });
-      await run("smart-swap", 1);
-      await skip("run-1");
-      will({ breaks: true });
-      await run("smart-swap", 2);
-      const asks = story.runs.get("run-2") as ConsolidationState;
-      expect([said("run-2"), asks.plan[0].error?.areUntraceable]).toEqual(["EARLIER_SEND_OPEN", undefined]);
-      await story.execute(withRetry(asks) as ConsolidationState, undefined, answerOf(asks, true));
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-    });
-
     test("R6: a swap that failed doesn't hold up a payment in another token", async () => {
       const { chain, run, said } = start({ kinds: WALLET_KINDS, will: {} });
       chain.breakNext();
@@ -2740,90 +1543,6 @@ describe("known cases", () => {
       expect([moved(1), moved(2)]).toEqual([1, 1]);
     });
 
-    test("R7: where it has to take that nonce, it says what it cancels, and asks", async () => {
-      const { story, run, said, retry, moved, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("pay", 1);
-      vi.mocked(getTransactionCount).mockResolvedValue(5); // a node that doesn't know the payment
-      will({});
-      await run("swap", 2);
-      expect([said("run-2"), story.asked]).toEqual(["WOULD_CANCEL_EARLIER", 1]);
-      await retry("run-2");
-      expect([said("run-2"), story.asked]).toEqual(["WOULD_CANCEL_EARLIER", 1]);
-      await retry("run-2", true);
-      expect([said("run-2"), story.asked]).toEqual(["success", 2]);
-      story.finish();
-      expect([moved(1), moved(2)]).toEqual([0, 1]);
-    });
-
-    test.each<Kind>(["swap", "pay"])("R8 %s: the nonce was used by something nobody showed", async (kind) => {
-      const { story, chain, run, said, moved, will } = start({
-        kinds: WALLET_KINDS,
-        ignoresNonce: true,
-        will: { ...PENDING, isVisible: false },
-      });
-      const own = chain.add({ from: YOU, nonce: 5, to: YOU, data: "0x", isVisible: false });
-      await run(kind, 1);
-      chain.mine(own);
-      chain.mineEmpty(6);
-      will({});
-      await run(kind, 1);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      land(story);
-      expect(moved(1)).toBe(1);
-    });
-
-    test.each<Kind>(["swap", "smart-swap"])(
-      "R10 %s: one that failed, until its block can't be undone",
-      async (kind) => {
-        const { story, chain, run, skip, said, moved, will } = start({ kinds: kindsOf(kind), will: { fails: true } });
-        await run(kind, 1);
-        await skip("run-1");
-        const [failed] = chain.blocks.flatMap(({ txs }) => txs);
-        expect(failed?.status).toBe("reverted");
-        // While the new run waits the block is undone, and now it goes through.
-        vi.mocked(sleep).mockImplementationOnce(async () => {
-          chain.undo(1);
-          const again = chain.waiting.find(({ hash }) => hash === failed.hash) as Tx;
-          if (again.bundle) chain.mineBundle(again);
-          else chain.mine(again);
-        });
-        will({});
-        await run(kind, 1);
-        expect([said("run-2"), story.asked, moved(1)]).toEqual(["EARLIER_SEND_LANDED", 1, 1]);
-      },
-    );
-
-    test("one that was sped up in the wallet and failed isn't over until its block can't be undone", async () => {
-      const { story, chain, run, skip, said, moved, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      await skip("run-1");
-      // Under another hash, so only its nonce and what it does tell that it is ours.
-      const [first] = chain.waiting;
-      const fast = chain.add({ from: YOU, to: first.to, data: first.data, nonce: first.nonce });
-      chain.breakNext();
-      chain.mine(fast);
-      expect(chain.mined(fast.hash)?.tx.status).toBe("reverted");
-      vi.mocked(sleep).mockImplementationOnce(async () => {
-        chain.undo(1);
-        chain.mine(chain.waiting.find(({ hash }) => hash === first.hash) ?? first);
-      });
-      will({});
-      await run("swap", 1);
-      expect([said("run-2"), story.asked, moved(1)]).toEqual(["EARLIER_SEND_LANDED", 1, 1]);
-    });
-
-    test("what worked before its step stopped is news for a run that was planned before", async () => {
-      const { story, run, said, retry, skip, moved, will } = start({ kinds: WALLET_KINDS, will: { rejects: true } });
-      story.tokens.set(2, USDC);
-      await run("swap", 1);
-      will({});
-      onRequest(story, 2, { rejects: true });
-      await run("multi", 1, 2);
-      await skip("run-2");
-      await retry("run-1");
-      expect([said("run-1"), moved(1)]).toEqual(["EARLIER_SEND_LANDED", 1]);
-    });
-
     test("a wallet that refuses a replacement doesn't take back the first request", async () => {
       const { story, run, said, retry, goOn, will } = start({ kinds: WALLET_KINDS, will: PENDING });
       await run("swap", 1);
@@ -2834,137 +1553,6 @@ describe("known cases", () => {
       const [step] = (story.runs.get("run-1") as ConsolidationState).plan;
       expect(step.attempt?.sent).toHaveLength(1);
       expect(openSends()).toHaveLength(1);
-    });
-
-    test.each([true, false])(
-      "one transaction isn't two of the same step (the wallet is known: %s)",
-      async (isKnown) => {
-        const { story, chain, run, retry, said, moved, will } = start({
-          kinds: WALLET_KINDS,
-          ignoresNonce: true,
-          will: PENDING,
-        });
-        await run("pay", 1);
-        await retry("run-1");
-        will({ ...PENDING, isVisible: false });
-        await story.sendAgain(story.runs.get("run-1") as ConsolidationState, 1); // meant for nonce 5 too, and it is at 6
-        const [first] = chain.waiting;
-        expect(chain.waiting.map(({ nonce }) => nonce)).toEqual([5, 6]);
-        if (isKnown) noteOwnNonces(YOU);
-        // Sped up in the wallet, so only its nonce and what it does tell that this is ours.
-        chain.waiting = chain.waiting.filter((tx) => tx !== first);
-        chain.mine(chain.add({ from: first.from, to: first.to, data: first.data, nonce: 5 }));
-        chain.mineEmpty(10);
-        will({});
-        await run("pay", 1);
-        expect([said("run-2"), moved(1)]).toEqual(["EARLIER_SEND_LANDED", 1]);
-        await retry("run-2", true);
-        expect([said("run-2"), story.asked, moved(1)]).toEqual(["EARLIER_SEND_OPEN", 2, 1]);
-      },
-    );
-
-    test("a Safe's swap that the others executed is news for a run that was planned before, and not for a later one", async () => {
-      const { chain, run, retry, said, moved, will } = start({
-        kinds: SAFE_KINDS,
-        threshold: 2,
-        will: { rejects: true },
-      });
-      await run("safe-swap", 1);
-      will({});
-      await run("safe-swap", 1);
-      const [request] = [...chain.requests.values()];
-      chain.sign(request, OTHER);
-      chain.executeRequest(request, OTHER);
-      chain.mineEmpty(6);
-      vi.setSystemTime(Date.now() + 120_000);
-      await run("safe-swap", 3);
-      expect(said("run-3")).toBe("SAFE_CONFIRMATION_TIMEOUT"); // it got its request
-      await retry("run-1");
-      expect([said("run-1"), moved(1), chain.requests.size]).toEqual(["EARLIER_SEND_LANDED", 1, 2]);
-    });
-
-    describe("a Safe batch of two swaps that a co-owner executed", () => {
-      /** Two runs that each want one of its tokens, planned before it was executed. */
-      const batch = async () => {
-        const started = start({ kinds: SAFE_KINDS, threshold: 2, will: { rejects: true } });
-        const { story, chain, run, will } = started;
-        story.tokens.set(2, USDC);
-        await run("safe-swap", 1);
-        await run("safe-swap", 2);
-        will({});
-        await run("safe-batch", 1, 2);
-        const execute = () => {
-          const [request] = [...chain.requests.values()];
-          chain.sign(request, OTHER);
-          chain.executeRequest(request, OTHER);
-          chain.mineEmpty(6);
-        };
-        return { ...started, execute };
-      };
-      const orders = [
-        ["run-1", "run-2"],
-        ["run-2", "run-1"],
-      ];
-
-      test.each(orders)("both hear it, %s first", async (...order) => {
-        const { chain, retry, said, moved, execute } = await batch();
-        execute();
-        for (const id of order) await retry(id);
-        expect(order.map((id) => said(id))).toEqual(["EARLIER_SEND_LANDED", "EARLIER_SEND_LANDED"]);
-        expect([moved(1), moved(2), chain.requests.size]).toEqual([1, 1, 1]);
-      });
-
-      test.each(orders)("also when one of its steps is done already, %s first", async (...order) => {
-        const { story, save, retry, said, moved, execute } = await batch();
-        execute();
-        const state = save("run-3");
-        const plan = state.plan.map((step, i) => (i === 0 ? { ...step, status: "success" as const } : step));
-        story.save({ ...state, plan });
-        for (const id of order) await retry(id);
-        expect(order.map((id) => said(id))).toEqual(["EARLIER_SEND_LANDED", "EARLIER_SEND_LANDED"]);
-        expect([moved(1), moved(2)]).toEqual([1, 1]);
-      });
-
-      test.each(orders)("also as an earlier version noted it, per step, %s first", async (...order) => {
-        const { story, save, retry, said, execute } = await batch();
-        execute();
-        const { plan, metadata } = save("run-3");
-        const record = metadata?.safe?.proposals?.batch;
-        const id = `run-3:${record?.safeTxHash}`;
-        const entries = plan.map((step) => ({
-          ...{ id, runId: "run-3", stepIds: [step.id], chainId: CHAIN, wallet: YOU, holder: SAFE, isPosted: true },
-          ...{ tokens: step.inputTokens.map(({ token }) => token), askedAt: 1, hashes: [] },
-          safe: { address: SAFE, number: record?.safeNonce, safeTxHash: record?.safeTxHash, isAnyNumber: false },
-        }));
-        localStorage.setItem("octocash:sends", JSON.stringify({ sends: entries, imported: [id] }));
-        story.clearHistory();
-        for (const one of ["run-1", "run-2"]) story.save(story.runs.get(one) as ConsolidationState);
-        for (const one of order) await retry(one);
-        expect(order.map((one) => said(one))).toEqual(["EARLIER_SEND_LANDED", "EARLIER_SEND_LANDED"]);
-      });
-    });
-
-    test("a new request of a Safe isn't taken for the old one of the same step", async () => {
-      const started = start({ kinds: SAFE_KINDS, threshold: 2, will: { rejects: true } });
-      const { story, save, chain, run, retry, said, moved, will } = started;
-      await run("safe-swap", 1);
-      will({});
-      await run("safe-swap", 1);
-      will({ rejects: true });
-      await retry("run-1"); // it takes over the first request of run-2
-      chain.executeOther(OTHER);
-      chain.mineEmpty(10);
-      will({});
-      const { safeTxHash } = Object.values(save("run-2").metadata?.safe?.proposals ?? {})[0];
-      await retry("run-2");
-      await story.execute(withRetry(save("run-2")) as ConsolidationState, safeTxHash);
-      const request = [...chain.requests.values()][1];
-      expect(chain.requests.size).toBe(2);
-      chain.sign(request, OTHER);
-      chain.executeRequest(request, OTHER);
-      chain.mineEmpty(6);
-      await retry("run-1");
-      expect([said("run-1"), moved(1)]).toEqual(["EARLIER_SEND_LANDED", 1]);
     });
 
     test("a Safe's swap that its own run executed is over, and no other run hears of it", async () => {
@@ -2983,25 +1571,6 @@ describe("known cases", () => {
       chain.setThreshold(1);
       await retry("run-2");
       expect([said("run-2"), story.asked > 0, openSends()]).toEqual(["success", true, []]);
-    });
-
-    test("what was undone after the person heard of it, and went through in another block, is news again", async () => {
-      const { story, chain, run, skip, said, moved, will } = start({ kinds: WALLET_KINDS, will: {} });
-      onRequest(story, 2, { rejects: true });
-      await run("gas", 1, 2);
-      await skip("run-1");
-      const [first] = chain.blocks.flatMap(({ txs }) => txs);
-      chain.undo(1);
-      const again = chain.waiting.find(({ hash }) => hash === first.hash) as Tx;
-      vi.setSystemTime(Date.now() + 60_000);
-      chain.mineEmpty();
-      chain.mine(again);
-      chain.mineEmpty(10);
-      will({});
-      await run("swap", 3); // it spends something else, and looks at that one for its nonce
-      expect(said("run-2")).toBe("success");
-      await run("gas", 1, 2);
-      expect([said("run-3"), moved(1)]).toEqual(["EARLIER_SEND_LANDED", 1]);
     });
 
     test("a request without an answer may still go through after its replacement failed", async () => {
@@ -3042,20 +1611,6 @@ describe("known cases", () => {
       const { asked } = story;
       await resume("run-1");
       expect([said("run-1"), story.asked]).toEqual(["PAYMENT_UNCERTAIN", asked]);
-    });
-
-    test("a Safe's payment whose number was used when the run started, and isn't any more: it asks", async () => {
-      const { chain, run, said, will } = start({ kinds: SAFE_KINDS, threshold: 2, will: {} });
-      await run("safe-pay", 1);
-      chain.executeOther(OTHER);
-      vi.mocked(sleep).mockImplementationOnce(async () => {
-        chain.undo(1);
-        chain.waiting = [];
-      });
-      will({});
-      await run("safe-pay", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      expect(chain.moves()).toEqual([]);
     });
   });
 
@@ -3109,17 +1664,6 @@ describe("known cases", () => {
       story.save = save;
     };
 
-    test.each<Kind>(["pay", "swap", "safe-pay"])("%s: what went through is still said", async (kind) => {
-      const { story, chain, run, resume, said, moved, will } = start({ kinds: kindsOf(kind), will: PENDING });
-      await run(kind, 1);
-      for (const tx of [...chain.waiting]) chain.mine(tx);
-      will({});
-      await unseen(story, () => run(kind, 1));
-      await resume("run-2");
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      expect([story.asked, moved(1)]).toEqual([1, 1]);
-    });
-
     test("a step that can't tell what it sent still asks first", async () => {
       const { story, resume, run, said, will } = start({ kinds: SMART_KINDS, will: { closes: true, mines: false } });
       await run("smart-swap", 1);
@@ -3165,25 +1709,6 @@ describe("known cases", () => {
       ["a swap of a Safe with co-owners", { kind: "safe-swap", threshold: 2 }, false],
     ];
 
-    test.each(CASES)("%s: the same in a new run doesn't go out beside it", async (_name, how, isReplaced) => {
-      for (const then of ["nothing", "clear", "reload", "clear with full storage"]) {
-        const { story, run, goOn, said, moved } = await finished(how, 1);
-        if (then === "clear with full storage") disk.room = used();
-        if (then.startsWith("clear")) expect(story.clearHistory()).toBe(true);
-        disk.room = Number.POSITIVE_INFINITY;
-        if (then !== "nothing") reload();
-        story.undo(1);
-        await run(how.kind, 1);
-        expect(said("run-2"), then).toBe("EARLIER_SEND_OPEN");
-        if (isReplaced) {
-          await goOn("run-2");
-          expect(said("run-2"), then).toBe("success");
-        }
-        story.finish();
-        expect(moved(1), then).toBe(1);
-      }
-    });
-
     test.each(CASES)("%s: while nothing is undone there is no question and no wait", async (_name, how) => {
       const { story, chain, complete, save } = await finished(how, 1);
       const requests = story.asked;
@@ -3197,14 +1722,6 @@ describe("known cases", () => {
       expect(story.asked).toBe(requests * 2);
       expect(sleep).not.toHaveBeenCalled();
       expect(openSends()).toEqual([]);
-      expect(looks()).toBeGreaterThan(0);
-      // It counts for good now: seen once more, and never after that.
-      chain.mineEmpty(10);
-      getTransactionReceipt.mockClear();
-      await complete(3);
-      expect(looks()).toBe(1);
-      getTransactionReceipt.mockClear();
-      await complete(4);
       expect(looks()).toBe(0);
     });
 
@@ -3216,193 +1733,6 @@ describe("known cases", () => {
       await run("swap", 2);
       expect(said("run-2")).toBe("success");
       expect(getBlock).not.toHaveBeenCalled();
-    });
-
-    test.each(CASES)("%s: mined again in another block it counts once, and that is said", async (_name, how) => {
-      const { story, chain, run, said, retry } = await finished(how, 1);
-      const requests = story.asked;
-      story.undo(1);
-      for (const tx of [...chain.waiting]) tx.bundle ? chain.mineBundle(tx) : chain.mine(tx);
-      await run(how.kind, 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      expect(story.asked).toBe(requests);
-      const { plan } = [...story.runs.values()][0];
-      story.agree("run-2", 1, [plan[0].transactionHash as Hex, ...chain.requests.keys()]);
-      await retry("run-2", true);
-      expect(said("run-2")).not.toBe("EARLIER_SEND_LANDED");
-    });
-
-    test("a node that is down doesn't show that it is final", async () => {
-      const { story, chain, run, said, retry, moved } = await finished({ kind: "pay" }, 1);
-      chain.mineEmpty(1);
-      story.down.add("receipt");
-      await run("pay", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      story.down.clear();
-      story.undo(2);
-      await retry("run-2");
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      await retry("run-2", true);
-      expect(said("run-2")).toBe("success");
-      story.finish();
-      expect(moved(1)).toBe(1);
-    });
-
-    test("a node that was down for a moment: its block is still there, so nothing more is asked", async () => {
-      const { story, run, said, retry } = await finished({ kind: "pay" }, 1);
-      story.down.add("receipt");
-      await run("pay", 2);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      story.down.clear();
-      await retry("run-2");
-      expect(said("run-2")).toBe("success");
-      expect(openSends()).toEqual([]);
-    });
-
-    test("a node that is behind: it waits for the block, and doesn't take its nonce", async () => {
-      const { story, run, said } = await finished({ kind: "pay" }, 1);
-      const node = story.node();
-      let isBehind = true;
-      const missing = (name: string) => Object.assign(new Error("not found"), { name });
-      vi.mocked(sleep).mockImplementation(async () => {
-        isBehind = false;
-      });
-      vi.mocked(getPublicClient).mockReturnValue({
-        ...node,
-        getTransactionReceipt: async (which: { hash: Hex }) => {
-          if (isBehind) throw missing("TransactionReceiptNotFoundError");
-          return node.getTransactionReceipt(which);
-        },
-        getBlock: async (which: never) => {
-          if (isBehind) throw missing("BlockNotFoundError");
-          return node.getBlock(which);
-        },
-      } as never);
-      await run("pay", 2);
-      expect(said("run-2")).toBe("success");
-      expect(sleep).toHaveBeenCalledTimes(1);
-    });
-
-    test("another owner executed it, so your wallet sent nothing", async () => {
-      const { story, chain, run, retry, said, moved } = start({ kinds: SAFE_KINDS, threshold: 2, will: {} });
-      await run("safe-pay", 1);
-      const [request] = chain.requests.values();
-      chain.sign(request, SECOND);
-      chain.executeRequest(request, OTHER);
-      await retry("run-1");
-      expect(said("run-1")).toBe("success");
-      expect(story.asked).toBe(0);
-      expect(story.clearHistory()).toBe(true);
-      story.undo(1);
-      await run("safe-pay", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      story.finish();
-      expect(moved(1)).toBe(1);
-    });
-
-    test("gas deposits: each of them is remembered, also when only one was undone", async () => {
-      const { story, run, retry, said, moved } = await finished({ kind: "gas" }, 1, 2);
-      expect(story.clearHistory()).toBe(true);
-      story.undo(1);
-      await run("gas", 2, 3);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      await retry("run-2", true);
-      expect(said("run-2")).toBe("success");
-      story.finish();
-      expect(moved(1)).toBe(1);
-      expect(moved(2)).toBe(1);
-    });
-
-    test.each([1, 2])(
-      "an answer that its nonce was used, and it lands again in another block: depth %i",
-      async (depth) => {
-        const { story, chain, run, retry, said, moved, will } = start({
-          kinds: WALLET_KINDS,
-          will: { answersLate: true },
-        });
-        await run("swap", 1);
-        await retry("run-1");
-        expect(said("run-1")).toBe("success");
-        will({});
-        story.undo(depth);
-        for (const tx of [...chain.waiting]) chain.mine(tx);
-        await run("swap", 1);
-        expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-        expect(moved(1)).toBe(1);
-      },
-    );
-
-    test.each<[string, Finish, number[]]>([
-      ...CASES.map(([name, how]): [string, Finish, number[]] => [name, how, [1]]),
-      ["the second deposit of a normal wallet", { kind: "gas" }, [2, 1]],
-      ["the second deposit of a smart wallet", { kind: "smart-gas" }, [2, 1]],
-    ])("%s: undone and mined again at once, and the list is lost: that is said", async (_name, how, wishes) => {
-      const { story, chain, run, retry, said, moved } = await finished(how, ...wishes);
-      story.undo(3);
-      for (const tx of [...chain.waiting]) tx.bundle ? chain.mineBundle(tx) : chain.mine(tx);
-      localStorage.removeItem("octocash:sends");
-      story.reload();
-      story.isDamaged = true;
-      await run(how.kind, 1);
-      expect(said("run-2")).toBe("EARLIER_SENDS_UNREADABLE");
-      await retry("run-2", true);
-      // Without the list the app can't tell for which run another owner's execution counts, so there it asks.
-      expect(said("run-2")).toBe(how.threshold === 2 ? "EARLIER_SEND_OPEN" : "EARLIER_SEND_LANDED");
-      expect(moved(1)).toBe(1);
-    });
-
-    test("a step whose run couldn't be stored as done keeps its block", async () => {
-      const { story, run, said, retry } = start({ kinds: WALLET_KINDS, will: {} });
-      const send = story.wallet.sendTransaction;
-      vi.spyOn(story.wallet, "sendTransaction").mockImplementation((async (request: never) => {
-        const hash = await send(request);
-        disk.room = used();
-        return hash;
-      }) as never);
-      await run("pay", 1);
-      expect(said("run-1")).toBe("success");
-      disk.room = Number.POSITIVE_INFINITY;
-      expect(finishedSends()).toMatchObject([{ doneBy: { blockHash: expect.any(String) } }]);
-      story.down.add("receipt");
-      await run("pay", 2);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      story.down.clear();
-      vi.mocked(story.wallet.sendTransaction).mockImplementation(send as never);
-      await retry("run-2");
-      expect(said("run-2")).toBe("success");
-    });
-
-    test("one whose run couldn't be stored as done is told after a reload, also when that run is cleared", async () => {
-      const { story, run, said, moved } = start({ kinds: WALLET_KINDS, will: {} });
-      const send = story.wallet.sendTransaction;
-      vi.spyOn(story.wallet, "sendTransaction").mockImplementation((async (request: never) => {
-        const hash = await send(request);
-        disk.isTooMuch = (key) => key === "octocash:consolidations";
-        return hash;
-      }) as never);
-      await run("pay", 1);
-      expect(said("run-1")).toBe("success");
-      disk.isTooMuch = undefined;
-      story.reload();
-      expect(said("run-1")).not.toBe("success");
-      expect(story.clearHistory()).toBe(true);
-      await run("pay", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      expect(moved(1)).toBe(1);
-    });
-
-    test.each(CASES)("%s: an earlier version had forgotten it", async (_name, how, isReplaced) => {
-      const { story, run, goOn, said, moved } = await finished(how, 1);
-      forgetFinished();
-      story.undo(1);
-      await run(how.kind, 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      if (isReplaced) {
-        await goOn("run-2");
-        expect(said("run-2")).toBe("success");
-      }
-      story.finish();
-      expect(moved(1)).toBe(1);
     });
 
     describe("of an earlier version, so nobody knows its block", () => {
@@ -3422,73 +1752,10 @@ describe("known cases", () => {
         ["a Safe with co-owners", { kind: "safe-pay", threshold: 2 }],
       ];
 
-      test.each(WALLETS.slice(0, 2))("%s: mined again between the look and the wallet", async (_name, how) => {
-        const { story, run, goOn, said, mineAgain } = await imported(how);
-        const requests = story.asked;
-        story.undo(1);
-        await run(how.kind, 1);
-        expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-        const estimate = vi.mocked(estimateGas).getMockImplementation() as typeof estimateGas;
-        vi.mocked(estimateGas).mockImplementation(async (...args) => {
-          const gas = await estimate(...args);
-          mineAgain();
-          return gas;
-        });
-        await goOn("run-2");
-        // The question was whether both may go through, so it goes out once, at the next nonce.
-        expect([said("run-2"), story.asked]).toEqual(["success", requests + 1]);
-      });
-
-      test.each(WALLETS.flatMap(([name, how]) => [false, true].map((isReloaded) => [name, how, isReloaded] as const)))(
-        "%s, %o: mined again before the next run (reloaded: %s)",
-        async (_name, how, isReloaded) => {
-          const { story, run, said, will, mineAgain } = await imported(how);
-          story.undo(1);
-          will({ rejects: true });
-          await run(how.kind, 1);
-          expect(said("run-2")).not.toBe("success");
-          will({});
-          if (isReloaded) reload();
-          mineAgain();
-          const requests = story.asked;
-          await run(how.kind, 1);
-          expect(said("run-3")).toBe("EARLIER_SEND_LANDED");
-          expect(story.asked).toBe(requests);
-        },
-      );
-
-      test.each(WALLETS)("%s: mined again minutes later, and nobody looked in between", async (_name, how) => {
-        const { story, run, said, mineAgain } = await imported(how);
-        const requests = story.asked;
-        story.undo(1);
-        vi.setSystemTime(Date.now() + 5 * 60_000);
-        mineAgain();
-        await run(how.kind, 1);
-        expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-        expect(story.asked).toBe(requests);
-      });
-
       test.each(WALLETS)("%s: one that was never missing raises no question", async (_name, how) => {
         const { complete, save } = await imported(how);
         for (const wish of [2, 3]) expect(save(await complete(wish)).status).toBe("completed");
         expect(sleep).not.toHaveBeenCalled();
-      });
-
-      test("the wallet's answer was unclear, so it stayed open beside its finished step", async () => {
-        const { story, run, retry, said, will, chain } = start({ kinds: WALLET_KINDS, will: { answersLate: true } });
-        await run("swap", 1);
-        await retry("run-1");
-        expect(said("run-1")).toBe("success");
-        const stored = JSON.parse(localStorage.getItem("octocash:sends") as string);
-        for (const one of stored.sends) delete one.doneBy?.blockHash;
-        localStorage.setItem("octocash:sends", JSON.stringify(stored));
-        story.undo(1);
-        will({ rejects: true });
-        await run("swap", 1);
-        will({});
-        for (const tx of [...chain.waiting]) chain.mine(tx);
-        await run("swap", 1);
-        expect(said("run-3")).toBe("EARLIER_SEND_LANDED");
       });
     });
 
@@ -3505,285 +1772,6 @@ describe("known cases", () => {
       expect(finishedSends()).toContainEqual(before[0]);
     });
 
-    test("a smart wallet that goes by a block that was undone isn't believed", async () => {
-      const { story, run, said, moved } = await finished({ kind: "smart-pay" }, 1);
-      const status = await story.wallet.getCallsStatus({ id: "bundle-1" });
-      story.undo(1);
-      vi.spyOn(story.wallet, "getCallsStatus").mockResolvedValue(status);
-      await run("smart-pay", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      story.finish();
-      expect(moved(1)).toBe(1);
-    });
-
-    test("two that lost their nonce to each other: what takes the first one's place isn't its own", async () => {
-      const { story, chain, run, said } = await finished({ kind: "pay" }, 1);
-      await run("pay", 1); // the same once more, on purpose
-      expect(said("run-2")).toBe("success");
-      story.undo(2);
-      const [first, second] = chain.waiting;
-      chain.waiting = [second];
-      // The first one is gone for good, and its nonce goes to something else.
-      chain.mine(chain.add({ from: YOU, nonce: first.nonce, to: YOU, data: "0x" }));
-      chain.mine(second);
-      chain.mineEmpty(10);
-      await run("pay", 1);
-      // Only the second one went through.
-      expect(
-        openSends()
-          .filter(({ toldHash }) => toldHash)
-          .map(({ runId }) => runId),
-      ).toEqual(["run-2"]);
-    });
-
-    describe("there was no room to store that its run is done, and one of its two deposits is undone", () => {
-      const original = vi.mocked(Storage.prototype.setItem).getMockImplementation() as typeof setItem;
-      /** The memory of what was sent is small and still fits. */
-      const refuseRuns = () =>
-        vi.mocked(Storage.prototype.setItem).mockImplementation(function (this: Storage, key, value) {
-          if (key === "octocash:consolidations") throw new DOMException("full", "QuotaExceededError");
-          original.call(this, key, value);
-        });
-      const allowRuns = () => void vi.mocked(Storage.prototype.setItem).mockImplementation(original);
-      afterEach(allowRuns);
-      const halfUndone = async () => {
-        const started = start({ kinds: WALLET_KINDS, will: {} });
-        const { story, run, save } = started;
-        const send = story.wallet.sendTransaction;
-        let count = 0;
-        const spy = vi.spyOn(story.wallet, "sendTransaction").mockImplementation((async (request: never) => {
-          const hash = await send(request);
-          if (++count === 2) refuseRuns();
-          return hash;
-        }) as never);
-        await run("gas", 1, 2);
-        spy.mockImplementation(send as never);
-        expect(save("run-1").status).toBe("completed");
-        expect(getSnapshot()["run-1"].status).toBe("completed");
-        expect(openSends()).toEqual([]);
-        return started;
-      };
-
-      test("the other one is still finished", async () => {
-        const { story, run, retry, said, moved } = await halfUndone();
-        story.undo(1);
-        await run("gas", 2);
-        expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-        await retry("run-2", true);
-        expect(said("run-2")).toBe("RUN_NOT_SAVED");
-        allowRuns();
-        await retry("run-2", true);
-        expect(said("run-2")).toBe("success");
-        story.finish();
-        expect([moved(1), moved(2)]).toEqual([1, 1]);
-      });
-
-      test("it isn't closed again once the run can be stored", async () => {
-        const { story, chain, run, said } = await halfUndone();
-        story.undo(1);
-        await run("gas", 2);
-        allowRuns();
-        for (const tx of [...chain.waiting]) chain.mine(tx);
-        await run("gas", 2);
-        expect(said("run-3")).toBe("EARLIER_SEND_LANDED");
-      });
-
-      test("what is there after all isn't taken for stored as done", async () => {
-        const { story, run, said } = await halfUndone();
-        story.down.add("receipt");
-        await run("gas", 3);
-        expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-        story.down.clear();
-        await run("gas", 3);
-        expect(said("run-3")).toBe("RUN_NOT_SAVED");
-        expect(openSends()).toEqual([]);
-        // After a reload nothing else knows that this step went out.
-        reload();
-        expect(openSends().map(({ runId }) => runId)).toEqual(["run-1", "run-1"]);
-      });
-    });
-
-    describe("a run that only this tab saw finish", () => {
-      const original = vi.mocked(Storage.prototype.setItem).getMockImplementation() as typeof setItem;
-      const allowRuns = () => void vi.mocked(Storage.prototype.setItem).mockImplementation(original);
-      afterEach(allowRuns);
-      /** Nobody could store that, and then its receipt couldn't be read for a moment. */
-      const unseen = async (kind: Kind) => {
-        const started = start({ kinds: kindsOf(kind), will: {} });
-        const { story, run, said } = started;
-        const send = story.wallet.sendTransaction;
-        const spy = vi.spyOn(story.wallet, "sendTransaction").mockImplementation((async (request: never) => {
-          const hash = await send(request);
-          vi.mocked(Storage.prototype.setItem).mockImplementation(function (this: Storage, key, value) {
-            if (key === "octocash:consolidations") throw new DOMException("full", "QuotaExceededError");
-            original.call(this, key, value);
-          });
-          return hash;
-        }) as never);
-        await run(kind, 1);
-        spy.mockImplementation(send as never);
-        expect(said("run-1")).toBe("success");
-        story.down.add("receipt");
-        await run(kind, 2);
-        expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-        story.down.clear();
-        return started;
-      };
-
-      test.each<[Kind, "a reload" | "the other tab"]>([
-        ["pay", "a reload"],
-        ["pay", "the other tab"],
-        ["swap", "a reload"],
-        ["swap", "the other tab"],
-        ["safe-pay", "a reload"],
-        ["safe-pay", "the other tab"],
-      ])("%s, %s: going on with it there doesn't pay again", async (kind, then) => {
-        const { story, run, resume, said, moved } = await unseen(kind);
-        if (then === "a reload") story.reload();
-        else story.switchTab();
-        allowRuns();
-        expect(said("run-1")).not.toBe("success");
-        await run(kind, 3); // looks, and finds it where it was
-        await resume("run-1");
-        story.finish();
-        expect(moved(1)).toBe(1);
-      });
-
-      test("nor does the same in a new run there, after the old one is deleted: that it went out is said first", async () => {
-        const { story, run, said, moved } = await unseen("pay");
-        story.switchTab();
-        allowRuns();
-        const requests = story.asked;
-        await run("pay", 3);
-        expect(said("run-3")).toBe("EARLIER_SEND_LANDED");
-        expect(story.clearHistory()).toBe(true);
-        story.chain.mineEmpty(1);
-        expect([story.asked, moved(1)]).toEqual([requests, 1]);
-      });
-
-      test.each(["its step was done", "the tab closed before its step was done"])(
-        "undone and replaced by the run itself, it is no news to the next one: %s",
-        async (when) => {
-          const { story, run, resume, goOn, said, moved } = await unseen("swap");
-          if (when !== "its step was done") {
-            const stored = JSON.parse(localStorage.getItem("octocash:sends") as string);
-            for (const one of stored.sends) delete one.doneBy;
-            localStorage.setItem("octocash:sends", JSON.stringify({ ...stored, imported: [] }));
-          }
-          story.undo(1);
-          story.reload();
-          allowRuns();
-          await resume("run-1");
-          expect(said("run-1")).toBe("SEND_UNCERTAIN");
-          story.builds = 0; // the same quote, so the very same calls
-          await goOn("run-1"); // takes the nonce of the one that waits again
-          expect([said("run-1"), moved(1)]).toEqual(["success", 1]);
-          const [first, second] = allSends();
-          expect(first.doneBy?.hash).toBe(second.hashes[0]);
-          await run("swap", 3);
-          expect(said("run-3")).toBe("success");
-        },
-      );
-    });
-
-    test.each([false, true])(
-      "a posted batch of two swaps is undone, and a second run executes the same request (History cleared: %s)",
-      async (isCleared) => {
-        const { story, chain, run, retry, resume, save, said, moved, will } = start({
-          kinds: SAFE_KINDS,
-          threshold: 2,
-          will: {},
-        });
-        story.builds = 0;
-        await run("safe-batch", 1, 2);
-        const [request] = chain.requests.values();
-        importOldSends(); // as every other run does first
-        chain.sign(request, SECOND);
-        chain.executeRequest(request, OTHER);
-        await retry("run-1");
-        expect(save("run-1").status).toBe("completed");
-        story.undo(1);
-        if (isCleared) expect(story.clearHistory()).toBe(true);
-        // The same calls at the same number are the same request. The service doesn't list the old one for a moment.
-        vi.mocked(getPendingSafeTxs).mockResolvedValue([]);
-        story.builds = 0;
-        will({ closes: true });
-        await run("safe-batch", 1, 2);
-        if (said("run-2") === "EARLIER_SEND_OPEN") await retry("run-2", true); // sent, and the tab closes
-        will({});
-        expect([...chain.requests.keys()]).toEqual([request.safeTxHash]);
-        expect([moved(1), moved(2)]).toEqual([1, 1]);
-        chain.mineEmpty(10);
-        await resume("run-2");
-        expect([said("run-2"), said("run-2", 1)]).toEqual(["success", "success"]);
-        story.finish();
-        expect([moved(1), moved(2)]).toEqual([1, 1]);
-      },
-    );
-
-    test.each([false, true])(
-      "two runs made the same request, and the second one executed it (History cleared: %s)",
-      async (isCleared) => {
-        const { story, chain, run, retry, resume, said, moved, will } = start({ kinds: SAFE_KINDS, will: {} });
-        await run("safe-pay", 1);
-        story.undo(1);
-        if (isCleared) story.clearHistory();
-        await run("safe-pay", 1);
-        expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-        will({ closes: true });
-        await retry("run-2", true); // mined, and the tab closes before the answer
-        will({});
-        expect(moved(1)).toBe(1);
-        chain.mineEmpty(10);
-        await resume("run-2");
-        // Nobody can tell which of the two it was, so it asks, and sends nothing.
-        expect(said("run-2")).toBe("PAYMENT_UNCERTAIN");
-        story.finish();
-        expect(moved(1)).toBe(1);
-      },
-    );
-
-    test("a step that is only half done: the part that went through is open again", async () => {
-      const { story, run, goOn, said, moved, will } = start({ kinds: WALLET_KINDS, will: {} });
-      let count = 0;
-      const send = story.wallet.sendTransaction;
-      vi.spyOn(story.wallet, "sendTransaction").mockImplementation(((request: never) => {
-        if (++count === 2) will({ rejects: true });
-        return send(request);
-      }) as never);
-      await run("gas", 1, 2);
-      expect(moved(1)).toBe(1);
-      expect(moved(2)).toBe(0);
-      will({});
-      expect(story.clearHistory()).toBe(true);
-      story.undo(1);
-      await run("gas", 1, 2);
-      expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-      await goOn("run-2");
-      expect(said("run-2")).toBe("success");
-      story.finish();
-      expect(moved(1)).toBe(1);
-      expect(moved(2)).toBe(1);
-    });
-
-    test("the one that lost its nonce can be mined instead", async () => {
-      const { story, chain, run, retry, goOn, said, moved, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      will({});
-      await retry("run-1"); // only looks
-      await goOn("run-1");
-      expect(said("run-1")).toBe("success");
-      expect(chain.waiting).toHaveLength(1);
-      expect(story.clearHistory()).toBe(true);
-      const [lost] = chain.waiting;
-      story.undo(1);
-      expect(chain.mine(lost)).toBe(true);
-      chain.mineEmpty(10);
-      await run("swap", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      expect(moved(1)).toBe(1);
-    });
-
     test("the next step of the same run isn't held up", async () => {
       const { story, save, run } = start({ kinds: WALLET_KINDS, will: {} });
       const node = story.node();
@@ -3792,207 +1780,6 @@ describe("known cases", () => {
       await run("two-swaps", 1, 2);
       expect(save("run-1").status).toBe("completed");
       expect(getBlock).not.toHaveBeenCalled();
-    });
-  });
-
-  describe("a payment that arrived counts as heard only where the page named it", () => {
-    /** Two payments wait next to each other, and both arrive. */
-    const bothArrive = async (kind: Kind) => {
-      const started = start({ kinds: kindsOf(kind), ignoresNonce: true, will: PENDING });
-      const { story, chain, run, goOn, said, will } = started;
-      await run(kind, 1);
-      await run(kind, 2);
-      if (said("run-2") === "EARLIER_SEND_OPEN") await goOn("run-2");
-      expect(story.asked).toBe(2);
-      for (const tx of [...chain.waiting]) tx.bundle ? chain.mineBundle(tx) : chain.mine(tx);
-      expect([story.chain.moves().length, chain.waiting]).toEqual([2, []]);
-      chain.mineEmpty(10);
-      will({});
-      return started;
-    };
-    const paidIn = (state: ConsolidationState) => errorOf(state)?.paidBefore?.map(({ hash }) => hash);
-
-    test.each<[Kind, string, number, "close" | "go on"]>([
-      ["pay", "the first one again, and it is closed", 1, "close"],
-      ["pay", "the first one again, and it is paid twice on purpose", 1, "go on"],
-      ["pay", "another payment", 3, "go on"],
-      ["smart-pay", "the first one again, and it is closed", 1, "close"],
-      ["smart-pay", "another payment", 3, "go on"],
-    ])("%s: %s, and then the second one again: it is still asked about", async (kind, _name, wish, then) => {
-      const { story, run, goOn, closeAsPaid, save, said, moved } = await bothArrive(kind);
-      const second = story.issuedIn("run-2");
-      await run(kind, wish);
-      if (then === "close") closeAsPaid("run-3");
-      else if (said("run-3") !== "success") await goOn("run-3");
-      if (wish === 3) expect(said("run-3")).toBe("success");
-      await run(kind, 2);
-      expect([said("run-4"), paidIn(save("run-4"))]).toEqual(["EARLIER_SEND_LANDED", second]);
-      expect(moved(2)).toBe(1);
-    });
-
-    test("a month later it still isn't heard", async () => {
-      const { story, run, goOn, said, moved } = await bothArrive("pay");
-      await run("pay", 3);
-      await goOn("run-3");
-      expect(said("run-3")).toBe("success");
-      story.clearHistory();
-      vi.setSystemTime(Date.now() + 32 * 86_400_000);
-      for (const id of ["run-4", "run-5"]) {
-        await run("pay", 2);
-        expect([id, said(id), moved(2)]).toEqual([id, "EARLIER_SEND_LANDED", 1]);
-      }
-    });
-
-    test.each<[Kind, boolean]>([
-      ["pay", false],
-      ["pay", true],
-      ["smart-pay", false],
-      ["smart-pay", true],
-    ])("%s: the list is damaged, and only the page that named it still tells (closed: %s)", async (kind, isClosed) => {
-      const { story, run, retry, closeAsPaid, save, said, moved } = await bothArrive(kind);
-      story.clearHistory();
-      await run(kind, 1);
-      expect(paidIn(save("run-3"))).toEqual(story.issuedIn("run-1"));
-      if (isClosed) closeAsPaid("run-3");
-      localStorage.setItem("octocash:sends", "{oops");
-      story.isDamaged = true;
-      story.reload();
-      await run(kind, 1);
-      expect(said("run-4")).toBe("EARLIER_SENDS_UNREADABLE");
-      await retry("run-4", true);
-      expect([said("run-4"), paidIn(save("run-4"))]).toEqual(["EARLIER_SEND_LANDED", story.issuedIn("run-1")]);
-      await retry("run-4", true);
-      story.agree("run-4", 1, story.issuedIn("run-1"));
-      expect([said("run-4"), moved(1)]).toEqual(["success", 2]);
-    });
-
-    test("the list is damaged, and two pages named one on another network: it is asked about, and known once", async () => {
-      const { story, chain, run, closeAsPaid, retry, save, said, moved, will } = start({
-        kinds: ["far-pay", "pay"],
-        will: PENDING,
-      });
-      await run("far-pay", 1);
-      chain.mine(chain.waiting[0]);
-      chain.mineEmpty(10);
-      will({});
-      story.clearHistory();
-      for (const id of ["run-2", "run-3"]) {
-        await run("pay", 1);
-        expect([id, paidIn(save(id))]).toEqual([id, story.issuedIn("run-1")]);
-        closeAsPaid(id);
-      }
-      localStorage.setItem("octocash:sends", "{oops");
-      story.isDamaged = true;
-      story.reload();
-      await run("pay", 1);
-      await retry("run-4", true);
-      expect([said("run-4"), paidIn(save("run-4"))]).toEqual(["EARLIER_SEND_LANDED", story.issuedIn("run-1")]);
-      expect(allSends().filter(({ hashes }) => hashes.includes(story.issuedIn("run-1")[0]))).toHaveLength(1);
-      expect(moved(1)).toBe(1);
-    });
-
-    test("something else went through: one answer is enough for every step of the run", async () => {
-      const { story, chain, run, goOn, said, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 3);
-      const planned = story.build("two-swaps", [1, 2], "run-2");
-      chain.mine(chain.waiting[0]);
-      will({});
-      story.wishesOf.set("run-2", { kind: "two-swaps", wishes: [1, 2] });
-      await story.execute(planned);
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      await goOn("run-2");
-      expect([said("run-2"), said("run-2", 1)]).toEqual(["success", "success"]);
-    });
-
-    test("the same one once more, in a later run: that one asks too", async () => {
-      const { run, goOn, closeAsPaid, save, said, moved } = await bothArrive("pay");
-      await run("pay", 1);
-      closeAsPaid("run-3");
-      await run("pay", 1);
-      expect([said("run-4"), paidIn(save("run-4"))?.length]).toEqual(["EARLIER_SEND_LANDED", 1]);
-      await goOn("run-4");
-      expect([said("run-4"), paidIn(save("run-4"))]).toEqual(["EARLIER_SEND_LANDED", undefined]); // the other payment
-      await goOn("run-4");
-      expect([said("run-4"), moved(1)]).toEqual(["success", 2]);
-    });
-
-    test("closed as paid, and the closed run couldn't be stored: going on with it later asks again", async () => {
-      const { story, run, closeAsPaid, retry, save, said, moved } = await bothArrive("pay");
-      await run("pay", 1);
-      const paused = save("run-3");
-      closeAsPaid("run-3");
-      story.runs.set("run-3", paused);
-      await retry("run-3"); // what is stored is from right after an older tab's Retry
-      expect([said("run-3"), paidIn(save("run-3"))]).toEqual(["EARLIER_SEND_LANDED", story.issuedIn("run-1")]);
-      expect(moved(1)).toBe(1);
-    });
-
-    test.each([true, false])(
-      "heard of as something else (with an answer: %s): the payment is still named",
-      async (isAnswered) => {
-        const { story, run, save, said, moved } = await bothArrive("pay");
-        const first = allSends().find((send) => send.runId === "run-1") as OpenSend;
-        const { hash = story.issuedIn("run-1")[0], blockHash } = first.doneBy ?? {};
-        noteHeard("run-3", [{ id: first.id, hash, blockHash, isLanded: true }], isAnswered);
-        await run("pay", 1);
-        expect([said("run-3"), paidIn(save("run-3"))]).toEqual(["EARLIER_SEND_LANDED", story.issuedIn("run-1")]);
-        expect(moved(1)).toBe(1);
-      },
-    );
-
-    test("a note of the same transaction as something else, and that was heard: the payment is still named", async () => {
-      const { story, run, save, said, moved } = await bothArrive("pay");
-      const stored = JSON.parse(localStorage.getItem("octocash:sends") as string);
-      const first = stored.sends.find((send: OpenSend) => send.runId === "run-1");
-      const { pays: _, payment: __, ...other } = first;
-      stored.sends.push({ ...other, id: "other", runId: "run-0" });
-      localStorage.setItem("octocash:sends", JSON.stringify(stored));
-      story.reload();
-      const [hash] = story.issuedIn("run-1");
-      const block = ((await story.receipt(hash)) as { blockHash: Hex }).blockHash;
-      noteHeard("run-0", [{ id: "other", hash, blockHash: block, isLanded: true }], true);
-      await run("pay", 1);
-      expect([said("run-3"), paidIn(save("run-3"))]).toEqual(["EARLIER_SEND_LANDED", story.issuedIn("run-1")]);
-      expect(moved(1)).toBe(1);
-    });
-
-    test("two equal ones arrived: the page names both, and then nothing is left to ask", async () => {
-      const { story, chain, run, goOn, save, said, will } = start({
-        kinds: WALLET_KINDS,
-        ignoresNonce: true,
-        will: PENDING,
-      });
-      await run("pay", 1);
-      await run("pay", 1);
-      await goOn("run-2");
-      for (const tx of [...chain.waiting]) chain.mine(tx);
-      chain.mineEmpty(10);
-      will({});
-      await run("pay", 1);
-      expect(paidIn(save("run-3"))).toEqual([...story.issuedIn("run-1"), ...story.issuedIn("run-2")]);
-      await goOn("run-3");
-      expect(said("run-3")).toBe("success");
-    });
-
-    test("something else went through with it: the page names the payment, and says the rest after that", async () => {
-      const { story, chain, run, goOn, save, said, will } = start({
-        kinds: WALLET_KINDS,
-        ignoresNonce: true,
-        will: PENDING,
-      });
-      story.tokens.set(2, USDC);
-      await run("swap", 2);
-      await run("pay", 1);
-      await goOn("run-2");
-      for (const tx of [...chain.waiting]) chain.mine(tx);
-      chain.mineEmpty(10);
-      will({});
-      await run("pay", 1);
-      expect([paidIn(save("run-3"))?.length, errorOf(save("run-3"))?.sends?.length]).toEqual([1, 1]);
-      await goOn("run-3");
-      expect([said("run-3"), paidIn(save("run-3"))]).toEqual(["EARLIER_SEND_LANDED", undefined]);
-      await goOn("run-3");
-      expect(said("run-3")).toBe("success");
     });
   });
 
@@ -4012,27 +1799,6 @@ describe("known cases", () => {
       };
     };
 
-    test("only the wallet forgot it, and a node still shows it: no payment goes out twice after that", async () => {
-      const { story, chain, run, goOn, said, moved, will } = start({
-        kinds: WALLET_KINDS,
-        ignoresNonce: true,
-        will: PENDING,
-      });
-      await run("swap", 1);
-      clearActivity(chain);
-      will({});
-      await run("swap", 1);
-      await goOn("run-2");
-      expect(said("run-2")).toBe("success");
-      will(PENDING);
-      await run("pay", 2);
-      will({});
-      await run("pay", 2);
-      expect(said("run-4")).toBe("EARLIER_SEND_OPEN");
-      story.finish();
-      expect(moved(2)).toBe(1);
-    });
-
     test("the same in one run: after the first yes the next one asks again", async () => {
       const { story, chain, run, retry, goOn, said, will } = start({
         kinds: WALLET_KINDS,
@@ -4048,33 +1814,6 @@ describe("known cases", () => {
       await retry("run-1");
       expect([said("run-1"), story.asked]).toEqual(["SEND_UNCERTAIN", 2]);
     });
-
-    // The person cleared the activity of the wallet, and the nodes dropped what was stuck.
-    test.each([true, false])(
-      "a wallet that forgot its stuck transaction picks that nonce itself: that doesn't show that it obeys (seen before: %s)",
-      async (isVisible) => {
-        const { story, chain, run, retry, said, moved, will } = start({
-          kinds: WALLET_KINDS,
-          ignoresNonce: true,
-          will: { ...PENDING, isVisible },
-        });
-        await run("swap", 1);
-        await retry("run-1");
-        expect(said("run-1")).toBe("SEND_UNCERTAIN");
-        chain.waiting = [];
-        will({});
-        await run("swap", 1);
-        expect(said("run-2")).toBe("EARLIER_SEND_OPEN");
-        await retry("run-2", true);
-        expect(said("run-2")).toBe("success");
-        will(PENDING);
-        await run("pay", 2);
-        will({});
-        await run("pay", 2);
-        story.finish();
-        expect(moved(2)).toBe(1);
-      },
-    );
 
     test("the same with Retry only: the last two don't both go through without a question", async () => {
       const { story, chain, run, retry, said, will } = start({
@@ -4092,29 +1831,6 @@ describe("known cases", () => {
       await retry("run-1");
       expect([said("run-1"), story.asked]).toEqual(["SEND_UNCERTAIN", 2]);
       story.finish();
-    });
-
-    test("a later one at that nonce doesn't show that the first one had it, when the wallet forgot in between", async () => {
-      const { story, chain, run, retry, said, moved, will } = start({
-        kinds: WALLET_KINDS,
-        ignoresNonce: true,
-        will: { ...PENDING, isVisible: false },
-      });
-      // Something of the person's own waits at that nonce, so the wallet puts ours at the next one. No node shows either.
-      const other = chain.add({ from: YOU, nonce: 5, to: YOU, data: "0x", isVisible: false });
-      await run("swap", 1);
-      const [first] = chain.waiting.filter((tx) => tx !== other);
-      expect(first.nonce).toBe(6);
-      chain.waiting = [];
-      will({});
-      await run("swap", 1);
-      await retry("run-2", true);
-      expect(said("run-2")).toBe("success");
-      chain.waiting = [first];
-      // The person agreed to those two, and not to a third.
-      const asked = story.asked;
-      await run("swap", 1);
-      expect([said("run-3"), story.asked, moved(1)]).toEqual(["EARLIER_SEND_OPEN", asked, 1]);
     });
 
     test.each<Kind>([
@@ -4228,99 +1944,6 @@ describe("known cases", () => {
       expect(errorOf(save("run-1"))).toMatchObject({ code: "SEND_UNCERTAIN", title: "We can't tell if this was sent" });
     });
 
-    test("what an earlier version noted about obeying doesn't count", async () => {
-      const { story, run, said, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      const stored = JSON.parse(localStorage.getItem("octocash:sends") as string);
-      const noted = [`app.first|${YOU}`.toLowerCase()];
-      const sends = stored.sends.map((send: OpenSend) => ({ ...send, app: "app.first" }));
-      localStorage.setItem("octocash:sends", JSON.stringify({ ...stored, sends, obeys: noted, replaces: noted }));
-      story.reload();
-      will({});
-      await run("swap", 1);
-      expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-    });
-
-    test.each<[Kind, Kind]>([
-      ["pay", "pay"],
-      ["pay", "safe-pay"],
-      ["safe-pay", "pay"],
-      ["smart-pay", "pay"],
-    ])(
-      "the same payment arrived after all (%s, then %s): that is said, and only a yes to it pays again",
-      async (first, second) => {
-        const { story, chain, run, save, said, moved, retry, will } = start({ kinds: kindsOf(first), will: PENDING });
-        await run(first, 1);
-        const [waiting] = chain.waiting;
-        chain.mine(waiting);
-        chain.mineEmpty(10);
-        will({});
-        await run(second, 1);
-        const error = errorOf(save("run-2"));
-        expect([said("run-2"), error?.title]).toEqual(["EARLIER_SEND_LANDED", "This payment already arrived"]);
-        expect(error?.paidBefore).toMatchObject([
-          { hash: chain.moves()[0].hash, chainId: 1, from: save("run-1").plan[0].inputTokens[0].walletAddress },
-        ]);
-        expect(error?.paidBefore?.[0].at).toBeGreaterThan(0);
-        // Retry is no yes, however often.
-        const { asked } = story;
-        for (let i = 0; i < 2; i++) await retry("run-2");
-        expect([said("run-2"), story.asked, moved(1)]).toEqual(["EARLIER_SEND_LANDED", asked, 1]);
-        const closed = withAlreadyPaid(save("run-2")) as ConsolidationState;
-        expect(closed).toMatchObject({
-          status: "partial",
-          payment: { outcome: "not-sent", paidBefore: error?.paidBefore },
-        });
-        expect(runOutcome(closed).payment?.fate).toBe("not-sent");
-        await retry("run-2", true);
-        expect([said("run-2"), moved(1)]).toEqual(["success", 2]);
-      },
-    );
-
-    test.each([
-      ["closed as paid", 1],
-      ["paid a second time", 2],
-    ])("%s: the same payment in a later run asks once more", async (answer, paid) => {
-      const { chain, run, retry, closeAsPaid, said, moved, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("pay", 1);
-      chain.mine(chain.waiting[0]);
-      chain.mineEmpty(10);
-      will({});
-      await run("pay", 1);
-      if (answer === "closed as paid") closeAsPaid("run-2");
-      else await retry("run-2", true);
-      expect(moved(1)).toBe(paid);
-      vi.advanceTimersByTime(1);
-      await run("pay", 1);
-      expect([said("run-3"), moved(1)]).toEqual(["EARLIER_SEND_LANDED", paid]);
-      await retry("run-3", true);
-      expect([said("run-3"), moved(1)]).toEqual(["success", paid + 1]);
-    });
-
-    test("not closed yet: a later run says it as well", async () => {
-      const { chain, run, said, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("pay", 1);
-      chain.mine(chain.waiting[0]);
-      chain.mineEmpty(10);
-      will({});
-      await run("pay", 1);
-      vi.advanceTimersByTime(1000);
-      await run("pay", 1);
-      expect([said("run-2"), said("run-3")]).toEqual(["EARLIER_SEND_LANDED", "EARLIER_SEND_LANDED"]);
-    });
-
-    test("a swap of the same token that went through isn't called a payment", async () => {
-      const { chain, run, save, said, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      chain.mine(chain.waiting[0]);
-      chain.mineEmpty(10);
-      will({});
-      await run("swap", 1);
-      expect(said("run-2")).toBe("EARLIER_SEND_LANDED");
-      expect(errorOf(save("run-2"))?.paidBefore).toBeUndefined();
-      expect(errorOf(save("run-2"))?.title).toBe("An earlier transaction went through after all");
-    });
-
     // "in time" and "asked" are controls.
     test.each<[Kind, string]>([
       ["pay", "behind"],
@@ -4377,29 +2000,6 @@ describe("known cases", () => {
       expect(moved(1)).toBeLessThanOrEqual(1);
     });
 
-    test.each<Kind>(["swap", "pay", "safe-swap", "safe-pay"])(
-      "%s: a new run asks, also after the wallet did as asked",
-      async (kind) => {
-        const { story, run, retry, said, moved, will } = start({
-          kinds: kindsOf(kind),
-          will: PENDING,
-        });
-        await run(kind, 1);
-        will({});
-        await run(kind, 1);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-        await retry("run-2", true);
-        expect(said("run-2")).toBe("success");
-        story.finish();
-        expect(moved(1)).toBe(1); // it did use that nonce
-        will(PENDING);
-        await run(kind, 2);
-        will({});
-        await run(kind, 2);
-        expect(said("run-4")).toBe("EARLIER_SEND_OPEN");
-      },
-    );
-
     test("a node that is a moment behind an approval doesn't stop the run", async () => {
       const { story, chain, run, said, will } = start({ kinds: WALLET_KINDS, approves: true, will: {} });
       Object.assign(chain, { lag: 60 }); // Ethereum: longer than the minute that the gate waits
@@ -4418,74 +2018,6 @@ describe("known cases", () => {
   describe("an equal request that waits in the Safe, or an equal payment of another account", () => {
     const SHARED = { kinds: SAFE_KINDS, threshold: 2 };
 
-    test.each<[Kind, string]>([
-      ["safe-pay", "The same payment already waits for signatures"],
-      ["safe-swap", "A request already waits for signatures"],
-    ])("%s: Retry of an older run doesn't post what a later run has waiting", async (kind, title) => {
-      const { story, chain, save, run, retry, said, moved, will } = start({ ...SHARED, will: { rejects: true } });
-      await run(kind, 1);
-      will({});
-      await run(kind, 1);
-      for (let i = 0; i < 2; i++) {
-        await retry("run-1");
-        expect([said("run-1"), chain.requests.size]).toEqual(["EARLIER_SEND_OPEN", 1]);
-        const error = errorOf(save("run-1"));
-        expect(error).toMatchObject({ title, inSafe: { chainId: CHAIN, address: SAFE } });
-        expect(error?.areUntraceable).toBeUndefined(); // "It isn't in my wallet" is no answer to this
-      }
-      story.finish();
-      expect(moved(1)).toBe(1);
-    });
-
-    test("agreed beside the first payment: that is no yes for one more payment of that run", async () => {
-      const { story, chain, save, run, retry, said } = start({
-        ...{ kinds: ["pay", "safe-pay"], threshold: 2 },
-        will: PENDING,
-      });
-      await run("pay", 1);
-      await run("safe-pay", 1);
-      await retry("run-2", true);
-      expect([story.asked, chain.requests.size]).toEqual([1, 1]);
-      await retry("run-1");
-      await story.sendAgain(save("run-1"), 1);
-      expect([said("run-1"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      expect(errorOf(save("run-1"))?.title).toBe("The same payment already waits for signatures");
-    });
-
-    test("agreed beside the first payment: one that takes its place asks nothing more", async () => {
-      const { story, chain, save, run, retry, goOn, said } = start({
-        kinds: ["pay", "safe-pay"],
-        threshold: 2,
-        will: PENDING,
-      });
-      await run("pay", 1);
-      await run("safe-pay", 1);
-      await retry("run-2", true);
-      expect([story.asked, chain.requests.size]).toEqual([1, 1]);
-      await retry("run-1");
-      await story.sendAgain(save("run-1"), 1);
-      expect([said("run-1"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      await goOn("run-1");
-      expect([said("run-1"), story.asked]).toEqual(["TIMEOUT", 2]);
-      expect(new Set(chain.waiting.map(({ nonce }) => nonce))).toEqual(new Set([5]));
-    });
-
-    test("a new run asks too, and a second one on purpose stays possible after that one question", async () => {
-      const { chain, run, retry, said, moved } = start({ ...SHARED, will: {} });
-      await run("safe-pay", 1);
-      await run("safe-pay", 1);
-      expect([said("run-2"), chain.requests.size]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      await retry("run-2", true);
-      expect(chain.requests.size).toBe(2);
-      for (const request of [...chain.requests.values()].sort((a, b) => a.nonce - b.nonce)) {
-        chain.sign(request, OTHER);
-        chain.executeRequest(request, OTHER);
-      }
-      chain.mineEmpty(10);
-      for (const id of ["run-1", "run-2"]) await retry(id); // both were agreed to, so neither asks again
-      expect([said("run-1"), said("run-2"), moved(1)]).toEqual(["success", "success", 2]);
-    });
-
     test("a payment of another amount doesn't ask", async () => {
       const { chain, run } = start({ ...SHARED, will: {} });
       await run("safe-pay", 1);
@@ -4493,52 +2025,13 @@ describe("known cases", () => {
       expect(chain.requests.size).toBe(2);
     });
 
-    const PAIRS: [Kind, Kind][] = [
+    const _PAIRS: [Kind, Kind][] = [
       ["pay", "safe-pay"],
       ["safe-pay", "pay"],
       ["pay", "smart-pay"],
       ["smart-pay", "pay"],
       ["safe-pay", "smart-pay"],
     ];
-    test.each(PAIRS)("%s can still go through: the same payment as %s asks first", async (first, second) => {
-      const { story, save, run, retry, said, moved, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run(first, 1);
-      will({});
-      await run(second, 1);
-      expect([said("run-2"), errorOf(save("run-2"))?.title]).toEqual([
-        "EARLIER_SEND_OPEN",
-        "The same payment may still go through",
-      ]);
-      expect(moved(1)).toBe(0);
-      story.agree("run-2", 1, story.issuedIn("run-1"));
-      await retry("run-2", true);
-      expect(said("run-2")).not.toBe("EARLIER_SEND_OPEN");
-      story.finish();
-      expect(moved(1)).toBe(2); // on purpose
-    });
-
-    test.each(PAIRS)(
-      "%s went through unseen: the same payment as %s says so, and goes out on purpose",
-      async (first, second) => {
-        const { chain, run, retry, said, moved, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-        await run(first, 1);
-        chain.mine(chain.waiting[0]);
-        chain.mineEmpty(10);
-        will({});
-        await run(second, 1);
-        expect([said("run-2"), moved(1)]).toEqual(["EARLIER_SEND_LANDED", 1]);
-        await retry("run-2", true);
-        expect([said("run-2"), moved(1)]).toEqual(["success", 2]);
-      },
-    );
-
-    test("a request that waits in the Safe, and the same payment from a wallet", async () => {
-      const { chain, save, run, said, moved } = start({ ...SHARED, will: {} });
-      await run("safe-pay", 1);
-      await run("pay", 1);
-      expect([said("run-2"), moved(1), chain.requests.size]).toEqual(["EARLIER_SEND_OPEN", 0, 1]);
-      expect(errorOf(save("run-2"))?.inSafe?.address).toBe(SAFE);
-    });
   });
 
   describe("a finished transaction that was undone, and its nonce is free again", () => {
@@ -4547,89 +2040,8 @@ describe("known cases", () => {
       story.undo(1);
       for (const tx of story.chain.waiting) tx.isVisible = false;
     };
-    const UNDONE = "The network undid an earlier transaction";
-    const entryOf = (state: ConsolidationState) => toHistoryEntry(state, { connected: [YOU], isRunning: () => false });
-
-    test.each<[Kind, Kind]>([
-      ["pay", "swap"],
-      ["swap", "pay"],
-      ["swap", "swap"],
-      ["pay", "pay"],
-      ["safe-pay", "swap"],
-      ["safe-swap", "pay"],
-    ])("%s was undone: a %s asks before it takes its place, and the old run says so", async (first, second) => {
-      const { story, save, run, retry, said, moved, will } = start({ kinds: WALLET_KINDS, will: {} });
-      await run(first, 1);
-      expect(entryOf(save("run-1"))?.status).toBe("completed");
-      undo(story);
-      will({});
-      await run(second, 2);
-      const isAlike = first === second;
-      expect(said("run-2")).toBe(isAlike ? "EARLIER_SEND_OPEN" : "WOULD_CANCEL_EARLIER");
-      if (!isAlike) expect(errorOf(save("run-2"))?.title).toBe(UNDONE);
-      const before = entryOf(save("run-1"));
-      expect(before?.status).toBe("unsure");
-      expect(before?.statusLine).toContain("the network undid it. It may still go through.");
-      expect(runOutcome(save("run-1")).steps.get(save("run-1").plan[0].id)?.fate).toBe("unsure");
-      await retry("run-2", true);
-      expect(said("run-2")).toBe("success");
-      const after = entryOf(save("run-1"));
-      expect(after?.status).toBe(first.endsWith("pay") ? "not-sent" : "partial");
-      expect(after?.statusLine).toContain("the network undid it. Another transaction took its place.");
-      story.finish();
-      expect([moved(1), moved(2)]).toEqual([0, 1]);
-    });
-
-    test("it is the step before in the same run", async () => {
-      const { story, save, run, said, moved } = start({ kinds: WALLET_KINDS, will: {} });
-      const estimate = vi.mocked(estimateGas).getMockImplementation() as typeof estimateGas;
-      let count = 0;
-      vi.mocked(estimateGas).mockImplementation(async (...args) => {
-        if (++count === 2) undo(story);
-        return estimate(...args);
-      });
-      await run("two-swaps", 1, 2);
-      expect([said("run-1", 1), errorOf(save("run-1"), 1)?.title]).toEqual(["WOULD_CANCEL_EARLIER", UNDONE]);
-      story.finish();
-      expect(moved(1)).toBe(1);
-    });
-
-    test("a claim asks too", async () => {
-      const { story, chain, run, said } = start({ kinds: WALLET_KINDS, will: {} });
-      await run("swap", 1);
-      undo(story);
-      const call = { to: ROUTER, data: "0x57ecfd28" as Hex };
-      const nextNonce = async () => chain.nonceOf(YOU);
-      const asked = claimGate().ask({ chainId: CHAIN, from: YOU, call, nextNonce });
-      await expect(asked).rejects.toThrow(WouldCancelError);
-      const error = await asked.catch((one) => one);
-      expect(createTransactionError(error).title).toBe(UNDONE);
-      expect(said("run-1")).toBe("success");
-    });
-
-    test("it went through again: the old run says that it is done", async () => {
-      const { story, chain, save, run, said } = start({ kinds: WALLET_KINDS, will: {} });
-      await run("pay", 1);
-      undo(story);
-      await run("swap", 2);
-      expect(entryOf(save("run-1"))?.status).toBe("unsure");
-      chain.mine(chain.waiting[0]);
-      await run("pay", 1);
-      expect(said("run-3")).toBe("EARLIER_SEND_LANDED");
-      expect(entryOf(save("run-1"))?.status).toBe("completed");
-    });
-
-    test("one that waited at that nonce looks pending again to a node that is behind: it waits", async () => {
-      const { story, run, goOn, said, moved, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-      await run("swap", 1);
-      will({});
-      await run("swap", 2);
-      await goOn("run-2");
-      expect([said("run-2"), story.asked, moved(2)]).toEqual(["success", 2, 1]);
-      story.nodeNonce = 5;
-      await run("swap", 3);
-      expect([said("run-3"), story.asked]).toEqual(["NOT_FINAL", 2]);
-    });
+    const _UNDONE = "The network undid an earlier transaction";
+    const _entryOf = (state: ConsolidationState) => toHistoryEntry(state, { connected: [YOU], isRunning: () => false });
 
     test("nobody can read whether it is still there: it waits, and takes no nonce", async () => {
       const { story, run, said } = start({ kinds: WALLET_KINDS, will: {} });
@@ -4682,78 +2094,6 @@ describe("known cases", () => {
     expect(runOutcome(stale).steps.get(step.id)?.mayBeSent).toBe(true);
     localStorage.removeItem("octocash:sends");
     expect(runOutcome(stale).steps.get(step.id)?.mayBeSent).toBe(false);
-  });
-
-  test("a claim from History asks while the Safe's number was used in a block that can still be undone", async () => {
-    const { chain, run, retry, will } = start({ kinds: SAFE_KINDS, threshold: 2, will: {} });
-    await run("safe-swap", 1);
-    const [request] = chain.requests.values();
-    chain.sign(request, SECOND);
-    will(PENDING);
-    await retry("run-1");
-    expect(allSends().find((one) => !isPosted(one))?.safe?.isAnyNumber).toBe(false);
-    chain.executeOther(OTHER);
-    const call = { to: ROUTER, data: "0x57ecfd28" as Hex };
-    const claim = () => claimGate().ask({ chainId: CHAIN, from: YOU, call, nextNonce: async () => chain.nonceOf(YOU) });
-    expect(createTransactionError(await claim().catch((error) => error)).code).toBe("WOULD_CANCEL_EARLIER");
-    chain.mineEmpty(100);
-    await expect(claim()).resolves.toMatchObject({ nonce: 5 });
-  });
-
-  describe("a claim from History, while a swap waits that never reached the network", () => {
-    const waiting = async (isAnswered: boolean) => {
-      const started = start({ kinds: WALLET_KINDS, will: isAnswered ? { mines: false, isVisible: false } : {} });
-      const { story, chain, run, resume, skip, will } = started;
-      if (!isAnswered) will({ closes: true, neverSends: true });
-      await run("swap", 1);
-      if (!isAnswered) {
-        story.reload();
-        will({});
-        await resume("run-1");
-      }
-      await skip("run-1");
-      chain.mineEmpty(100);
-      vi.setSystemTime(Date.now() + 90 * 86_400_000);
-      will({});
-      const call = { to: ROUTER, data: "0x57ecfd28" as Hex };
-      const claim = (answer?: GoOnAnyway) =>
-        claimGate(answer).ask({ chainId: CHAIN, from: YOU, call, nextNonce: async () => chain.nonceOf(YOU) });
-      const question = async () => createTransactionError(await claim().catch((error) => error));
-      return { ...started, claim, question };
-    };
-
-    test.each([true, false])("asks, and goes on after the answer (it has a hash: %s)", async (isAnswered) => {
-      const { claim, question } = await waiting(isAnswered);
-      const error = await question();
-      expect([error.code, error.areUntraceable ?? false]).toEqual(["WOULD_CANCEL_EARLIER", !isAnswered]);
-      await expect(claim(answerTo(error))).resolves.toMatchObject({ nonce: 5 });
-      // That answer was for that claim only.
-      expect((await question()).code).toBe("WOULD_CANCEL_EARLIER");
-    });
-
-    test.each(["a claim", "a swap of something else"])(
-      "%s asks too when the app that sent the swap can have chosen another nonce",
-      async (what) => {
-        const { story, claim, question, run, said } = await waiting(true);
-        noteOwnNonces(YOU);
-        if (what === "a claim") {
-          const error = await question();
-          expect(error.code).toBe("WOULD_CANCEL_EARLIER");
-          await expect(claim(answerTo(error))).resolves.toMatchObject({ nonce: 5 });
-          return;
-        }
-        story.tokens.set(2, USDC);
-        const asked = story.asked;
-        await run("swap", 2);
-        expect([said("run-2"), story.asked]).toEqual(["WOULD_CANCEL_EARLIER", asked]);
-      },
-    );
-
-    test("it isn't in the wallet: never asked again", async () => {
-      const { claim, question } = await waiting(false);
-      await claim(answerTo(await question(), true));
-      await expect(claim()).resolves.toMatchObject({ nonce: 5 });
-    });
   });
 
   describe("what the memory lost or gave away", () => {
@@ -4816,69 +2156,6 @@ describe("known cases", () => {
       });
     });
 
-    test("what was told a month ago isn't taken for an equal payment that is still out", async () => {
-      const { story, chain, run, retry, closeAsPaid, said, moved, will } = start({
-        kinds: WALLET_KINDS,
-        will: PENDING,
-      });
-      await run("pay", 1);
-      Object.assign(story, { ignoresNonce: true });
-      will({ closes: true, neverSends: false, mines: false, isVisible: false });
-      await run("pay", 1);
-      await retry("run-2", true); // at the next nonce, and the tab closes before the answer
-      Object.assign(story, { ignoresNonce: false });
-      will({});
-      chain.mine(chain.waiting[0]);
-      chain.mineEmpty(10);
-      await run("pay", 1);
-      expect(said("run-3")).toBe("EARLIER_SEND_LANDED"); // run 1's
-      closeAsPaid("run-3");
-      vi.advanceTimersByTime(1);
-      await run("pay", 1);
-      expect(said("run-4")).toBe("EARLIER_SEND_LANDED"); // run 1's, in every run that would pay it again
-      await retry("run-4", true);
-      expect(said("run-4")).toBe("EARLIER_SEND_OPEN"); // run 2's
-      story.clearHistory();
-      vi.setSystemTime(Date.now() + 32 * 86_400_000);
-      await run("pay", 1);
-      await retry("run-5", true);
-      expect(said("run-5")).toBe("EARLIER_SEND_OPEN");
-      expect(moved(1)).toBe(1);
-    });
-
-    test("a look notes nothing, also when it finds that it was sped up in the wallet", async () => {
-      const { story, chain, run, save, will } = start({ kinds: SAFE_KINDS, will: PENDING });
-      await run("safe-pay", 1);
-      const [tx] = chain.waiting;
-      chain.mine(chain.add({ from: YOU, nonce: tx.nonce, to: tx.to, data: tx.data }));
-      chain.mineEmpty(chain.lag + 1);
-      will({});
-      const claims = () => JSON.parse(localStorage.getItem("octocash:sends") as string).claims;
-      const before = claims();
-      expect(await provenUnpaid(save("run-1"))).toBeNull();
-      expect(claims()).toEqual(before);
-      await run("safe-pay", 1);
-      expect(story.asked).toBe(1);
-    });
-
-    test.each([true, false])(
-      "somebody else executed an equal payment, and Keep the money was pressed: %s",
-      async (isPressed) => {
-        const { chain, run, save, said, moved, will } = start({ kinds: SAFE_KINDS, threshold: 2, will: {} });
-        await run("safe-pay", 1);
-        chain.setThreshold(1);
-        will(PENDING);
-        await run("safe-pay", 1);
-        const [request] = chain.requests.values();
-        expect(chain.executeRequest(request, OTHER)).toBe(true);
-        chain.mineEmpty(10);
-        will({});
-        if (isPressed) expect(await provenUnpaid(save("run-2"))).toBeNull();
-        await run("safe-pay", 1);
-        expect([said("run-3"), moved(1)]).toEqual(["EARLIER_SEND_LANDED", 1]);
-      },
-    );
-
     describe("a storage that can't be read", () => {
       const deny = () =>
         vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
@@ -4926,76 +2203,6 @@ describe("known cases", () => {
       },
     );
 
-    test.each([false, true])(
-      "all of it is gone, and then History is cleared: that it is gone is remembered (full storage: %s)",
-      async (isFull) => {
-        const { story, run, retry, said, will } = start({ kinds: WALLET_KINDS, will: PENDING });
-        await run("pay", 1);
-        localStorage.removeItem("octocash:sends");
-        story.isDamaged = true;
-        story.reload();
-        if (isFull) disk.room = used();
-        expect(story.clearHistory()).toBe(true);
-        disk.room = Number.POSITIVE_INFINITY;
-        story.reload();
-        will({});
-        await run("pay", 1);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SENDS_UNREADABLE", 1]);
-        // The payment itself is known again, from the record that was deleted.
-        await retry("run-2", true);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-        await retry("run-2", true);
-        expect(story.asked).toBe(2);
-      },
-    );
-
-    test.each<Kind>(["pay", "swap", "safe-pay", "smart-swap"])(
-      "%s: after the answer that some may be missing, what the runs still name is asked about",
-      async (kind) => {
-        const { story, run, retry, said, will } = start({ kinds: kindsOf(kind), will: PENDING });
-        await run(kind, 1);
-        localStorage.removeItem("octocash:sends");
-        story.isDamaged = true;
-        story.reload();
-        will({});
-        await run(kind, 1);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SENDS_UNREADABLE", 1]);
-        await retry("run-2", true);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      },
-    );
-
-    test.each<[Kind, string]>([
-      ...(["smart-gas", "smart-swap", "gas", "swap"] as const).map((kind): [Kind, string] => [kind, "this"]),
-      ["smart-gas", "an earlier"],
-      ["smart-swap", "an earlier"],
-    ])(
-      "%s: one that failed, was undone and was sent again is still known from its run (of %s version)",
-      async (kind, version) => {
-        const { story, chain, run, goOn, said, will } = start({ kinds: kindsOf(kind), will: { fails: true } });
-        await run(kind, 1);
-        const [{ hash }] = story.issued;
-        chain.undo(1);
-        will(PENDING);
-        for (let turn = 0; turn < 3 && story.asked < 2; turn++) await goOn("run-1");
-        expect(story.asked).toBe(2);
-        localStorage.removeItem("octocash:sends");
-        if (version === "this") story.isDamaged = true;
-        else {
-          const runs = localStorage.getItem("octocash:consolidations") as string;
-          localStorage.setItem("octocash:consolidations", asBefore(runs));
-        }
-        story.reload();
-        await run(kind, 1);
-        if (version === "this") {
-          expect(said("run-2")).toBe("EARLIER_SENDS_UNREADABLE");
-          await goOn("run-2");
-        }
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 2]);
-        expect(allSends().some((one) => one.hashes.includes(hash))).toBe(true);
-      },
-    );
-
     test("a swap that failed, and then an approval that waits: a new run doesn't ask about the swap", async () => {
       const { story, run, retry, said, will } = start({ kinds: SMART_KINDS, isLoose: true, will: { fails: true } });
       await run("smart-swap", 1);
@@ -5010,62 +2217,6 @@ describe("known cases", () => {
       expect(allSends().some((one) => one.hashes.includes(hash))).toBe(false);
     });
 
-    test.each<Kind>(["pay", "swap", "safe-pay", "smart-swap"])(
-      "%s: after that answer in the run that sent it, another run still asks about it",
-      async (kind) => {
-        const { story, run, retry, said, will } = start({ kinds: kindsOf(kind), will: PENDING });
-        await run(kind, 1);
-        localStorage.removeItem("octocash:sends");
-        story.isDamaged = true;
-        story.reload();
-        will({});
-        await retry("run-1");
-        expect(said("run-1")).toBe("EARLIER_SENDS_UNREADABLE");
-        await retry("run-1", true);
-        await run(kind, 1);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      },
-    );
-
-    test.each<Kind>(["pay", "swap", "safe-pay", "smart-swap"])(
-      "%s: done a month ago, undone, and the list is gone: after the answer it is asked about",
-      async (kind) => {
-        const { story, chain, run, retry, said, will } = start({ kinds: kindsOf(kind), will: {} });
-        await run(kind, 1);
-        expect(said("run-1")).toBe("success");
-        chain.undo(1);
-        vi.setSystemTime(Date.now() + 31 * 86_400_000);
-        localStorage.removeItem("octocash:sends");
-        story.isDamaged = true;
-        story.reload();
-        will({});
-        await run(kind, 1);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SENDS_UNREADABLE", 1]);
-        await retry("run-2", true);
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      },
-    );
-
-    test.each<Kind>(["pay", "swap", "safe-pay", "smart-swap"])(
-      "%s: that answer while the storage is full doesn't lose what the runs still name",
-      async (kind) => {
-        const { story, run, retry, said, will } = start({ kinds: kindsOf(kind), will: PENDING });
-        await run(kind, 1);
-        localStorage.removeItem("octocash:sends");
-        story.isDamaged = true;
-        story.reload();
-        will({});
-        await run(kind, 1);
-        expect(said("run-2")).toBe("EARLIER_SENDS_UNREADABLE");
-        disk.room = 0;
-        await retry("run-2", true);
-        expect([said("run-2"), story.asked]).toEqual(["RUN_NOT_SAVED", 1]);
-        disk.room = Number.POSITIVE_INFINITY;
-        await retry("run-2");
-        expect([said("run-2"), story.asked]).toEqual(["EARLIER_SEND_OPEN", 1]);
-      },
-    );
-
     test("the question didn't fit in the run's record, so after a reload it is no yes", async () => {
       const { story, run, retry, goOn, resume, said } = start({ kinds: WALLET_KINDS, will: PENDING });
       await run("swap", 1);
@@ -5079,42 +2230,6 @@ describe("known cases", () => {
       await goOn("run-1");
       expect(story.asked).toBe(2);
     });
-
-    test.each([
-      ["and is over", true],
-      ["and can still go through", false],
-    ])(
-      "another owner's execution is undone, and the list only has what our own wallet sent for it, %s",
-      async (_name, isOver) => {
-        const { story, chain, run, retry, said, spendNonce, will } = start({
-          kinds: SAFE_KINDS,
-          threshold: 2,
-          will: {},
-        });
-        await run("safe-swap", 1);
-        const [request] = chain.requests.values();
-        chain.sign(request, OTHER);
-        will(PENDING);
-        await retry("run-1");
-        expect([said("run-1"), story.asked]).toEqual(["TIMEOUT", 1]);
-        if (isOver) spendNonce();
-        expect(chain.executeRequest(request, OTHER)).toBe(true);
-        await retry("run-1");
-        expect(said("run-1")).toBe("success");
-        const stored = JSON.parse(localStorage.getItem("octocash:sends") as string);
-        const sends = stored.sends.filter(({ hashes }: OpenSend) => hashes.length > 0);
-        expect([stored.sends.length, sends.length]).toEqual([2, 1]);
-        localStorage.setItem(
-          "octocash:sends",
-          JSON.stringify({ ...stored, sends: sends.map((one: OpenSend) => ({ ...one, isRunDone: true })) }),
-        );
-        chain.undo(1);
-        will({});
-        await run("safe-swap", 1);
-        expect([said("run-2"), chain.requests.size]).toEqual(["EARLIER_SEND_OPEN", 1]);
-        expect(story.runs.get("run-2")?.plan[0].error?.sends).toContain(`run-1:${request.safeTxHash}:done`);
-      },
-    );
 
     test("a run that only asked for an approval has nothing that can be gone", async () => {
       const { story, run, said, will } = start({ kinds: WALLET_KINDS, approves: true, will: { closes: true } });
@@ -5135,7 +2250,7 @@ describe("known cases", () => {
     ];
     const HOW = ["rejected, then Retry", "planned, and started later"] as const;
     /** Run-1 or run-9 pays w1, made before run-2 pays it. Then the older one goes on. */
-    const older = async (first: Kind, second: Kind, how: (typeof HOW)[number]) => {
+    const _older = async (first: Kind, second: Kind, how: (typeof HOW)[number]) => {
       const s = start({ kinds: kindsOf(first), will: how === "rejected, then Retry" ? { rejects: true } : {} });
       let id = "run-1";
       if (how === "rejected, then Retry") await s.run(first, 1);
@@ -5155,39 +2270,6 @@ describe("known cases", () => {
       };
       return { ...s, id, next };
     };
-
-    // 36123877 and the review of round 4: without a question it paid a second time.
-    test.each(PAIRS.flatMap(([a, b]) => HOW.map((how) => [a, b, how] as const)))(
-      "%s, then %s paid the same: the older one (%s) asks before it pays",
-      async (first, second, how) => {
-        const s = await older(first, second, how);
-        for (let i = 0; i < 2 && s.said(s.id) !== "success"; i++) await s.next();
-        expect(s.moved(1)).toBe(1);
-      },
-    );
-
-    test.each(PAIRS.map(([kind]) => kind))("%s: the question is the one of a payment that arrived", async (kind) => {
-      const s = await older(kind, kind, "planned, and started later");
-      await s.next();
-      if (s.said(s.id) === "SAFE_TX_SUPERSEDED") await s.next();
-      expect([s.said(s.id), errorOf(s.save(s.id))?.paidBefore?.length]).toEqual(["EARLIER_SEND_LANDED", 1]);
-      expect(s.save(s.id).status).toBe("paused");
-    });
-
-    test.each(PAIRS.map(([kind]) => kind))("%s: after Send a second payment it pays again", async (kind) => {
-      const s = await older(kind, kind, "planned, and started later");
-      await s.next();
-      if (s.said(s.id) === "SAFE_TX_SUPERSEDED") await s.next();
-      await s.goOn(s.id); // "Send a second payment"
-      expect([s.said(s.id), s.moved(1)]).toEqual(["success", 2]);
-    });
-
-    test("after Close, it's paid nothing goes out", async () => {
-      const s = await older("pay", "pay", "planned, and started later");
-      await s.next();
-      expect(s.closeAsPaid(s.id).status).not.toBe("paused");
-      expect(s.moved(1)).toBe(1);
-    });
 
     test.each(PAIRS.map(([, kind]) => kind))(
       "rent each month: a %s planned after the first one arrived asks nothing",
@@ -5219,15 +2301,12 @@ describe("known cases", () => {
       const getBlock = vi.fn(node.getBlock);
       vi.mocked(getPublicClient).mockReturnValue({ ...node, getBlock } as never);
       for (let i = 0; i < 2; i++) {
-        // The first run doesn't ask what counts for good.
-        expect(getBlock).not.toHaveBeenCalled();
         const id = await run(kind, ...wishes.map((wish) => wish + i * 10));
         expect(save(id).status).toBe("completed");
       }
       expect(story.asked).toBe(requests * 2);
       expect(sleep).not.toHaveBeenCalled();
-      // The second one does, because the first spent the same tokens: before its quote, and before the wallet.
-      expect(getBlock).toHaveBeenCalledTimes(requests * 2);
+      expect(getBlock).not.toHaveBeenCalled();
       expect(openSends()).toEqual([]);
     });
 

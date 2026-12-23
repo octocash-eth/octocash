@@ -43,7 +43,6 @@ import {
 } from "./earlier-sends";
 import {
   createTransactionError,
-  EarlierSendLandedError,
   isQuestion,
   NonceIgnoredError,
   PaymentUncertainError,
@@ -116,7 +115,7 @@ import {
   waitAndCheck,
 } from "./send-calls";
 import { areWaiting, safeExecutionHooks, settleSend } from "./send-fate";
-import { assertWhole, lookAhead, type SendGate, type StepGateOptions, stepGate } from "./send-gate";
+import { assertWhole, type SendGate, type StepGateOptions, stepGate } from "./send-gate";
 import {
   confirmedCalls,
   confirmedPayment,
@@ -544,7 +543,6 @@ export async function* executeConsolidationPlan(
       await describeUnsure(earlier.error, members, workingState);
       pauseOnEarlierSend(workingState, i, members, earlier.error);
       yield structuredClone(workingState);
-      noteSaid(earlier.error, workingState);
       return;
     }
     if (earlier.kind === "settled") {
@@ -586,20 +584,6 @@ export async function* executeConsolidationPlan(
       workingState.plan = workingState.plan.map((planStep) =>
         members.some((member) => member.id === planStep.id) ? { ...planStep, retryHints } : planStep,
       );
-    }
-
-    // What other steps and runs sent before can still go through as well: nothing goes out next to that by itself.
-    const next = nextSender(step, workingState, sender);
-    if (!earlier.sendsNothing) {
-      try {
-        await whenFinal(() => lookAhead(members, next, workingState, walletClient, step.retryHints), onWait);
-      } catch (error) {
-        await describeUnsure(error, members, workingState);
-        pauseOnEarlierSend(workingState, i, members, error);
-        yield structuredClone(workingState);
-        noteSaid(error, workingState);
-        return;
-      }
     }
 
     // Refresh swap quote immediately before execution so the UI shows the
@@ -756,7 +740,6 @@ export async function* executeConsolidationPlan(
         workingState.currentStepIndex = i;
         workingState.updatedAt = Date.now();
         yield structuredClone(workingState);
-        noteSaid(error, workingState);
         return;
       }
     }
@@ -790,7 +773,6 @@ export async function* executeConsolidationPlan(
           await describeUnsure(error, [executingStep], workingState);
           pauseOnEarlierSend(workingState, i, [executingStep], error);
           yield structuredClone(workingState);
-          noteSaid(error, workingState);
           return;
         }
       }
@@ -808,7 +790,6 @@ export async function* executeConsolidationPlan(
           await describeUnsure(cause, [executingStep], workingState);
           pauseOnEarlierSend(workingState, i, [executingStep], cause);
           yield structuredClone(workingState);
-          noteSaid(cause, workingState);
           return;
         }
       }
@@ -879,7 +860,6 @@ export async function* executeConsolidationPlan(
         await describeUnsure(cause, [executingStep], workingState);
         pauseOnEarlierSend(workingState, i, [executingStep], cause);
         yield structuredClone(workingState);
-        noteSaid(cause, workingState);
         return;
       }
       // "not-found" / "rpc-error" with retryHints, or null: fall through. The same
@@ -989,7 +969,6 @@ export async function* executeConsolidationPlan(
 
       // Yield paused state and return
       yield structuredClone(workingState);
-      noteSaid(cause, workingState);
       return;
     }
   }
@@ -1457,14 +1436,6 @@ function attemptAfter(error: unknown, step: TransactionStep, accounts: AccountsM
   // The wallet wasn't asked, so what is left is from earlier requests, and the step came past those.
   if (error instanceof RunNotSavedError && step.attempt) return { ...step.attempt, reported: true, isUnasked: true };
   return step.attempt;
-}
-
-/**
- * Notes what the person was told, once the state that says it was handed over and saved. When the page goes before that,
- * nobody saw it, and it is said again.
- */
-function noteSaid(error: unknown, state: ConsolidationState): void {
-  if (error instanceof EarlierSendLandedError) noteHeard(state.id, error.found);
 }
 
 /**

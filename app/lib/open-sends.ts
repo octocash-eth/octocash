@@ -1102,7 +1102,7 @@ export function importSends(found: Found[], isRebuild = false): boolean {
  * Forgets what can't matter any more. `runs` are the saved ones, `isOpen` when they can still go on.
  * - Something that went through for good is kept for runs that were planned before the person heard that.
  * - What finished a step, was undone and never comes back stays while its run does.
- * - What finished a step stays until its block was seen to be final, however long ago that was (`isSpent`).
+ * - What finished a step stays until its block was seen to be final (`isSpent`), or for a month: no network undoes that.
  * - A claim is kept while anything else is open. Also something from after it can take the same transaction for its own:
  *   when the block is undone, the same request can be made again at the same number.
  */
@@ -1119,7 +1119,10 @@ export function pruneSends(runs: { id: string; createdAt: number; isOpen: boolea
     toldAt < old &&
     !runs.some(({ id, createdAt, isOpen }) => isOpen && !(createdAt > toldAt) && !acceptedBy.includes(id));
   const isTakeable = (send: OpenSend) => stored.sends.some((other) => other.id !== send.id && canTake(send, other));
-  const isGone = (send: OpenSend) => isLost(send) && send.askedAt < old && !runs.some(({ id }) => id === send.runId);
+  const isGone = (send: OpenSend) =>
+    send.askedAt < old &&
+    ((isLost(send) && !runs.some(({ id }) => id === send.runId)) ||
+      (send.doneBy !== undefined && !runs.some(({ id, isOpen }) => isOpen && id === send.runId)));
   const sends = stored.sends.filter(
     (send) => (!isHeard(send) || !isNamed(send) || isTakeable(send)) && !isGone(send) && !isGuessOver(send),
   );
