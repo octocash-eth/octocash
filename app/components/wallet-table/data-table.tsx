@@ -162,6 +162,16 @@ export function DataTable({
     },
   });
 
+  // The cards keep this one function, so that a tick only renders the card it is on.
+  const latestTable = React.useRef(table);
+  React.useLayoutEffect(() => {
+    latestTable.current = table;
+  });
+  const toggle = React.useCallback(
+    (id: string) => latestTable.current.getCoreRowModel().rowsById[id]?.toggleSelected(),
+    [],
+  );
+
   // The ticked tokens are above the others in the order in which they were ticked, whatever is searched for.
   const { rowsById } = table.getCoreRowModel();
   const ticked = Object.keys(rowSelection).flatMap((id) => rowsById[id] ?? []);
@@ -223,6 +233,7 @@ export function DataTable({
               picked={picked}
               others={others}
               listKey={JSON.stringify([table.state.columnFilters, order])}
+              onToggle={toggle}
               usdOf={usdOf}
               isPricePending={isPricePending}
               canSelectMore={canSelectMore}

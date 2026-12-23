@@ -1,18 +1,21 @@
 import { MoreHorizontal } from "lucide-react";
-import type { ReactNode } from "react";
+import * as React from "react";
 import { AddressLink } from "~/components/address/address-link";
 import { TokenDisplayAmount, TokenDisplayIcon, TokenDisplayRoot, TokenDisplaySymbol } from "~/components/token";
 import { Checkbox } from "~/components/ui/checkbox";
 import { Skeleton } from "~/components/ui/skeleton";
 import { useFormatFiat } from "~/context/currency-provider";
-import { getChainName } from "~/lib/tokens";
+import { getChainName, getTokenId } from "~/lib/tokens";
+import type { TokenAmount } from "~/lib/types";
 import { cn, formatAddress } from "~/lib/utils";
 import { ChainIcon } from "../chain/chain-icon";
-import type { WalletRow } from "./features";
 import { TokenActionsMenu } from "./token-actions-menu";
 
 interface TokenRowCardProps {
-  row: WalletRow;
+  token: TokenAmount;
+  isSelected: boolean;
+  /** Selects or deselects the token with this id. Give the same function every time, or every card renders again. */
+  onToggle: (tokenId: string) => void;
   /** USD value, undefined without a price. */
   usd: number | undefined;
   /** The price is still loading. */
@@ -22,7 +25,7 @@ interface TokenRowCardProps {
   /** On the page of a Safe: the card leaves out its wallet, which is the same for all. */
   isSafe?: boolean;
   /** Shown under the card's main line, and in it from md on, before the value. Clicks in it don't select the card. */
-  children?: ReactNode;
+  children?: React.ReactNode;
   /** Something in `children` needs fixing. */
   isInvalid?: boolean;
 }
@@ -31,9 +34,13 @@ interface TokenRowCardProps {
  * One token in one wallet. The checkbox is the control for keyboards and screen readers; for the mouse, a click
  * anywhere on the card outside its other controls selects it too. Only the checkbox deselects: a click beside the amount
  * field would lose what was entered.
+ *
+ * It renders again only when one of its props changes: a tick changes one card, and there can be hundreds.
  */
-export function TokenRowCard({
-  row,
+export const TokenRowCard = React.memo(function TokenRowCard({
+  token,
+  isSelected,
+  onToggle,
   usd,
   pricePending,
   canSelectMore,
@@ -42,14 +49,12 @@ export function TokenRowCard({
   isInvalid = false,
 }: TokenRowCardProps) {
   const formatFiat = useFormatFiat();
-  const token = row.original;
-  const isSelected = row.getIsSelected();
   const canToggle = isSelected || canSelectMore;
   const chainName = getChainName(token.chainId);
   const tokenLabel = `${token.symbol} on ${chainName}, ${formatAddress(token.walletAddress)}`;
 
   const toggle = () => {
-    if (canToggle) row.toggleSelected();
+    if (canToggle) onToggle(getTokenId(token));
   };
 
   return (
@@ -164,7 +169,7 @@ export function TokenRowCard({
       )}
     </div>
   );
-}
+});
 
 /** Widths of the bars for the symbol, chain, wallet, value and amount, so that the cards don't look all the same. */
 const SKELETON_WIDTHS = [

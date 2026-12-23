@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { resetDashboardForm } from "test/dashboard-form-mock";
 import { type Address, zeroAddress } from "viem";
@@ -9,7 +9,6 @@ import { type DeloraCatalog, discoverZerionTokens, fetchDeloraTokensForChain, fe
 import { ACCOUNTS } from "~/lib/run-scope";
 import type { TokenAmount } from "~/lib/types";
 import { sortingFor } from "./columns";
-import type { WalletRow } from "./features";
 import { TokenRowCard } from "./token-row-card";
 
 vi.mock("~/lib/api", async (importOriginal) => ({
@@ -42,6 +41,18 @@ vi.mock("~/components/dashboard/consolidate-panel", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/components/dashboard/consolidate-panel")>()),
   ConsolidatePanel: () => null,
 }));
+
+// Says which cards render: each has one menu.
+const cardRenders = vi.hoisted((): string[] => []);
+vi.mock("./token-actions-menu", async (importOriginal) => {
+  const { TokenActionsMenu } = await importOriginal<typeof import("./token-actions-menu")>();
+  return {
+    TokenActionsMenu: (props: React.ComponentProps<typeof TokenActionsMenu>) => {
+      cardRenders.push(props.token.symbol);
+      return <TokenActionsMenu {...props} />;
+    },
+  };
+});
 
 const W1 = "0x1111111111111111111111111111111111111111" as Address;
 const W2 = "0x2222222222222222222222222222222222222222" as Address;
@@ -290,21 +301,44 @@ describe("token list", () => {
       expect(await navigator.clipboard.readText()).toBe(usdc);
     });
 
+    test("the menu opens with the keyboard on its first item, and focus returns to its button", async () => {
+      hold("USDC", { price: 1 });
+      const { user } = await renderTable();
+      const button = () => screen.getByRole("button", { name: /^Actions for USDC/ });
+      for (const key of ["{Enter}", "{ArrowDown}", " "]) {
+        act(() => button().focus());
+        await user.keyboard(key);
+        expect(await screen.findByRole("menuitem", { name: "Copy token address" })).toHaveFocus();
+        await user.keyboard("{Escape}");
+        await waitFor(() => expect(button()).toHaveFocus());
+        cleanup();
+        await renderTable();
+      }
+    });
+
+    test("a tick renders its own card, not the others", async () => {
+      holdMany(10);
+      const { user } = await renderTable();
+      cardRenders.length = 0;
+      await user.click(checkboxes()[4]);
+      expect(isSelected("T04")).toBe(true);
+      expect(new Set(cardRenders)).toEqual(new Set(["T04"]));
+    });
+
     test("a click in the content under the main line doesn't select the card", async () => {
       hold("USDC", { price: 1 });
-      const toggleSelected = vi.fn();
-      const row = { original: held[0], getIsSelected: () => false, toggleSelected } as unknown as WalletRow;
+      const onToggle = vi.fn();
       render(
-        <TokenRowCard row={row} usd={1} pricePending={false} canSelectMore>
+        <TokenRowCard token={held[0]} isSelected={false} onToggle={onToggle} usd={1} pricePending={false} canSelectMore>
           <input aria-label="Amount" />
         </TokenRowCard>,
       );
 
       await userEvent.type(screen.getByRole("textbox", { name: "Amount" }), "1 2");
       expect(screen.getByRole("textbox", { name: "Amount" })).toHaveValue("1 2");
-      expect(toggleSelected).not.toHaveBeenCalled();
+      expect(onToggle).not.toHaveBeenCalled();
       await userEvent.click(screen.getByText("USDC"));
-      expect(toggleSelected).toHaveBeenCalledTimes(1);
+      expect(onToggle).toHaveBeenCalledTimes(1);
     });
 
     test("with one wallet the wallet address and the Wallets filter are still there", async () => {

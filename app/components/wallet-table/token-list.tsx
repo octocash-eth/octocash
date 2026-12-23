@@ -23,6 +23,8 @@ interface TokenListProps {
   others: readonly WalletRow[];
   /** Changes when the user changes what is listed or its order. */
   listKey: string;
+  /** Selects or deselects a token. The same function on every render. */
+  onToggle: (tokenId: string) => void;
   usdOf: UsdOf;
   isPricePending: (token: TokenAmount) => boolean;
   canSelectMore: boolean;
@@ -39,6 +41,7 @@ export function TokenList({
   picked,
   others,
   listKey,
+  onToggle,
   usdOf,
   isPricePending,
   canSelectMore,
@@ -90,7 +93,9 @@ export function TokenList({
       {rows.map((row) => (
         <TokenRowCard
           key={row.id}
-          row={row}
+          token={row.original}
+          isSelected={row.getIsSelected()}
+          onToggle={onToggle}
           usd={usdOf(row.original)}
           pricePending={isPricePending(row.original)}
           canSelectMore={canSelectMore}

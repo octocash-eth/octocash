@@ -127,8 +127,14 @@ export function TokenWorkspace({
   // come back selected on top of a full selection.
   const rowSelection = selectionWithin(tokens, storedSelection);
   const selected = tokens.filter((token) => rowSelection[getTokenId(token)]);
-  const changeSelection: OnChangeFn<RowSelectionState> = (updater) =>
+  // A tick shows on its card first. The sidebar takes longer and follows right after: until then it stays as it was.
+  const [ticks, countTick] = React.useReducer((n: number) => n + 1, 0);
+  const isSidebarBehind = React.useDeferredValue(ticks) !== ticks;
+  const lastSidebar = React.useRef<React.ReactNode>(null);
+  const changeSelection: OnChangeFn<RowSelectionState> = (updater) => {
+    countTick();
     setStoredSelection((stored) => functionalUpdate(updater, selectionWithin(tokens, stored)));
+  };
   const consolidation = useConsolidationForm({ scope, tokens, rowSelection, accounts, safeChecks, usdOf });
   const payment = usePaymentForm({
     scope,
@@ -234,6 +240,30 @@ export function TokenWorkspace({
     </Button>
   );
 
+  const sidebar =
+    isMobile || isSidebarBehind ? (
+      lastSidebar.current
+    ) : (
+      <BalanceSidebar
+        {...balanceProps}
+        selected={selected}
+        onClear={clearSelection}
+        action={selected.length === 0 && nothingSelected}
+        modeSwitch={modeSwitch}
+        panel={isPayment ? paymentPanel : undefined}
+      >
+        {selected.length > 0 ? (
+          <>
+            <SelectedTokens tokens={consolidation.planned} usdOf={usdOf} isPricePending={isPricePending} />
+            <ConsolidatePanel form={consolidation} safe={safe} accounts={accounts} />
+          </>
+        ) : undefined}
+      </BalanceSidebar>
+    );
+  React.useLayoutEffect(() => {
+    lastSidebar.current = sidebar;
+  });
+
   return (
     <div className="space-y-4">
       {/* The only place that announces the selection, whatever the layout. It is always there, because screen readers
@@ -277,22 +307,9 @@ export function TokenWorkspace({
             // scrollbar in the page margin, so that the cards keep their width. It ends 56 px above the bottom of the
             // screen: that room is for the support button, and nothing scrolls under it below the sticky Review bar.
             <div className="max-lg:order-first lg:sticky lg:top-[calc(89px+var(--run-bar,0px))] lg:-mr-4 lg:max-h-[calc(100dvh-161px-var(--run-bar,0px))] lg:overflow-y-auto lg:[scrollbar-width:thin]">
-              <div className="lg:w-[368px]">
-                <BalanceSidebar
-                  {...balanceProps}
-                  selected={selected}
-                  onClear={clearSelection}
-                  action={selected.length === 0 && nothingSelected}
-                  modeSwitch={modeSwitch}
-                  panel={isPayment ? paymentPanel : undefined}
-                >
-                  {selected.length > 0 ? (
-                    <>
-                      <SelectedTokens tokens={consolidation.planned} usdOf={usdOf} isPricePending={isPricePending} />
-                      <ConsolidatePanel form={consolidation} safe={safe} accounts={accounts} />
-                    </>
-                  ) : undefined}
-                </BalanceSidebar>
+              {/* While it is behind it can't be used: Review would plan the selection from before the tick. */}
+              <div inert={isSidebarBehind} className="lg:w-[368px]">
+                {sidebar}
               </div>
             </div>
           )}

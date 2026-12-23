@@ -261,6 +261,29 @@ describe("what is shown is what is planned", () => {
     expect(field("DAI").value).toBe("100");
   });
 
+  test("a tick shows on its card first; until the sidebar follows, it can't be used", async () => {
+    hold("DAI", { amount: 100 });
+    hold("LINK", { amount: 20 });
+    const { user } = await renderLoaded();
+    await user.click(select("DAI"));
+    expect(selectedValue()).toBe("$100.00");
+
+    // Outside `act`, which would wait for the sidebar too.
+    const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    env.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      select("LINK").click();
+      await Promise.resolve();
+      expect(fields()).toEqual(["100", "20"]);
+      expect(selectedValue()).toBe("$100.00");
+      expect(button("Review").closest("[inert]")).not.toBeNull();
+      await vi.waitFor(() => expect(selectedValue()).toBe("$120.00"));
+    } finally {
+      env.IS_REACT_ACT_ENVIRONMENT = true;
+    }
+    expect(button("Review").closest("[inert]")).toBeNull();
+  });
+
   test("an emptied amount counts as 0, also without leaving the field", async () => {
     hold("DAI", { amount: 100 });
     hold("LINK", { amount: 20 });

@@ -6,6 +6,17 @@ import { useEnsAddress, useEnsAvatar, useEnsName } from "wagmi";
 import { Avatar, AvatarFallback, AvatarImage } from "~/components/ui/avatar";
 import { cn } from "~/lib/utils";
 
+const blockies = new Map<string, string>();
+
+/** The generated picture of an address. Drawn once: the same wallet is on many cards. */
+function blockieOf(address: string): string {
+  const known = blockies.get(address);
+  if (known) return known;
+  const blockie = makeBlockie(address);
+  blockies.set(address, blockie);
+  return blockie;
+}
+
 function AddressAvatar({
   addressOrEns,
   className,
@@ -47,7 +58,7 @@ function AddressAvatar({
   const src = useMemo(() => {
     if (isLoading) return undefined;
     if (ensAvatar) return ensAvatar;
-    if (!isLoading && isAddress(address)) return makeBlockie(address);
+    if (!isLoading && isAddress(address)) return blockieOf(address);
     return undefined;
   }, [ensAvatar, address, isLoading]);
 

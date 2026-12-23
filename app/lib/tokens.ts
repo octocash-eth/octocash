@@ -132,6 +132,19 @@ const CRYPTO_ASSET_DECIMALS: Readonly<Record<string, number>> = Object.freeze({
   ETH: 6,
 });
 
+const numberFormats = new Map<string, Intl.NumberFormat>();
+
+/** Making a formatter is slow, and a list shows a value on every card, so each kind is made once. */
+function numberFormat(locale: string | undefined, options: Intl.NumberFormatOptions): Intl.NumberFormat {
+  const key = JSON.stringify([locale, options]);
+  let format = numberFormats.get(key);
+  if (!format) {
+    format = new Intl.NumberFormat(locale, options);
+    numberFormats.set(key, format);
+  }
+  return format;
+}
+
 export function formatFiat(amount: number, currency = "USD", decimals?: number): string {
   const code = currency.toUpperCase();
   const locale = getCurrencyLocale(currency);
@@ -139,10 +152,10 @@ export function formatFiat(amount: number, currency = "USD", decimals?: number):
   const cryptoDecimals = CRYPTO_ASSET_DECIMALS[code];
   if (cryptoDecimals !== undefined) {
     const fractionDigits = decimals ?? cryptoDecimals;
-    const formatted = amount.toLocaleString(locale, {
+    const formatted = numberFormat(locale, {
       minimumFractionDigits: fractionDigits,
       maximumFractionDigits: fractionDigits,
-    });
+    }).format(amount);
     return `${formatted} ${code}`;
   }
 
@@ -155,11 +168,11 @@ export function formatFiat(amount: number, currency = "USD", decimals?: number):
     options.maximumFractionDigits = decimals;
   }
   try {
-    return amount.toLocaleString(locale, options);
+    return numberFormat(locale, options).format(amount);
   } catch {
     // Unknown currency code: fall back to USD formatting so we never crash the
     // UI with an `Intl` `RangeError`.
-    return amount.toLocaleString("en-US", { ...options, currency: "USD" });
+    return numberFormat("en-US", { ...options, currency: "USD" }).format(amount);
   }
 }
 
