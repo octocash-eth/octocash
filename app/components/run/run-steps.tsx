@@ -64,10 +64,19 @@ interface RunStepsProps {
   wait?: SafeWait | null;
   /** A part of a card: a deeper heading, and on a phone "View tx" goes below its text. */
   isInCard?: boolean;
+  /** Below the last step. */
+  footer?: ReactNode;
 }
 
 /** The steps of a plan: numbered, and from the moment that something happens to one with its status instead. */
-export function RunSteps({ state, liveProgress, isStopped = false, wait = null, isInCard = false }: RunStepsProps) {
+export function RunSteps({
+  state,
+  liveProgress,
+  isStopped = false,
+  wait = null,
+  isInCard = false,
+  footer,
+}: RunStepsProps) {
   const Heading = isInCard ? "h3" : "h2";
   const { steps } = runOutcome(state);
   const hasStarted = state.status !== "ready" || state.plan.some((step) => step.status !== "pending");
@@ -110,6 +119,7 @@ export function RunSteps({ state, liveProgress, isStopped = false, wait = null, 
           ))}
         </ol>
       )}
+      {footer}
     </section>
   );
 }

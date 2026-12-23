@@ -742,7 +742,10 @@ describe("review", () => {
     expect(about("network fees in ETH")).toBe("0.0421 ETH kept for network fees");
     expect(screen.queryByText(/stayed in this wallet/)).not.toBeInTheDocument();
     expect(screen.queryByText("Not moved")).not.toBeInTheDocument();
-    expect(screen.getByText("Everything arrived")).toBeInTheDocument();
+    // Below the last step, and not in the summary too.
+    const arrived = screen.getByText("Everything arrived");
+    expect(region("Steps")).toContainElement(arrived);
+    expect(steps().at(-1)?.compareDocumentPosition(arrived)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 
   test("a gas top-up is one line like the others, with the rest behind its (i)", () => {
@@ -1344,8 +1347,6 @@ describe("done", () => {
 });
 
 describe("done, but not everything is certain or arrived", () => {
-  const summary = () => text(region("Summary"));
-
   test("a token that planning left out: not 'Everything arrived'", () => {
     const left = makeToken(USDC_ARB, 5_000_000n, ARB);
     const state = makeRun({
@@ -1354,8 +1355,8 @@ describe("done, but not everything is certain or arrived", () => {
       sourceTokens: [eth, usdcBase(1250.19), left],
     });
     show({ phase: "done", state });
-    expect(summary()).not.toContain("Everything arrived");
-    expect(summary()).toContain("Some tokens were left out");
+    expect(screen.queryByText("Everything arrived")).not.toBeInTheDocument();
+    expect(text(region("Steps"))).toContain("Some tokens were left out");
     expect(line("Not moved")).toBe("-$5.00");
   });
 
@@ -1382,7 +1383,7 @@ describe("done, but not everything is certain or arrived", () => {
       { status: "skipped" },
     );
     show({ phase: "done", state: makeRun({ status: "partial", plan }) });
-    expect(summary()).toContain("Checking if everything arrived");
+    expect(text(region("Steps"))).toContain("Checking if everything arrived");
     expect(line("You received")).toBe("At least 1,250.19 USDC");
     for (const label of ["Not moved", "Total cost", "Fees and price changes", "Network fees"])
       expect(screen.queryByText(label)).not.toBeInTheDocument();
@@ -1424,13 +1425,13 @@ describe("done, but not everything is certain or arrived", () => {
     test("it can't go through any more: nothing was sent, and the tokens stayed", async () => {
       await showWith({ kind: "not-sent" });
       expect(text(steps()[0])).toContain("Nothing was sent.");
-      expect(summary()).toContain("Some steps were skipped");
+      expect(text(region("Steps"))).toContain("Some steps were skipped");
       expect(text(within(region("You used")).getAllByRole("listitem")[0])).toContain("Not moved");
     });
 
     test("not sent so far: it can still go through, so it isn't called not sent", async () => {
       await showWith({ kind: "waiting" });
-      expect(summary()).toContain("Not everything has been sent yet");
+      expect(text(region("Steps"))).toContain("Not everything has been sent yet");
       expect(screen.getByRole("alert")).toHaveTextContent("It can still go through, so don't send it again yet.");
       expect(document.body.textContent).not.toContain("Nothing was sent");
     });

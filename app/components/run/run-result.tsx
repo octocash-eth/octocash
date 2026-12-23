@@ -36,7 +36,7 @@ export function hasAllArrived(state: ConsolidationState): boolean {
 const isLooking = (state: ConsolidationState): boolean =>
   [...runOutcome(state).steps.values()].some(({ look }) => look === "checking");
 
-/** The text under the title: about what is left over, not only about what was skipped. */
+/** The text below the last step: about what is left over, not only about what was skipped. */
 function outcomeText(state: ConsolidationState, leftovers: Leftover[]): string {
   const outcome = runOutcome(state);
   const undone = undoneOf(outcome)?.undone;
@@ -189,13 +189,12 @@ export function RunResult({ state }: { state: ConsolidationState }) {
 
   return (
     <RunLayout
-      steps={<RunSteps state={state} />}
-      aside={
-        <RunSummary
+      steps={
+        <RunSteps
           state={state}
-          tense="did"
-          heading={
-            <p className="mb-3 flex items-center gap-2.5 font-semibold">
+          footer={
+            // In line with the steps and their icons.
+            <p className="flex items-center gap-x-3 px-3.5 py-2.5 text-sm leading-5 font-semibold">
               {isLooking(state) ? (
                 <Loader2 aria-hidden className="size-5 shrink-0 animate-spin text-pink-700 dark:text-pink-400" />
               ) : isWhole ? (
@@ -206,7 +205,10 @@ export function RunResult({ state }: { state: ConsolidationState }) {
               {outcomeText(state, leftovers)}
             </p>
           }
-        >
+        />
+      }
+      aside={
+        <RunSummary state={state} tense="did">
           <div className="mt-4 space-y-2.5">
             <Button asChild className="h-12 w-[calc(100%-3px)] text-base font-semibold md:h-[46px]">
               <Link to={home.to}>{home.back}</Link>
