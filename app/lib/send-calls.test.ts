@@ -9,7 +9,7 @@ import {
   UserRejectedRequestError,
 } from "viem";
 import type { WaitForTransactionReceiptReturnType } from "viem/actions";
-import { beforeEach, describe, expect, type Mock, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, type Mock, test, vi } from "vitest";
 import { newGate } from "../../test/gate";
 import { SendUncertainError } from "./errors";
 import { prepareSendCalls, SendCallsError, switchChain, TransactionNotBroadcastError } from "./send-calls";
@@ -321,6 +321,65 @@ describe("sendCalls", () => {
 
     describe("step modes", () => {
       describe("atomic-steps", () => {
+        describe("an estimate that says the next call would fail", () => {
+          const FROM = "0x1234567890123456789012345678901234567890";
+          const approve = { to: "0x1111111111111111111111111111111111111111" as Address, data: "0x095ea7b3" as Hex };
+          const bridge = { to: "0x2222222222222222222222222222222222222222" as Address, data: "0x12345678" as Hex };
+          const refusal = () => {
+            const details = "execution reverted: ERC20: transfer amount exceeds allowance";
+            return new ExecutionRevertedError({ cause: new BaseError("refused", { details }), message: details });
+          };
+          const send = (calls: (typeof approve)[]) =>
+            prepareSendCalls(mockClient, newGate(), mockWaitForReceipt)("route", 1, FROM, calls, "atomic-steps").then(
+              ([hash]) => hash,
+              (error: Error) => error,
+            );
+          beforeEach(() => {
+            vi.useFakeTimers();
+            vi.mocked(mockClient.sendTransaction).mockResolvedValueOnce("0xapprove").mockResolvedValueOnce("0xbridge");
+            mockWaitForReceipt.mockImplementation(async (_client, { hash }) => createMockReceipt("success", [], hash));
+          });
+          afterEach(() => {
+            vi.useRealTimers();
+          });
+
+          test("right after an approval: the node can be late, so it is asked again", async () => {
+            vi.mocked(estimateGas)
+              .mockResolvedValueOnce(50_000n)
+              .mockRejectedValueOnce(refusal())
+              // Says nothing about the call, so it doesn't make it ready to send.
+              .mockRejectedValueOnce(new Error("Too many requests"))
+              .mockRejectedValueOnce(refusal())
+              .mockResolvedValueOnce(300_000n);
+            const sent = send([approve, bridge]);
+            await vi.advanceTimersByTimeAsync(1_000);
+            expect(mockClient.sendTransaction).toHaveBeenCalledTimes(1);
+            await vi.advanceTimersByTimeAsync(10_000);
+            expect(await sent).toBe("0xbridge");
+            expect(mockClient.sendTransaction).toHaveBeenCalledTimes(2);
+            expect(mockClient.sendTransaction).toHaveBeenLastCalledWith(
+              expect.objectContaining({ ...bridge, gas: 360_000n }),
+            );
+          });
+
+          test("it stays that way: the wallet isn't asked", async () => {
+            vi.mocked(estimateGas).mockResolvedValueOnce(50_000n).mockRejectedValue(refusal());
+            const sent = send([approve, bridge]);
+            await vi.advanceTimersByTimeAsync(20_000);
+            expect(await sent).toMatchObject({ message: expect.stringMatching(/would revert: .*exceeds allowance/) });
+            expect(mockClient.sendTransaction).toHaveBeenCalledTimes(1);
+          });
+
+          test("nothing went before it: it stops at once", async () => {
+            vi.mocked(estimateGas).mockRejectedValue(refusal());
+            const sent = send([bridge]);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(await sent).toMatchObject({ message: expect.stringMatching(/would revert/) });
+            expect(estimateGas).toHaveBeenCalledTimes(1);
+            expect(mockClient.sendTransaction).not.toHaveBeenCalled();
+          });
+        });
+
         test("executes calls one by one and succeeds", async () => {
           vi.mocked(mockClient.sendTransaction).mockResolvedValueOnce("0xfirst").mockResolvedValueOnce("0xsecond");
 

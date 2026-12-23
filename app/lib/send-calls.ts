@@ -443,6 +443,35 @@ function revertReason(reverted: ExecutionRevertedError): string {
   }
 }
 
+/** How long a node can take to know the call before this one, and how often it is asked again. */
+const LATE_NODE_TIMEOUT_MS = 15_000;
+const LATE_NODE_POLL_INTERVAL_MS = 1_500;
+
+const findRevert = (error: unknown): ExecutionRevertedError | undefined =>
+  error instanceof BaseError
+    ? ((error.walk((e) => e instanceof ExecutionRevertedError) as ExecutionRevertedError | null) ?? undefined)
+    : undefined;
+
+/**
+ * Runs `estimate`, and again for a while when it says that the call would revert right after another one was confirmed.
+ * That receipt came from the node of the wallet, and ours can be a block behind: without the approval, every swap or
+ * bridge reverts. Another error meanwhile doesn't take that back, so then the revert is what counts in the end.
+ */
+async function estimateAfter(isAfterConfirmed: boolean, estimate: () => Promise<bigint>): Promise<bigint> {
+  const deadline = Date.now() + LATE_NODE_TIMEOUT_MS;
+  let reverted: unknown;
+  for (;;) {
+    try {
+      return await estimate();
+    } catch (error) {
+      if (findRevert(error)) reverted = error;
+      if (!reverted || !isAfterConfirmed) throw error;
+      if (Date.now() >= deadline) throw reverted;
+    }
+    await new Promise((resolve) => setTimeout(resolve, LATE_NODE_POLL_INTERVAL_MS));
+  }
+}
+
 /**
  * Estimates gas for a transaction and sends it with a 20% buffer.
  * Also sets explicit maxFeePerGas/maxPriorityFeePerGas for precise cost control.
@@ -466,7 +495,8 @@ function revertReason(reverted: ExecutionRevertedError): string {
  *
  * The returned context (nonce, fees) is attached to errors thrown later so
  * the caller can persist it on the failed step. `callsAfter` is what the step
- * still sends after this one.
+ * still sends after this one, and `isAfterConfirmed` says that it already sent
+ * one that this can depend on, such as an approval.
  */
 export const estimateAndSendTransaction = async (
   client: WalletClient<HttpTransport, Chain, Account>,
@@ -482,11 +512,13 @@ export const estimateAndSendTransaction = async (
     ownHints,
     isFinalCall,
     callsAfter,
+    isAfterConfirmed = false,
     checkCost,
   }: {
     ownHints?: RetryHints;
     isFinalCall: boolean;
     callsAfter?: SentCall[];
+    isAfterConfirmed?: boolean;
     /** Gets the worst-case cost at the final fee, and the balance it was read with. A throw keeps the wallet from being asked. */
     checkCost?: (cost: bigint | undefined, balance: bigint | undefined) => void;
   },
@@ -505,12 +537,14 @@ export const estimateAndSendTransaction = async (
     // Estimate against our own public RPC, not the wallet's provider. Wallet
     // providers (MetaMask) wrap estimation reverts in opaque "Internal
     // JSON-RPC error" responses, hiding the revert reason we need below.
-    const estimatedGas = await estimateGas(getPublicClient(params.chain.id), {
-      account: params.account,
-      to: params.to,
-      data: params.data,
-      value: params.value,
-    });
+    const estimatedGas = await estimateAfter(isAfterConfirmed, () =>
+      estimateGas(getPublicClient(params.chain.id), {
+        account: params.account,
+        to: params.to,
+        data: params.data,
+        value: params.value,
+      }),
+    );
     gas = (estimatedGas * 120n) / 100n;
     console.log(
       `🔍 [GAS] chain=${params.chain.id} estimateGas=${estimatedGas} gas units, buffered(×1.2)=${gas} gas units`,
@@ -521,9 +555,9 @@ export const estimateAndSendTransaction = async (
     // fall back to 35% of the block gas limit when its own estimation also
     // reverts (on Arbitrum that's 35% × 2^50 gas ⇒ a "suggested fee" of
     // thousands of ETH). Abort with the decoded revert reason instead.
-    const reverted = err instanceof BaseError ? err.walk((e) => e instanceof ExecutionRevertedError) : undefined;
+    const reverted = findRevert(err);
     if (reverted) {
-      const reason = revertReason(reverted as ExecutionRevertedError);
+      const reason = revertReason(reverted);
       throw new SendCallsError(`Transaction would revert: ${reason}`, { cause: err });
     }
     // Transient RPC failure (rate limit, network) — proceed without an
@@ -892,6 +926,7 @@ export const prepareSendCalls = (
               ownHints: i === 0 ? retryHints : undefined,
               isFinalCall: i === calls.length - 1,
               callsAfter: calls.slice(i + 1),
+              isAfterConfirmed: i > 0,
             },
           );
 
