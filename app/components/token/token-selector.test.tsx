@@ -227,6 +227,20 @@ describe("TokenSelector validation", () => {
     expect(screen.getByText("Token already in the list")).toBeInTheDocument();
   });
 
+  test("knows Polygon's 0x…1010 as the POL that is already in the list", async () => {
+    const { user } = renderWithQueryClient(
+      <TokenSelector chainId={137} value="" onChange={mockOnChange} options={getDefaultTokenOptions(137)} />,
+    );
+
+    await user.click(screen.getByRole("button"));
+    await user.type(
+      screen.getByPlaceholderText("Search or paste token address"),
+      "0x0000000000000000000000000000000000001010",
+    );
+
+    expect(screen.getByText("Token already in the list")).toBeInTheDocument();
+  });
+
   test("allows same token address on different chains", () => {
     const mainnetToken = formatTokenValue(1, "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", 6, "USDC", "USD Coin");
     const baseToken = formatTokenValue(8453, "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", 6, "USDC", "USD Coin");

@@ -274,6 +274,24 @@ describe("delora", () => {
       });
     });
 
+    test("lists Polygon's native coin once, not also as MATIC at 0x…1010", async () => {
+      const MATIC = "0x0000000000000000000000000000000000001010";
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            "137": [
+              { address: MATIC, chainId: 137, symbol: "MATIC", name: "Polygon", decimals: 18, priceUSD: "0.0575" },
+              { address: zeroAddress, chainId: 137, symbol: "POL", name: "POL", decimals: 18, priceUSD: "0.0576" },
+            ],
+          }),
+      });
+
+      const catalog = await fetchDeloraTokensForChain(137);
+
+      expect([...catalog.values()].map((t) => t.symbol)).toEqual(["POL"]);
+    });
+
     test("keeps positive catalog prices and drops null or zero ones", async () => {
       mockFetch.mockResolvedValueOnce({
         ok: true,

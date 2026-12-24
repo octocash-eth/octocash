@@ -1,6 +1,6 @@
 import { type Address, getAddress, isAddress, isAddressEqual, parseUnits, zeroAddress } from "viem";
 import { STAKED_TOKENS } from "~/data/staked-tokens";
-import { USDC } from "~/data/token-contracts";
+import { isNativeAlias, USDC } from "~/data/token-contracts";
 import type { TokenAmount } from "../types";
 import { deloraBaseUrl, deloraHeaders } from "./delora-client";
 
@@ -98,6 +98,8 @@ export async function fetchDeloraTokensForChain(chainId: number, signal?: AbortS
   const catalog = new Map<string, DeloraCatalogToken>();
   for (const t of data[String(chainId)] ?? []) {
     if (!isAddress(t.address, { strict: false })) continue;
+    // Polygon's catalog has the native coin twice. Both would show the same balance, and a plan would spend it twice.
+    if (isNativeAlias(chainId, t.address)) continue;
     const price = t.priceUSD == null ? Number.NaN : Number(t.priceUSD);
     catalog.set(t.address.toLowerCase(), {
       address: getAddress(t.address.toLowerCase()),

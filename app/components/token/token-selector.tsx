@@ -3,7 +3,7 @@ import * as React from "react";
 import type { Address } from "viem";
 import { erc20Abi, getAddress, isAddress, isAddressEqual, zeroAddress } from "viem";
 import { usePublicClient } from "wagmi";
-import { DAI, ETH, POL, USDC, USDS, USDT, WBTC, XDAI } from "~/data/token-contracts";
+import { DAI, ETH, isNativeAlias, POL, USDC, USDS, USDT, WBTC, XDAI } from "~/data/token-contracts";
 import { Combobox, type ComboboxOption } from "../combobox";
 import { TokenLabel } from "./token-label";
 
@@ -315,10 +315,11 @@ export function TokenSelector({
       if (!s) return [true, ""];
 
       // Check if already exists (by address or symbol)
+      const address = isNativeAlias(chainId, s) ? zeroAddress : s.toLowerCase();
       const exists = enrichedOptions.some((o) => {
         const p = parseTokenValue(o.value);
         if (!p) return false;
-        return p.address.toLowerCase() === s.toLowerCase() || p.symbol.toLowerCase() === s.toLowerCase();
+        return p.address.toLowerCase() === address || p.symbol.toLowerCase() === s.toLowerCase();
       });
       if (exists) return [false, "Token already in the list"];
 
@@ -329,7 +330,7 @@ export function TokenSelector({
 
       return [true, ""];
     },
-    [enrichedOptions],
+    [enrichedOptions, chainId],
   );
 
   // Add custom option if it doesn't already exist
@@ -353,8 +354,8 @@ export function TokenSelector({
       }
 
       // Must be an address
-      const address = isAddress(input) ? getAddress(input) : null;
-      if (!address) return null;
+      if (!isAddress(input)) return null;
+      const address = isNativeAlias(chainId, input) ? zeroAddress : getAddress(input);
 
       // Fetch metadata for this token
       try {

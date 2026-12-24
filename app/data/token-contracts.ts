@@ -68,6 +68,13 @@ export const POL: Record<number, `0x${string}`> = {
   [polygon.id]: "0x0000000000000000000000000000000000000000",
 };
 
+/** Polygon's native coin seen as an ERC20. Its balance is the POL balance, but some lists have it as MATIC too. */
+const POLYGON_NATIVE_ERC20 = "0x0000000000000000000000000000000000001010";
+
+/** Whether `address` is the chain's native coin under a second address. We only use the zero address for it. */
+export const isNativeAlias = (chainId: number, address: string): boolean =>
+  chainId === polygon.id && address.toLowerCase() === POLYGON_NATIVE_ERC20;
+
 export const XDAI: Record<number, `0x${string}`> = {
   [gnosis.id]: "0x0000000000000000000000000000000000000000",
 };

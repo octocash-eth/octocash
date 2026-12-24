@@ -176,6 +176,20 @@ describe("token ref helpers", () => {
     ]);
   });
 
+  test("extraTokenRefs never reads Polygon's native coin a second time as MATIC", () => {
+    // What a run from before the catalog left it out has saved.
+    const matic = {
+      chainId: 137,
+      token: "0x0000000000000000000000000000000000001010" as Address,
+      symbol: "MATIC",
+      decimals: 18,
+    };
+    const polygonCatalog = new Map([[zeroAddress, { address: zeroAddress, symbol: "POL", name: "POL", decimals: 18 }]]);
+
+    expect(extraTokenRefs(137, polygonCatalog, [matic])).toEqual([]);
+    expect(extraTokenRefs(137, undefined, [matic])).toEqual([{ chainId: 137, token: zeroAddress }]);
+  });
+
   test("watchedTokensFromConsolidations covers destination and source tokens", () => {
     const record = {
       destinationToken: { chainId: 8453, token: ODD, walletAddress: WALLET, symbol: "ODD", decimals: 18 },

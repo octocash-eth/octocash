@@ -1,5 +1,6 @@
 import { type Address, erc20Abi, formatUnits, zeroAddress } from "viem";
 import { chains } from "~/data/supported-chains";
+import { isNativeAlias } from "~/data/token-contracts";
 import { getPublicClient } from "../public-client";
 import type { ConsolidationState, TokenAmount } from "../types";
 import { scanBalances } from "./balance-scanner";
@@ -167,8 +168,10 @@ export function extraTokenRefs(
 ): TokenRef[] {
   const out = new Map<string, TokenRef>();
   if (!catalog) out.set(zeroAddress, { chainId, token: zeroAddress });
-  for (const ref of sources) {
-    if (ref.chainId !== chainId) continue;
+  for (const source of sources) {
+    if (source.chainId !== chainId) continue;
+    // Runs saved before the catalog left the second address out can still have it.
+    const ref = isNativeAlias(chainId, source.token) ? { chainId, token: zeroAddress } : source;
     const key = ref.token.toLowerCase();
     if (catalog?.has(key)) continue;
     // Prefer the entry that carries metadata.

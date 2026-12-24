@@ -1,5 +1,6 @@
 import { type Address, getAddress, zeroAddress } from "viem";
 import { chainIdToZerionId } from "~/data/supported-chains";
+import { isNativeAlias } from "~/data/token-contracts";
 
 /**
  * Zerion is used for token *discovery* only: which tokens a wallet holds,
@@ -223,8 +224,7 @@ export async function discoverZerionTokens(walletAddress: string): Promise<Disco
 
       // Zerion reports Polygon's native POL as 0x…1010; we use zeroAddress.
       const token =
-        implementation.address &&
-        !(chainId === 137 && implementation.address === "0x0000000000000000000000000000000000001010")
+        implementation.address && !isNativeAlias(chainId, implementation.address)
           ? getAddress(implementation.address)
           : zeroAddress;
 
