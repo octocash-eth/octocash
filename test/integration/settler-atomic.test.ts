@@ -149,7 +149,7 @@ describe("atomic Settler route on a Base fork", () => {
     const feeAfter = await balanceOf(chainId, usdc, OCTOCASH_FEE_WALLET, execute.blockNumber);
     const fee = feeAfter - feeBefore;
     const expectedFee = routeFee(out);
-    expect(fee >= expectedFee - 1n && fee <= expectedFee + 1n, `fee ${fee} vs 0.1% of ${out}`).toBe(true);
+    expect(fee >= expectedFee - 1n && fee <= expectedFee + 1n, `fee ${fee} vs 0.2% of ${out}`).toBe(true);
     const gained = (await balanceOf(chainId, usdc, wallet)) - before;
     expect(gained).toBeGreaterThanOrEqual(minOutput);
     for (const t of new Set([BASE_WETH, BASE_DEGEN, usdc, ...degenHops.map((h) => h.tokenOut)])) {

@@ -16,10 +16,12 @@ import {
 import { gnosis, mainnet } from "viem/chains";
 import { chainIdToDomain, tokenMessenger } from "~/data/cctp-contracts";
 import { FOREIGN_OMNIBRIDGE, HOME_OMNIBRIDGE, USDC_ON_XDAI, USDC_TRANSMUTER } from "~/data/omnibridge-contracts";
-import { SETTLER_NATIVE, SETTLER_ROUTE_CHAINS } from "~/data/settler";
+import { ALLOWANCE_HOLDER, SETTLER_NATIVE, SETTLER_ROUTE_CHAINS } from "~/data/settler";
 import { chains } from "~/data/supported-chains";
 import { USDC as USDC_ADDRESSES } from "~/data/token-contracts";
+import { settlerBurnCall } from "./cctp";
 import type { DeloraSwapLeg } from "./delora";
+import { bridgeAmounts, feeTransfer, totalOf } from "./move-fees";
 import { transferAmount } from "./payment";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 import { buildPlannedRouteCalls } from "./routing/route-calls";
@@ -883,19 +885,30 @@ function buildStepSimOps(step: TransactionStep, artifacts: PlanArtifacts): SimOp
       return buildSwapLegSimOps(legs);
     }
 
-    case "bridge": {
-      const totalAmount = step.inputTokens.reduce((sum, t) => sum + t.amount, 0n);
-      return buildBridgeSimOps(step.chainId, step.outputToken.chainId, step.outputToken.walletAddress, totalAmount);
-    }
-
+    case "bridge":
     case "gnosis-bridge": {
-      const totalAmount = step.inputTokens.reduce((sum, t) => sum + t.amount, 0n);
-      return buildOmnibridgeSimOps(
-        step.chainId,
-        step.outputToken.walletAddress,
-        totalAmount,
-        step.inputTokens[0]?.token,
-      );
+      const { deposit, fee } = bridgeAmounts(step.inputTokens, step.bridgeFeeMode);
+      const input = step.inputTokens[0];
+      if (step.bridgeFeeMode === "settler" && fee > 0n) {
+        const amount = totalOf(step.inputTokens);
+        const burn = settlerBurnCall({ ...input, amount }, step.outputToken, fee, deposit - step.outputToken.amount);
+        return [
+          {
+            op: "erc20-approval",
+            call: {
+              to: input.token,
+              data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [ALLOWANCE_HOLDER, amount] }),
+            },
+          },
+          { op: "settler-route", call: { to: burn.to as Address, data: burn.data } },
+        ];
+      }
+      const ops =
+        step.type === "bridge"
+          ? buildBridgeSimOps(step.chainId, step.outputToken.chainId, step.outputToken.walletAddress, deposit)
+          : buildOmnibridgeSimOps(step.chainId, step.outputToken.walletAddress, deposit, input.token);
+      if (fee > 0n) ops.unshift({ op: "transfer-erc20", call: feeTransfer(input.token, fee) });
+      return ops;
     }
 
     case "transfer": {
@@ -1336,7 +1349,10 @@ function getStepOperations(step: TransactionStep): OperationType[] {
       return ops;
     }
     case "bridge":
-      return ["cctp-approval", "cctp-burn"];
+      if (step.bridgeFeeMode === "settler") return ["erc20-approval", "settler-route"];
+      return step.bridgeFeeMode === "batch"
+        ? ["transfer-erc20", "cctp-approval", "cctp-burn"]
+        : ["cctp-approval", "cctp-burn"];
     case "route":
       return routeStepOperations(step);
     case "claim":
@@ -1348,9 +1364,10 @@ function getStepOperations(step: TransactionStep): OperationType[] {
       const inputToken = step.inputTokens[0]?.token;
       const isUsdcEgress =
         step.chainId === gnosis.id && (!inputToken || isAddressEqual(inputToken, USDC_ADDRESSES[gnosis.id] as Address));
-      return isUsdcEgress
-        ? ["erc20-approval", "omnibridge-relay", "omnibridge-relay"]
-        : ["erc20-approval", "omnibridge-relay"];
+      const ops: OperationType[] = ["erc20-approval", "omnibridge-relay"];
+      if (isUsdcEgress) ops.push("omnibridge-relay");
+      if (step.bridgeFeeMode === "batch") ops.unshift("transfer-erc20");
+      return ops;
     }
     case "gnosis-claim":
       // One executeSignatures per AMB message (one message per bridge step).

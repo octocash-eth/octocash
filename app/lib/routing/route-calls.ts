@@ -17,18 +17,19 @@ import {
 import { chainIdToDomain, tokenAddresses, tokenMessenger } from "~/data/cctp-contracts";
 import {
   ALLOWANCE_HOLDER,
-  OCTOCASH_ROUTE_FEE_PPM,
+  LEGACY_SWAP_FEE_PPM,
   PINNED_SETTLER,
-  PPM,
   SETTLER_NATIVE,
   SETTLER_ROUTE_CHAINS,
 } from "~/data/settler";
 import { SWAP_VENUES } from "~/data/swap-venues";
+import { USDC } from "~/data/token-contracts";
 import { finalityThresholdFor, getBridgeFee, getDestinationCaller, withMaxFeeBuffer } from "../cctp";
 import { SLIPPAGE_LIMIT, simulateCallLogs, simulateSwapDelivery } from "../delora";
 import { getPublicClient } from "../public-client";
 import { buildERC20ApprovalCalls } from "../tokens";
 import type { RouteStepData, TokenAmount, TransactionStep } from "../types";
+import { afterFee, paysBeforeSwap } from "./route-fee";
 import {
   allowanceHolderExecCalldata,
   burnAction,
@@ -49,7 +50,6 @@ const BURN_TRANSFER_TYPE = "fast";
 const BPS_DENOM = 10_000n;
 const SLIPPAGE_BPS = BigInt(Math.round(SLIPPAGE_LIMIT * 10_000));
 const withSlippage = (x: bigint): bigint => (x * (BPS_DENOM - SLIPPAGE_BPS)) / BPS_DENOM;
-const afterFee = (x: bigint): bigint => x - (x * OCTOCASH_ROUTE_FEE_PPM) / PPM;
 
 const isNative = (token: Address): boolean =>
   isAddressEqual(token, zeroAddress) || isAddressEqual(token, SETTLER_NATIVE);
@@ -106,15 +106,20 @@ function legSold(token: Address, hops: readonly Pick<QuotedHop, "tokenIn" | "nat
  * whose input another leg sells at any hop (an intermediate, the wrapped native a native leg
  * wraps into, or the ETH a native-ETH V4 hop's wraps take) must run first, while Settler's balance
  * of that token is still only its own input.
+ * Output-fee legs must also finish before the first USDC fee leg, so their combined
+ * fee can be taken before any already-paid output reaches Settler.
  * Independent legs keep their input order. Throws {@link RouteLegConflictError} on a cycle.
  */
 export function orderRouteLegs(
-  legs: readonly { token: Address; hops: readonly Pick<QuotedHop, "tokenIn" | "native">[] }[],
+  legs: readonly { token: Address; hops: readonly Pick<QuotedHop, "tokenIn" | "native" | "feeBeforeSwap">[] }[],
 ): number[] {
   const n = legs.length;
   const sold = legs.map(({ token, hops }) => legSold(token, hops));
+  const prepaid = legs.map(({ hops }) => paysBeforeSwap(hops));
   // before[j] holds the legs that must run before leg j.
-  const before = legs.map((_, j) => legs.flatMap((l, i) => (i !== j && sold[j].has(heldKey(l.token)) ? [i] : [])));
+  const before = legs.map((_, j) =>
+    legs.flatMap((l, i) => (i !== j && (sold[j].has(heldKey(l.token)) || (prepaid[j] && !prepaid[i])) ? [i] : [])),
+  );
   const order: number[] = [];
   const placed = new Set<number>();
   while (order.length < n) {
@@ -219,6 +224,19 @@ function checkRouteStep(step: TransactionStep): CheckedRouteStep {
   if (data.legs.some((l) => !isAddressEqual(routeOnChainOut(l.route), routeOut))) {
     throw new Error("Every leg of a route step must end in the same token");
   }
+  for (const { route } of data.legs) {
+    if (route.feeExempt !== data.legs[0].route.feeExempt) throw new Error("Mixed fee status in one Settler batch");
+    const marked = route.hops.filter((hop) => hop.feeBeforeSwap);
+    if (marked.length === 0) continue;
+    if (
+      route.feeExempt ||
+      marked.length !== 1 ||
+      !isAddressEqual(marked[0].tokenIn, USDC[chainId]) ||
+      isAddressEqual(routeOut, USDC[chainId])
+    ) {
+      throw new Error("A route may take its fee before exactly one USDC sell");
+    }
+  }
   const nativeOut = paysNative(step, data);
   if (nativeOut && !isAddressEqual(routeOut, SWAP_VENUES[chainId].wrappedNative)) {
     throw new Error("A native payout must end in the chain's wrapped native token");
@@ -254,6 +272,7 @@ function legSwapActions(settler: Address, leg: PreparedLeg, wrappedNative: Addre
     const sellsEth = h.native === "in";
     if (sellsEth && !holdsEth) actions.push(unwrapAction(wrappedNative));
     if (!sellsEth && holdsEth) actions.push(wrapAction(wrappedNative));
+    if (h.feeBeforeSwap) actions.push(feeAction(h.tokenIn));
     actions.push(hopAction(settler, h, withSlippage(h.amountOut)));
     if (sellsEth) actions.push(wrapAction(wrappedNative));
     holdsEth = h.native === "out";
@@ -297,19 +316,36 @@ function encodeRouteCalls(
 ): { calls: Call[]; minOutput: bigint } {
   const { chainId } = step;
   const { settler, mode, ending } = data;
-  const expectedNet = afterFee(legs.reduce((sum, l) => sum + l.expectedOut, 0n));
-  const minOutput = withSlippage(expectedNet);
   const { wrappedNative } = SWAP_VENUES[chainId];
   if (mode === "atomic" && legs.length > 1) {
     // Paths can change between planning and execution, so the order is settled here.
     legs = orderRouteLegs(legs.map((l) => ({ token: l.input.token, hops: l.hops }))).map((i) => legs[i]);
   }
 
-  const swapActions: Hex[] = legs.flatMap((l) => legSwapActions(settler, l, wrappedNative));
+  // Settler charges a percentage of its whole token balance. Take the output
+  // fee once, before the USDC-paying legs add their proceeds to that balance.
+  const outputFeeLegs = legs.filter((leg) => !paysBeforeSwap(leg.hops));
+  const usdcFeeLegs = legs.filter((leg) => paysBeforeSwap(leg.hops));
+  const feeExempt = data.legs[0].route.feeExempt;
+  const legacy = !step.firstMoveFees;
+  const gross = outputFeeLegs.reduce((sum, leg) => sum + leg.expectedOut, 0n);
+  const outputNet = feeExempt ? gross : afterFee(gross, !step.firstMoveFees);
+  const minOutput = withSlippage(usdcFeeLegs.reduce((sum, leg) => sum + leg.expectedOut, outputNet));
+  const swapActions = outputFeeLegs.flatMap((leg) => legSwapActions(settler, leg, wrappedNative));
+  if (outputFeeLegs.length && usdcFeeLegs.length)
+    swapActions.push(feeAction(routeOut, legacy ? LEGACY_SWAP_FEE_PPM : undefined));
+  for (const [i, leg] of usdcFeeLegs.entries()) {
+    swapActions.push(...legSwapActions(settler, leg, wrappedNative));
+    // Return a partial fill before another USDC sell can charge its remainder again.
+    if (i + 1 < usdcFeeLegs.length && leg.hops.some((h) => h.feeBeforeSwap && TICK_WALKING.has(h.venue))) {
+      swapActions.push(sweepAction(USDC[chainId], sender));
+    }
+  }
   // After every leg's swaps, so a sweep never takes a later leg's input.
   const sweepActions = sweptTokens(legs, wrappedNative).map((token) => sweepAction(token, sender));
 
-  const endingActions: Hex[] = [feeAction(routeOut)];
+  const endingActions: Hex[] =
+    feeExempt || usdcFeeLegs.length ? [] : [feeAction(routeOut, legacy ? LEGACY_SWAP_FEE_PPM : undefined)];
   let slippage = { recipient: zeroAddress as Address, buyToken: zeroAddress as Address, minAmountOut: 0n };
   if (ending.kind === "payout") {
     if (nativeOut) endingActions.push(unwrapAction(routeOut));
@@ -384,7 +420,8 @@ export async function buildRouteCalls(
   let burnMaxFee = 0n;
   if (data.ending.kind === "burn") {
     burnTarget(chainId, data.ending.destinationChainId, routeOut);
-    const expectedNet = afterFee(legs.reduce((sum, l) => sum + l.expectedOut, 0n));
+    const gross = legs.reduce((sum, l) => sum + l.expectedOut, 0n);
+    const expectedNet = data.legs[0].route.feeExempt ? gross : afterFee(gross, !step.firstMoveFees);
     const baseFee = await getBridgeFee(expectedNet, chainId, data.ending.destinationChainId, BURN_TRANSFER_TYPE);
     burnMaxFee = withMaxFeeBuffer(baseFee);
   }
@@ -418,7 +455,8 @@ export function buildPlannedRouteCalls(step: TransactionStep): Call[] {
   }));
   let burnMaxFee = 0n;
   if (data.ending.kind === "burn") {
-    const planned = afterFee(legs.reduce((sum, l) => sum + l.expectedOut, 0n));
+    const gross = legs.reduce((sum, l) => sum + l.expectedOut, 0n);
+    const planned = data.legs[0].route.feeExempt ? gross : afterFee(gross, !step.firstMoveFees);
     const fee = planned > step.outputToken.amount ? planned - step.outputToken.amount : 0n;
     burnMaxFee = withMaxFeeBuffer(fee);
   }

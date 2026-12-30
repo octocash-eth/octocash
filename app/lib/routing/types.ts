@@ -21,16 +21,22 @@ export interface Hop {
 }
 
 export interface QuotedHop extends Hop {
+  /** Take the Octocash fee in USDC before this hop. amountIn is the remainder to swap. */
+  feeBeforeSwap?: true;
   amountIn: bigint;
   amountOut: bigint;
   gasUnits: bigint;
 }
 
 export interface Route {
+  /** This value already paid Octocash's fee in the run. */
+  feeExempt?: true;
   chainId: number;
   tokenIn: Address;
   tokenOut: Address;
+  /** Full amount to pull, including any input fee. */
   amountIn: bigint;
+  /** Last hop output, before any fee still due on output. */
   amountOut: bigint;
   hops: QuotedHop[];
   gasUnits: bigint;

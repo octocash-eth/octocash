@@ -28,7 +28,13 @@ import { USDC } from "~/data/token-contracts";
 import type { RouteStepData, TokenAmount, TransactionStep } from "~/lib/types";
 import { getBridgeFee, getDestinationCaller } from "../cctp";
 import { buildERC20ApprovalCalls } from "../tokens";
-import { buildRouteCalls, orderRouteLegs, RouteLegConflictError, simulateRouteDelivery } from "./route-calls";
+import {
+  buildPlannedRouteCalls,
+  buildRouteCalls,
+  orderRouteLegs,
+  RouteLegConflictError,
+  simulateRouteDelivery,
+} from "./route-calls";
 import {
   burnAction,
   feeAction,
@@ -95,6 +101,7 @@ function step(data: Partial<RouteStepData> & Pick<RouteStepData, "legs">, output
   return {
     id: "s1",
     type: "route",
+    firstMoveFees: true,
     status: "pending",
     chainId: BASE,
     inputTokens: [data.legs[0].input],
@@ -115,7 +122,7 @@ const wethLeg = (amount = 10n ** 18n, out = 3_000_000_000n) => ({
 });
 
 const slip = (x: bigint) => (x * 9950n) / 10_000n;
-const afterFee = (x: bigint) => x - (x * 1000n) / 1_000_000n;
+const afterFee = (x: bigint) => x - (x * 2000n) / 1_000_000n;
 
 const decodeExec = (data: Hex) => decodeFunctionData({ abi: execAbi, data });
 const decodeExecute = (data: Hex) => {
@@ -151,6 +158,17 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe("buildRouteCalls: allowance-holder", () => {
+  test("no second debit or slippage deduction on a paid balance", async () => {
+    const leg = wethLeg();
+    leg.input.provenance = "claim";
+    leg.route.feeExempt = true;
+    mockBalances({ [WETH.toLowerCase()]: leg.input.amount });
+    const { calls, minOutput } = await buildRouteCalls(step({ legs: [leg] }), sender);
+    const { actions } = decodeExecute(decodeExec(calls[1].data as Hex).args[4]);
+    expect(actions).not.toContain(feeAction(BASE_USDC));
+    expect(minOutput).toBe(slip(leg.route.amountOut));
+  });
+
   test("approve then exec with the pull as action 0", async () => {
     const leg = wethLeg();
     mockBalances({ [WETH.toLowerCase()]: 10n ** 19n });
@@ -221,7 +239,7 @@ describe("buildRouteCalls: allowance-holder", () => {
     expect(actions[1]).toBe(hopAction(settler, leg.route.hops[0], slip(900_000_000n)));
   });
 
-  test("native output takes the fee in wrapped native, unwraps and pays out native", async () => {
+  test("a saved USDC sell with no fee marker keeps its original wrapped native fee", async () => {
     const leg = {
       input: ta(BASE_USDC, 1_500_000_000n, "USDC", 6),
       route: route([hop(BASE_USDC, WETH, 1_500_000_000n, 5n * 10n ** 17n)]),
@@ -263,6 +281,81 @@ describe("buildRouteCalls: allowance-holder", () => {
   test("rejects a leg with no balance", async () => {
     mockBalances({});
     await expect(buildRouteCalls(step({ legs: [wethLeg()] }), sender)).rejects.toThrow(/balance/i);
+  });
+});
+
+describe("USDC fees", () => {
+  const sell = { ...hop(BASE_USDC, WETH, 998_000n, 500_000n), feeBeforeSwap: true as const };
+  const usdc = { input: ta(BASE_USDC, 1_000_000n), route: { ...route([sell]), amountIn: 1_000_000n } };
+  const acquire = hop(USDBC, BASE_USDC, 1_000_100n, 1_000_000n);
+  const via = { input: ta(USDBC, acquire.amountIn), route: route([acquire, sell]) };
+
+  test("pulls full USDC, pays before selling, then unwraps without a second fee", async () => {
+    mockBalances({ [BASE_USDC.toLowerCase()]: usdc.input.amount });
+    const payout = step({ legs: [usdc], outputToken: zeroAddress }, ta(zeroAddress, 0n));
+    const { calls, minOutput } = await buildRouteCalls(payout, sender);
+    expect(minOutput).toBe(slip(sell.amountOut));
+    for (const batch of [calls, buildPlannedRouteCalls(payout)]) {
+      const exec = decodeExec(batch[1].data as Hex);
+      expect(exec.args[2]).toBe(usdc.input.amount);
+      expect(decodeExecute(exec.args[4]).actions).toEqual([
+        transferFromAction(settler, BASE_USDC, usdc.input.amount, DEADLINE),
+        feeAction(BASE_USDC),
+        hopAction(settler, sell, minOutput),
+        sweepAction(BASE_USDC, sender),
+        unwrapAction(WETH),
+      ]);
+    }
+  });
+
+  test("takes a mixed batch's output fee before adding the USDC-paying leg's output", async () => {
+    const direct = hop(USDBC, WETH, 1_000_100n, 490_000n);
+    const other = { input: via.input, route: route([direct]) };
+    mockBalances({ [BASE_USDC.toLowerCase()]: usdc.input.amount, [USDBC.toLowerCase()]: direct.amountIn });
+    const payout = step({ mode: "atomic", legs: [usdc, other], outputToken: WETH }, ta(WETH, 0n));
+    const { calls, minOutput } = await buildRouteCalls(payout, sender);
+    expect(minOutput).toBe(slip(afterFee(direct.amountOut) + sell.amountOut));
+    expect(decodeExecute(calls[2].data as Hex).actions).toEqual([
+      hopAction(settler, direct, slip(direct.amountOut)),
+      feeAction(WETH),
+      feeAction(BASE_USDC),
+      hopAction(settler, sell, slip(sell.amountOut)),
+      sweepAction(USDBC, sender),
+      sweepAction(BASE_USDC, sender),
+    ]);
+  });
+
+  test("sells the USDC input before routing through USDC and returns partial fills between legs", async () => {
+    mockBalances({ [BASE_USDC.toLowerCase()]: usdc.input.amount, [USDBC.toLowerCase()]: via.input.amount });
+    const payout = step({ mode: "atomic", legs: [via, usdc], outputToken: WETH }, ta(WETH, 0n));
+    const { calls, minOutput } = await buildRouteCalls(payout, sender);
+    expect(minOutput).toBe(slip(sell.amountOut * 2n));
+    expect(decodeExecute(calls[2].data as Hex).actions).toEqual([
+      feeAction(BASE_USDC),
+      hopAction(settler, sell, slip(sell.amountOut)),
+      sweepAction(BASE_USDC, sender),
+      hopAction(settler, acquire, slip(acquire.amountOut)),
+      feeAction(BASE_USDC),
+      hopAction(settler, sell, slip(sell.amountOut)),
+      sweepAction(BASE_USDC, sender),
+      sweepAction(USDBC, sender),
+    ]);
+  });
+
+  test("flags a batch for splitting if the output-fee leg would consume the USDC leg's input", () => {
+    const other = getAddress("0x0000000000000000000000000000000000000001");
+    expect(() =>
+      orderRouteLegs([
+        { token: USDBC, hops: via.route.hops },
+        { token: other, hops: [hop(other, USDBC, 1n, 2n), hop(USDBC, WETH, 2n, 3n)] },
+      ]),
+    ).toThrow(RouteLegConflictError);
+  });
+
+  test("rejects a fee marker on a non-USDC sell", () => {
+    const leg = wethLeg();
+    leg.route.hops[0].feeBeforeSwap = true;
+    expect(() => buildPlannedRouteCalls(step({ legs: [leg] }))).toThrow(/USDC sell/);
   });
 });
 

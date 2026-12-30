@@ -58,6 +58,12 @@ export interface TokenAmount {
   symbol: string; // Token symbol (ETH, USDC, etc.)
   decimals: number; // Token decimals
   name?: string; // Token name (e.g., "USD Coin")
+  /** Units in this output still eligible for Octocash's first-move fee after a waiver. */
+  feeEligible?: bigint;
+  /** A mixed claim may feed two swaps, each with a different fee rate. */
+  feePart?: "paid" | "unpaid";
+  /** Applied to quote requests when resuming an old run. */
+  legacySwapFee?: true;
   provenance?: string; // ID of step that produced this token (undefined for source tokens)
 }
 
@@ -164,6 +170,11 @@ export interface TransactionStep {
 
   // Shield specific (only for shield steps): the recipient 0zk address
   railgunAddress?: string;
+
+  /** A direct bridge may collect only inside the same transaction as the deposit. */
+  bridgeFeeMode?: "settler" | "batch";
+  /** Swaps and bridges keep the fee policy they were quoted with across retries. */
+  firstMoveFees?: true;
 
   // Route specific (only for route steps): Octocash's own Settler route
   route?: RouteStepData;

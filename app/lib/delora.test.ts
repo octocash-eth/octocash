@@ -407,7 +407,7 @@ describe("delora", () => {
       expect(params.get("slippage")).toBe("0.005");
       // Integrator fee params ride along on every monetizable quote.
       expect(params.get("integrator")).toBeTruthy();
-      expect(params.get("fee")).toBe("0.001");
+      expect(params.get("fee")).toBe("0.002");
     });
 
     test("sends x-api-key header only when VITE_DELORA_API_KEY is set", async () => {
@@ -483,11 +483,11 @@ describe("delora", () => {
       );
     });
 
-    test("dedupes same-address inputs into one request, summing amounts", async () => {
+    test("quotes the fresh balance and paid claim separately", async () => {
       // After a CCTP claim on the destination chain, `step.inputTokens` may
       // legitimately carry two TokenAmount entries for the same token
       // (pre-existing USDC + claim output USDC) with different `provenance`.
-      // Those must collapse into a single quote whose amount is the sum.
+      // Only the fresh balance pays the Octocash fee.
       const fetchMock = stubQuoteFetch();
 
       const outputToken = {
@@ -508,8 +508,11 @@ describe("delora", () => {
 
       await getSwapQuote([usdcExisting, usdcFromClaim], outputToken);
 
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(quoteParams(fetchMock).get("amount")).toBe((139412n + 5979743n).toString());
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(quoteParams(fetchMock).get("amount")).toBe("139412");
+      expect(quoteParams(fetchMock).get("fee")).toBe("0.002");
+      expect(quoteParams(fetchMock, 1).get("amount")).toBe("5979743");
+      expect(quoteParams(fetchMock, 1).has("fee")).toBe(false);
     });
 
     test("dedupe is case-insensitive on token address (mixed-case inputs collapse)", async () => {
@@ -531,7 +534,6 @@ describe("delora", () => {
       });
       const checksum = makeToken("0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359" as Address, 200n, mockTokenUSDC.chainId, {
         walletAddress: mockTokenUSDC.walletAddress,
-        provenance: "step-claim",
       });
 
       await getSwapQuote([lower, checksum], outputToken);

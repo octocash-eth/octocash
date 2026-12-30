@@ -727,7 +727,7 @@ describe("one Safe per run", () => {
     ]);
   });
 
-  test("the Safe is written as in its tokens, so what arrives joins what is there in one swap", async () => {
+  test("the same Safe batches fresh and already charged USDC with separate fee terms", async () => {
     const steps = await planConsolidation(
       [erc20(USDC_OPTIMISM, 5_000_000n, 10, SAFE, "USDC"), erc20(USDC_ADDRESS, 1_000_000n, 1, SAFE, "USDC")],
       on(1, WALLET, WBTC_ADDRESS, "WBTC", 8),
@@ -735,7 +735,12 @@ describe("one Safe per run", () => {
       undefined,
       mapOf(safeAccount(SAFE.toLowerCase() as Address, [1, 10])),
     );
-    expect(steps.filter((s) => s.type === "swap")).toHaveLength(1);
+    const swaps = steps.filter((s) => s.type === "swap");
+    expect(swaps).toHaveLength(2);
+    expect(swaps[0].execution?.batchId).toBe(swaps[1].execution?.batchId);
+    expect(swaps.map((s) => s.inputTokens[0].walletAddress)).toEqual([SAFE, SAFE]);
+    expect(swaps.filter((s) => s.inputTokens[0].provenance)).toHaveLength(1);
+    expect(steps.find((s) => s.type === "bridge")?.bridgeFeeMode).toBe("batch");
   });
 
   test("Safe A to a network where only B exists is refused and says A isn't on that network", async () => {

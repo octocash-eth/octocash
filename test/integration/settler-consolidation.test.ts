@@ -330,7 +330,7 @@ function received(logs: Log[], tokenAddress: Address, to: Address): bigint {
 
 /**
  * Checks one executed route transaction: its swap output (what reached Settler) and the fee
- * wallet's balance change across exactly that block, which must be 0.1% of the output ±1 wei.
+ * wallet's balance change across exactly that block, which must be 0.2% of the output ±1 wei.
  * Anvil mines one transaction per block, so the block delta is this route's fee alone.
  */
 async function checkRouteFee(chainId: number, receipt: TransactionReceipt, outToken: Address) {
@@ -341,7 +341,7 @@ async function checkRouteFee(chainId: number, receipt: TransactionReceipt, outTo
   const feeAfter = await balanceOf(chainId, outToken, OCTOCASH_FEE_WALLET, receipt.blockNumber);
   const fee = feeAfter - feeBefore;
   const expected = routeFee(out);
-  expect(fee >= expected - 1n && fee <= expected + 1n, `fee ${fee} vs 0.1% of ${out} = ${expected}`).toBe(true);
+  expect(fee >= expected - 1n && fee <= expected + 1n, `fee ${fee} vs 0.2% of ${out} = ${expected}`).toBe(true);
   return { out, fee };
 }
 

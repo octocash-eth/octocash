@@ -28,9 +28,11 @@ import { chainIdToDomain, tokenMessenger } from "../../app/data/cctp-contracts";
 import { ALLOWANCE_HOLDER, OCTOCASH_FEE_WALLET, PINNED_SETTLER, SETTLER_NATIVE } from "../../app/data/settler";
 import { type ChainVenues, type CurvePool, SWAP_VENUES } from "../../app/data/swap-venues";
 import { USDC } from "../../app/data/token-contracts";
+import { settlerBurnCall } from "../../app/lib/cctp";
 import { v4Slot0 } from "../../app/lib/routing/pools";
 import { quoteLegs } from "../../app/lib/routing/quote-legs";
 import { buildRouteCalls } from "../../app/lib/routing/route-calls";
+import { netRouteOutput } from "../../app/lib/routing/route-fee";
 import { findBestRoute } from "../../app/lib/routing/search";
 import {
   allowanceHolderExecCalldata,
@@ -102,7 +104,7 @@ const MAINNET_USDT: Address = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
 const MAINNET_DAI: Address = "0x6B175474E89094C44Da98b954EedeAC495271d0F";
 const MULTICALL3: Address = "0xcA11bde05977b3631167028862bE2a173976CA11";
 
-const FEE_PPM = 1_000n;
+const FEE_PPM = 2_000n;
 const slip = (x: bigint) => x - (x * 5n) / 1000n; // SLIPPAGE_LIMIT (0.5%)
 const afterFee = (x: bigint) => x - (x * FEE_PPM) / 1_000_000n;
 
@@ -280,6 +282,24 @@ describe("Settler routes on a Base fork", () => {
 
   test("the registry still points at the pinned Settler", async () => {
     expect(await getLiveSettler(chainId)).toBe(settler);
+  });
+
+  test("direct USDC bridge takes the fee only on 10 of 100 USDC and burns the exact remainder", async () => {
+    const wallet = await newWallet(chainId);
+    const amount = 100_000_000n;
+    const input = { chainId, walletAddress: wallet, token: BASE_USDC, symbol: "USDC", decimals: 6, amount };
+    const output = { ...input, token: USDC[arbitrum.id], chainId: arbitrum.id };
+    await deal(chainId, BASE_USDC, wallet, amount);
+    await send(chainId, wallet, BASE_USDC, encodeFunctionData({
+      abi: erc20Abi, functionName: "approve", args: [ALLOWANCE_HOLDER, amount],
+    }));
+    const call = settlerBurnCall(input, output, 20_000n, 100_000n);
+    const receipt = await send(chainId, wallet, call.to as Address, call.data as Hex);
+    expect(received(receipt.logs, BASE_USDC, OCTOCASH_FEE_WALLET)).toBe(20_000n);
+    const messages = burns(receipt.logs);
+    expect(messages).toHaveLength(1);
+    expect(messages[0].args.amount).toBe(99_980_000n);
+    expect(messages[0].args.mintRecipient).toBe(pad(wallet).toLowerCase());
   });
 
   test("WETH→USDC on Uniswap V3 with fee and CCTP burn", async () => {
@@ -678,6 +698,7 @@ describe("Settler routes through a native-ETH Uniswap V4 pool on a Base fork", (
     return {
       id: "route",
       type: "route",
+      firstMoveFees: true,
       status: "pending",
       chainId,
       inputTokens: [input],
@@ -818,20 +839,33 @@ async function bestRoutePayout(chainId: number, name: string, tokenIn: Address, 
     { maxFeePerGas: 0n, blockNumber },
   );
   if (!route) throw new Error(`no route ${tokenIn} -> ${tokenOut}`);
-  const minAmountOut = afterFee(slip(route.amountOut));
-  const receipt = await execViaAllowanceHolder(
+  const input = { chainId, walletAddress: wallet, token: tokenIn, amount, symbol: "IN", decimals: tokenIn === USDC[chainId] ? 6 : 18 };
+  const { calls, minOutput } = await buildRouteCalls({
+    id: "payout",
+    type: "route",
+    firstMoveFees: true,
     chainId,
-    wallet,
-    tokenIn,
-    amount,
-    [
-      transferFromAction(settler, tokenIn, amount, maxUint256),
-      ...route.hops.map((h) => hopAction(settler, h, slip(h.amountOut))),
-      feeAction(tokenOut),
-    ],
-    { recipient: wallet, buyToken: tokenOut, minAmountOut },
-  );
-  expect(received(receipt.logs, tokenOut, wallet)).toBeGreaterThanOrEqual(minAmountOut);
+    status: "pending",
+    inputTokens: [input],
+    outputToken: { ...input, token: tokenOut, amount: netRouteOutput(route), symbol: "OUT", decimals: 6 },
+    route: {
+      mode: "allowance-holder",
+      settler,
+      legs: [{ input, route }],
+      outputToken: tokenOut,
+      ending: { kind: "payout", recipient: wallet },
+    },
+  }, wallet);
+  const receipts: TransactionReceipt[] = [];
+  for (const call of calls) receipts.push(await send(chainId, wallet, call.to as Address, call.data as Hex, call.value ?? 0n));
+  const receipt = receipts[receipts.length - 1];
+  expect(received(receipt.logs, tokenOut, wallet)).toBeGreaterThanOrEqual(minOutput);
+  if (tokenIn === USDC[chainId]) {
+    const fee = received(receipt.logs, tokenIn, OCTOCASH_FEE_WALLET);
+    const expected = (amount * FEE_PPM) / 1_000_000n;
+    expect(fee === expected || fee === expected - 1n).toBe(true);
+    expect(received(receipt.logs, tokenOut, OCTOCASH_FEE_WALLET)).toBe(0n);
+  }
   expect(await balanceOf(chainId, tokenOut, settler)).toBeLessThanOrEqual(1n);
   const venues = route.hops.map((h) => h.venue).join(" → ");
   if (route.hops.length === 1) recordGas(`${name} via ${venues}`, receipt, route.hops);

@@ -27,8 +27,10 @@ export const SETTLER_NATIVE: Address = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEE
 /** Proportions are expressed in parts per million. */
 export const PPM = 1_000_000n;
 
-/** Octocash fee on swap output: 1_000 ppm (0.1%). */
-export const OCTOCASH_ROUTE_FEE_PPM = 1_000n;
+/** Octocash fee on the first eligible swap or bridge: 2_000 ppm (0.2%). */
+export const OCTOCASH_ROUTE_FEE_PPM = 2_000n;
+/** Keep the rate on previously confirmed plans. */
+export const LEGACY_SWAP_FEE_PPM = 1_000n;
 
 export const OCTOCASH_FEE_WALLET: Address = "0x6b3CffBfBeba292b1E588DA438d5D172Ee89387D";
 

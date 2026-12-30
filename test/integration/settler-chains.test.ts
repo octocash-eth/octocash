@@ -34,7 +34,7 @@ import { startForks } from "../integration-global-setup";
 import { balanceOf, deal, forkClient, fund } from "../settler-fork";
 
 // Smoke tests for the Settler chains the shared harness doesn't fork: each chain's pinned Settler
-// must still be the registered one, run a Uniswap V3 route with the 0.1% fee and an in-route CCTP
+// must still be the registered one, run a Uniswap V3 route with the 0.2% fee and an in-route CCTP
 // burn, and run every curated Curve pool. This file starts its own forks of those four chains.
 // Verified at pinned blocks Arbitrum FORK_BLOCK_42161, Polygon FORK_BLOCK_137, Unichain
 // FORK_BLOCK_130, Linea FORK_BLOCK_59144 (values in the fix report); also runs at the latest blocks.
@@ -73,7 +73,7 @@ const tmAbi = parseAbi([
   "event DepositForBurn(address indexed burnToken, uint256 amount, address indexed depositor, bytes32 mintRecipient, uint32 destinationDomain, bytes32 destinationTokenMessenger, bytes32 destinationCaller, uint256 maxFee, uint32 indexed minFinalityThreshold, bytes hookData)",
 ]);
 const MULTICALL3: Address = "0xcA11bde05977b3631167028862bE2a173976CA11";
-const FEE_PPM = 1_000n;
+const FEE_PPM = 2_000n;
 const slip = (x: bigint) => x - (x * 5n) / 1000n; // SLIPPAGE_LIMIT (0.5%)
 const afterFee = (x: bigint) => x - (x * FEE_PPM) / 1_000_000n;
 const routeFee = (out: bigint) => (out * FEE_PPM) / 1_000_000n;
@@ -156,13 +156,13 @@ function received(logs: Log[], token: Address, to: Address): bigint {
     .reduce((s, l) => s + l.args.value, 0n);
 }
 
-/** The fee wallet's balance change across exactly the receipt's block: 0.1% of `out`, ±1 wei. */
+/** The fee wallet's balance change across exactly the receipt's block: 0.2% of `out`, ±1 wei. */
 async function expectExactFee(chainId: number, receipt: TransactionReceipt, token: Address, out: bigint) {
   const before = await balanceOf(chainId, token, OCTOCASH_FEE_WALLET, receipt.blockNumber - 1n);
   const after = await balanceOf(chainId, token, OCTOCASH_FEE_WALLET, receipt.blockNumber);
   const fee = after - before;
   const expected = routeFee(out);
-  expect(fee >= expected - 1n && fee <= expected + 1n, `fee ${fee} vs 0.1% of ${out} = ${expected}`).toBe(true);
+  expect(fee >= expected - 1n && fee <= expected + 1n, `fee ${fee} vs 0.2% of ${out} = ${expected}`).toBe(true);
   return fee;
 }
 
@@ -271,7 +271,7 @@ describe.each([
     expect(await getLiveSettler(chainId)).toBe(PINNED_SETTLER[chainId]);
   });
 
-  test("wrapped native → USDC on Uniswap V3 with the 0.1% fee and a CCTP burn", async () => {
+  test("wrapped native → USDC on Uniswap V3 with the 0.2% fee and a CCTP burn", async () => {
     await v3RouteWithBurn(chainId);
   });
 

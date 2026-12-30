@@ -2913,7 +2913,10 @@ describe("Additional edge cases for complete coverage", () => {
       executeConsolidationPlan(state, mockWalletClient),
     );
 
-    expect(getSwapQuote).toHaveBeenCalledWith(step1.inputTokens, step1.outputToken);
+    expect(getSwapQuote).toHaveBeenCalledWith(
+      step1.inputTokens.map((t) => ({ ...t, legacySwapFee: true })),
+      step1.outputToken,
+    );
 
     const stateAfterRefresh = states.find(
       (s) => s.plan[0].outputToken.amount === 896000n && s.plan[0].status === "pending",
@@ -2952,7 +2955,10 @@ describe("Additional edge cases for complete coverage", () => {
       executeConsolidationPlan(state, mockWalletClient),
     );
 
-    expect(getSwapQuote).toHaveBeenCalledWith(step1.inputTokens, step1.outputToken);
+    expect(getSwapQuote).toHaveBeenCalledWith(
+      step1.inputTokens.map((t) => ({ ...t, legacySwapFee: true })),
+      step1.outputToken,
+    );
 
     const stateAfterRefresh = states.find(
       (s) => s.plan[0].outputToken.amount === 897000n && s.plan[0].status === "pending",

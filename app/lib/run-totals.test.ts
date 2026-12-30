@@ -210,6 +210,35 @@ describe("runTotals", () => {
     expect(receivedAmount(state)).toBe(0n);
   });
 
+  test("skipping one portion of a mixed claim leaves that portion in the wallet", () => {
+    const bridged = usdc(BASE, 50, { provenance: "b", feeEligible: 10_000_000n });
+    const state = makeState({
+      status: "partial",
+      sourceTokens: [usdc(ARB, 50)],
+      destinationToken: weth(0, BASE),
+      plan: [
+        step("b", { type: "bridge", inputTokens: [usdc(ARB, 50)], outputToken: bridged }),
+        step("c", {
+          type: "claim",
+          chainId: BASE,
+          inputTokens: [bridged],
+          outputToken: { ...bridged, provenance: "c" },
+        }),
+        step("paid", {
+          inputTokens: [usdc(BASE, 40, { provenance: "c", feePart: "paid" })],
+          outputToken: weth(0.02, BASE),
+        }),
+        step("unpaid", {
+          status: "skipped",
+          inputTokens: [usdc(BASE, 10, { provenance: "c", feePart: "unpaid", feeEligible: 10_000_000n })],
+          outputToken: weth(0.005, BASE),
+        }),
+      ],
+      prices: ALL_PRICES,
+    });
+    expect(runTotals(state)).toMatchObject({ notMovedUsd: 10, feesAndPriceUsd: 0, receivedUsd: 40 });
+  });
+
   test("a step whose last swap was skipped left its money halfway, and that isn't a fee", () => {
     const bridged = usdc(BASE, 50, { provenance: "c" });
     const state = makeState({
@@ -949,6 +978,23 @@ describe("what each step costs", () => {
     const own = swapCostParts({ ...swap, step: { ...plan[0], type: "route" } });
     expect(own?.deloraUsd).toBeUndefined();
     expect(own?.restUsd).toBeCloseTo(18);
+  });
+
+  test("shows the first-move rate only on the amount that pays", () => {
+    const [swap, bridge] = stepCosts(run());
+    const first = { ...plan[0], firstMoveFees: true as const };
+    expect(swapCostParts({ ...swap, step: first })?.octocashUsd).toBeCloseTo(4);
+    expect(
+      swapCostParts({ ...swap, step: { ...first, inputTokens: [{ ...first.inputTokens[0], provenance: "claim" }] } })
+        ?.octocashUsd,
+    ).toBe(0);
+    const mixed: TransactionStep = {
+      ...plan[1],
+      firstMoveFees: true,
+      inputTokens: [usdc(ARB, 980, { provenance: "swap" }), usdc(ARB, 1000)],
+    };
+    expect(swapCostParts({ ...bridge, step: mixed })?.octocashUsd).toBe(0);
+    expect(swapCostParts({ ...bridge, step: { ...mixed, bridgeFeeMode: "settler" } })?.octocashUsd).toBeCloseTo(2);
   });
 
   test("adds up to the fees and price changes, without the steps that cost nothing", () => {

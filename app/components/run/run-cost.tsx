@@ -2,7 +2,7 @@ import { GasIcon } from "~/components/ui/gas-icon";
 import { InfoTip } from "~/components/ui/info-tip";
 import { Pill } from "~/components/ui/pill";
 import { useFormatFiat } from "~/context/currency-provider";
-import { DELORA_PROTOCOL_FEE, OCTOCASH_SWAP_FEE } from "~/data/delora";
+import { DELORA_PROTOCOL_FEE } from "~/data/delora";
 import { type StepCost, type StepEstimate, swapCostParts } from "~/lib/run-totals";
 
 /** A fee of less than a cent isn't free. */
@@ -81,12 +81,17 @@ export function SwapCostInfo({ cost }: { cost: StepCost }) {
   const formatFiat = useFormatFiat();
   const parts = swapCostParts(cost);
   if (!parts || !cost.step) return null;
-  const { octocashUsd, deloraUsd, restUsd, restShare } = parts;
+  const { octocashUsd, octocashRate, deloraUsd, restUsd, restShare } = parts;
   const isBridged = cost.step.route?.ending?.kind === "burn";
+  const bridge = cost.step.type === "bridge" || cost.step.type === "gnosis-bridge";
   const lines: [label: string, share: number, usd: number][] = [
-    ["Octocash fee", OCTOCASH_SWAP_FEE, octocashUsd],
+    ...(octocashUsd > 0 ? ([["Octocash fee", octocashRate, octocashUsd]] satisfies typeof lines) : []),
     ...(deloraUsd === undefined ? [] : ([["Delora fee", DELORA_PROTOCOL_FEE, deloraUsd]] satisfies typeof lines)),
-    [isBridged ? "Exchanges, bridge and price" : "Exchanges and price", Math.abs(restShare), restUsd],
+    [
+      bridge ? "Bridge and price" : isBridged ? "Exchanges, bridge and price" : "Exchanges and price",
+      Math.abs(restShare),
+      restUsd,
+    ],
   ];
   return (
     <>
@@ -100,7 +105,7 @@ export function SwapCostInfo({ cost }: { cost: StepCost }) {
           </div>
         ))}
       </dl>
-      {restShare >= LOW_LIQUIDITY && (
+      {!bridge && restShare >= LOW_LIQUIDITY && (
         <p className="mt-2">
           <Pill tone="warning">Low liquidity</Pill>
         </p>

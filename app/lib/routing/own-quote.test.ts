@@ -24,19 +24,29 @@ describe("getOwnQuote", () => {
     getBlockNumber.mockReset().mockResolvedValue(99n);
   });
 
-  it("nets the 0.1% fee and pins the block once", async () => {
+  it("nets the 0.2% fee and pins the block once", async () => {
     vi.mocked(getLiveSettler).mockResolvedValue(W);
-    vi.mocked(findBestRoute).mockResolvedValue({ amountOut: 1_000_000n, gasUnits: 300_000n } as never);
+    vi.mocked(findBestRoute).mockResolvedValue({ hops: [], amountOut: 1_000_000n, gasUnits: 300_000n } as never);
     const q = await getOwnQuote(input, target, ctx);
-    expect(q?.output).toMatchObject({ amount: 999_000n, chainId: 8453, token: B, walletAddress: W });
+    expect(q?.output).toMatchObject({ amount: 998_000n, chainId: 8453, token: B, walletAddress: W });
     expect(q?.gasUnits).toBe(300_000n);
     expect(getBlockNumber).toHaveBeenCalledTimes(1);
     expect(vi.mocked(findBestRoute).mock.calls[0][1]).toEqual({ maxFeePerGas: 7n, blockNumber: 99n });
   });
 
+  it("keeps the full last hop output if the fee was taken before a swap", async () => {
+    vi.mocked(getLiveSettler).mockResolvedValue(W);
+    vi.mocked(findBestRoute).mockResolvedValue({
+      hops: [{ feeBeforeSwap: true }],
+      amountOut: 998_000n,
+      gasUnits: 1n,
+    } as never);
+    expect((await getOwnQuote(input, target, ctx))?.output.amount).toBe(998_000n);
+  });
+
   it("returns null on unsupported chains", async () => {
     vi.mocked(getLiveSettler).mockResolvedValue(W);
-    vi.mocked(findBestRoute).mockResolvedValue({ amountOut: 1_000_000n, gasUnits: 1n } as never);
+    vi.mocked(findBestRoute).mockResolvedValue({ hops: [], amountOut: 1_000_000n, gasUnits: 1n } as never);
     expect(await getOwnQuote({ ...input, chainId: 100 }, target, ctx)).toBeNull();
     expect(getLiveSettler).not.toHaveBeenCalled();
     expect(getBlockNumber).not.toHaveBeenCalled();

@@ -54,6 +54,39 @@ describe("isStableOrMajor", () => {
 });
 
 describe("findBestRoute", () => {
+  test("quotes the USDC sell net of the fee while pulling the full input", async () => {
+    market((l) => (is(l, USDC, WETH) ? { out: l.amountIn * 2n } : null));
+    const r = await findBestRoute(req(USDC, WETH, 1_000_123n), ctx);
+    expect(r).toMatchObject({
+      amountIn: 1_000_123n,
+      amountOut: 1_996_246n,
+      hops: [{ amountIn: 998_123n, feeBeforeSwap: true }],
+    });
+  });
+
+  test("a previously charged USDC balance sells in full", async () => {
+    market((l) => (is(l, USDC, WETH) ? { out: l.amountIn * 2n } : null));
+    const route = await findBestRoute(req(USDC, WETH), { ...ctx, feeExempt: true });
+    expect(route).toMatchObject({ feeExempt: true, amountOut: 2_000_000n, hops: [{ amountIn: 1_000_000n }] });
+    expect(route?.hops[0].feeBeforeSwap).toBeUndefined();
+  });
+
+  test("ranks a USDC intermediate against the direct route after fees on both", async () => {
+    let direct = 1_000_000n;
+    market((l) => {
+      if (is(l, WETH, DAI)) return { out: direct };
+      if (is(l, WETH, USDC)) return { out: 1_000_000n };
+      if (is(l, USDC, DAI)) return { out: l.amountIn + 100n };
+      return null;
+    });
+    const via = await findBestRoute(req(WETH, DAI), ctx);
+    expect(via?.hops).toHaveLength(2);
+    expect(via?.hops[0].feeBeforeSwap).toBeUndefined();
+    expect(via?.hops[1]).toMatchObject({ amountIn: 998_000n, amountOut: 998_100n, feeBeforeSwap: true });
+    direct = 1_001_000n;
+    expect((await findBestRoute(req(WETH, DAI), ctx))?.hops).toHaveLength(1);
+  });
+
   test("returns the direct route when it nets more than a 2-hop one", async () => {
     market((l) => {
       if (is(l, USDC, USDT)) return { out: 990_000n };

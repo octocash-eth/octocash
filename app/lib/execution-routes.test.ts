@@ -55,10 +55,11 @@ vi.mock("./errors", async () => {
 
 import { tokenMessenger } from "~/data/cctp-contracts";
 import { PINNED_SETTLER } from "~/data/settler";
-import { executeCCTPMint, getBridgeFee, retrieveAttestations } from "./cctp";
+import { executeCCTPBurn, executeCCTPMint, getBridgeFee, retrieveAttestations } from "./cctp";
 import { createTransactionError } from "./errors";
 import { estimateRemainingChainOps, executeConsolidationPlan, QuoteDriftError } from "./execution";
 import { getNativeBalance } from "./gas";
+import { feeTransfer } from "./move-fees";
 import { getPublicClient } from "./public-client";
 import { buildRouteCalls, getOwnQuote, simulateRouteDelivery } from "./routing";
 import { getLiveSettler, invalidateLiveSettler } from "./routing/settler-guard";
@@ -79,7 +80,7 @@ const walletClient = {
   chain: { id: BASE } as Chain,
 } as unknown as WalletClient<HttpTransport, Chain, Account>;
 
-const afterFee = (x: bigint) => x - (x * 1_000n) / 1_000_000n;
+const afterFee = (x: bigint) => x - (x * 2_000n) / 1_000_000n;
 
 /** Quoted output for `amount` of `tokenIn`, at a fixed rate per input token. */
 const RATE: Record<string, (amount: bigint) => bigint> = {
@@ -136,6 +137,7 @@ function routeStep(opts: {
   return {
     id,
     type: "route",
+    firstMoveFees: true,
     status: "pending",
     chainId: BASE,
     inputTokens: opts.inputs as [TokenAmount, ...TokenAmount[]],
@@ -249,6 +251,38 @@ beforeEach(() => {
   });
   vi.mocked(buildRouteCalls).mockResolvedValue({ calls: [APPROVE, EXEC], minOutput: 1n });
   vi.mocked(simulateRouteDelivery).mockResolvedValue(undefined);
+});
+
+test("a Safe pays only on fresh USDC in the same atomic batch as the burn", async () => {
+  const step = routeStep({
+    safe: true,
+    wallet: SAFE,
+    mode: "atomic",
+    inputs: [token(USDC_BASE, 10_000_000n)],
+    burn: true,
+  });
+  step.type = "bridge";
+  step.route = undefined;
+  step.bridgeFeeMode = "batch";
+  const fresh = { ...step.inputTokens[0], walletAddress: SAFE };
+  step.inputTokens = [fresh, { ...fresh, amount: 90_000_000n, provenance: "paid" }];
+  step.outputToken.amount = 99_980_000n - BRIDGE_FEE;
+  vi.mocked(executeCCTPBurn).mockImplementationOnce(async (input, _output, send) => {
+    const [hash] = await send("burn", BASE, SAFE, [APPROVE, EXEC], "atomic-steps");
+    return [hash, input.chainId];
+  });
+  sendCallsMock.mockResolvedValue(["0xburn", [[], [], []]]);
+  const { finalValue } = await consumeGenerator(executeConsolidationPlan(makeState([step]), walletClient));
+  expect(finalValue.status).toBe("completed");
+  expect(vi.mocked(executeCCTPBurn).mock.calls[0][0].amount).toBe(99_980_000n);
+  expect(sendCallsMock).toHaveBeenCalledExactlyOnceWith(
+    "burn",
+    BASE,
+    SAFE,
+    [feeTransfer(USDC_BASE, 20000n), APPROVE, EXEC],
+    "atomic-batch",
+    undefined,
+  );
 });
 
 describe("route step execution", () => {
@@ -395,6 +429,24 @@ describe("route step execution", () => {
     expect(error?.freshAmount).toBe(afterFee(2_970_000_000n));
     // The paused plan shows the fresh quote.
     expect(finalValue.plan[0].outputToken.amount).toBe(afterFee(2_970_000_000n));
+    expect(sendCallsMock).not.toHaveBeenCalled();
+  });
+
+  test("drift compares the full quoted output when the fee was taken in USDC before selling", async () => {
+    const amount = 3_000_000_000n;
+    const step = routeStep({ mode: "allowance-holder", inputs: [token(USDC_BASE, amount)], quotedAt: 0 });
+    const data = step.route as RouteStepData;
+    const net = RATE[USDC_BASE.toLowerCase()](afterFee(amount));
+    const quoted = route(USDC_BASE, WETH, amount, net);
+    quoted.hops[0] = { ...quoted.hops[0], amountIn: afterFee(amount), feeBeforeSwap: true };
+    data.legs[0].route = quoted;
+    data.outputToken = WETH;
+    step.outputToken = token(WETH, net);
+    // Just past 0.5%. Deducting the fee twice from the baseline would mask the drift.
+    rateFactor = { num: 9945n, den: 10_000n };
+    const { finalValue } = await consumeGenerator(executeConsolidationPlan(makeState([step]), walletClient));
+    expect(finalValue.status).toBe("paused");
+    expect(driftError()?.plannedAmount).toBe(net);
     expect(sendCallsMock).not.toHaveBeenCalled();
   });
 

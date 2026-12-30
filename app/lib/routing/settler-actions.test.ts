@@ -84,7 +84,7 @@ describe("settler actions", () => {
 
   test("fee action takes 1000 ppm and writes the amount at byte 36", () => {
     const [sell, ppm, pool, offset, inner] = decodeBasic(feeAction(USDC));
-    expect([sell, ppm, pool, offset]).toEqual([USDC, 1000n, USDC, 36n]);
+    expect([sell, ppm, pool, offset]).toEqual([USDC, 2000n, USDC, 36n]);
     const t = decodeFunctionData({ abi: erc20Abi, data: inner });
     expect(t.functionName).toBe("transfer");
     expect(t.args).toEqual([OCTOCASH_FEE_WALLET, 0n]);

@@ -39,6 +39,7 @@ import {
 } from "./gas-estimation";
 import { planGasFunding } from "./gas-funding";
 import { gapKey, gasRequirements, plannedResults } from "./gas-requirements";
+import { bridgeAmounts, carried, eligible, eligibleOf, feeOf, feeTransfer, swapInputs, totalOf } from "./move-fees";
 import { getOmnibridgeMinPerTx, type OmnibridgeTokenPair, resolveOmnibridgeTokenPair } from "./omnibridge";
 import { gatheredAmount, PaymentShortfallError } from "./payment";
 import type { OnPlanningProgress } from "./planning-progress";
@@ -47,6 +48,7 @@ import { decodeRailgunAddress, getShieldedAmountAfterFee, isRailgunAddress } fro
 import { routeShapeDestinationGas, routeShapeGasBudget } from "./route-shape-gas";
 import { getOwnQuote, type OwnQuote } from "./routing";
 import { orderRouteLegs, RouteLegConflictError } from "./routing/route-calls";
+import { getLiveSettler } from "./routing/settler-guard";
 import { assertOneScope, holdersForScope, type RunScope } from "./run-scope";
 import { shortAmount } from "./short-amount";
 import {
@@ -827,6 +829,23 @@ interface RaceOptions {
 /** Whether the account kind can run route legs as one atomic batch. */
 const isAtomicAccount = (kind: RaceOptions["account"]): boolean => kind === "safe" || kind === "smart-atomic";
 
+function walletBridgeMode(inputs: TokenAmount[], accounts?: AccountsMap): "batch" | undefined {
+  if (feeOf(eligibleOf(inputs)) === 0n) return undefined;
+  const { chainId, walletAddress } = inputs[0];
+  return isAtomicAccount(routeAccountKind(accounts, walletAddress, chainId)) ? "batch" : undefined;
+}
+
+/** Never ask for a separate fee transfer. A pinned Settler can collect
+ * in the burn transaction even if the wallet can't batch. */
+async function cctpBridgeMode(
+  inputs: TokenAmount[],
+  accounts?: AccountsMap,
+): Promise<TransactionStep["bridgeFeeMode"]> {
+  if (feeOf(eligibleOf(inputs)) === 0n) return undefined;
+  if (isAtomicAccount(routeAccountKind(accounts, inputs[0].walletAddress, inputs[0].chainId))) return "batch";
+  return (await getLiveSettler(inputs[0].chainId)) ? "settler" : undefined;
+}
+
 /** Account kind for shape selection: only Safes and atomic smart wallets batch atomically. */
 function routeAccountKind(accounts: AccountsMap | undefined, wallet: Address, chainId: number): RaceOptions["account"] {
   const account = accountFor(accounts, wallet);
@@ -907,7 +926,7 @@ function logRouteDecisions(decisions: RouteDecision[]): void {
  * address (quotes are single-input). A group can contain multiple
  * `TokenAmount`s for the same address (different `provenance`, e.g. the
  * user's pre-existing USDC plus a CCTP claim output) — those legitimately
- * share a quote.
+ * share a quote only when they have the same fee treatment.
  *
  * With `race`, each group is quoted by our own Settler router and by Delora
  * ({@link raceTokens}); `chooseGroupShape` then picks every token's provider
@@ -933,10 +952,10 @@ async function fetchSwapQuoteGroups(
   const quoted: QuotedSwapGroup[] = [];
   if (tokensToSwap.length === 0) return { quoted, shape: "mixed" };
 
-  // Group same-address entries (EIP-55 normalised) into a single quote/step.
-  const groups = new Map<Address, TokenAmount[]>();
-  for (const token of tokensToSwap) {
-    const key = getAddress(token.token);
+  // A claim and a fresh balance of the same token need different fee terms.
+  const groups = new Map<string, TokenAmount[]>();
+  for (const token of tokensToSwap.flatMap(swapInputs)) {
+    const key = `${getAddress(token.token)}:${eligible(token) > 0n}`;
     const group = groups.get(key);
     if (group === undefined) {
       groups.set(key, [token]);
@@ -1068,6 +1087,7 @@ function createSwapStepsFromQuotes(
     steps.push({
       id: stepId,
       type: "swap",
+      firstMoveFees: true,
       status: "pending",
       chainId: output.chainId,
       inputTokens: group as [TokenAmount, ...TokenAmount[]],
@@ -1113,8 +1133,8 @@ async function draftRouteStep({ entries, mode, burn }: RouteUnit): Promise<Draft
   const legs: RouteStepData["legs"] = entries.map((q) => {
     if (!q.own) throw new Error("Route step needs an own quote");
     // Same-token entries (different provenance) share one leg quoted for their sum.
-    const { provenance: _provenance, ...input } = q.group[0];
-    return { input: { ...input, amount: q.group.reduce((sum, t) => sum + t.amount, 0n) }, route: q.own.route };
+    const input = q.group[0];
+    return { input: { ...input, amount: totalOf(q.group) }, route: q.own.route };
   });
 
   let outputToken: TokenAmount;
@@ -1139,6 +1159,7 @@ async function draftRouteStep({ entries, mode, burn }: RouteUnit): Promise<Draft
   return {
     id: "",
     type: "route",
+    firstMoveFees: true,
     status: "pending",
     chainId,
     inputTokens: entries.flatMap((q) => q.group) as [TokenAmount, ...TokenAmount[]],
@@ -1337,8 +1358,18 @@ async function createStepsFromQuotes(
 ): Promise<TokenAmount[]> {
   const atomicShape = shape === "atomic" || (shape === "mixed" && atomicAccount);
   const ownQuoted = quoted.filter((q) => q.provider === "own");
+  // Fee-free legs must never add to a balance that Settler will charge on output.
   const units: RouteUnit[] = atomicShape
-    ? splitConflictingLegs(ownQuoted, log).map((entries) => ({
+    ? [
+        ...splitConflictingLegs(
+          ownQuoted.filter((q) => eligible(q.group[0]) > 0n),
+          log,
+        ),
+        ...splitConflictingLegs(
+          ownQuoted.filter((q) => eligible(q.group[0]) === 0n),
+          log,
+        ),
+      ].map((entries) => ({
         entries,
         mode: "atomic",
         burn: shape === "atomic" ? burn : null,
@@ -1707,11 +1738,26 @@ async function processChainWalletSwaps(
           quoted.reduce((sum, q) => sum + q.output.amount, 0n) +
           bridgeTargetAlreadyHere.reduce((sum, t) => sum + t.amount, 0n);
         if (totalBridged > 0n) {
-          simOps.push(
-            ...(isOmnibridgeLeg
-              ? buildOmnibridgeSimOps(chainId, destinationToken.walletAddress, totalBridged, bridgeTarget.token)
-              : buildBridgeSimOps(chainId, destinationToken.chainId, destinationToken.walletAddress, totalBridged)),
-          );
+          // Only funds already in the bridge token can still owe a fee here.
+          const mode = isOmnibridgeLeg
+            ? walletBridgeMode(bridgeTargetAlreadyHere, accounts)
+            : await cctpBridgeMode(bridgeTargetAlreadyHere, accounts);
+          if (mode === "settler") {
+            simOps.push({ op: "erc20-approval" }, { op: "settler-route" });
+          } else {
+            const fee = bridgeAmounts(bridgeTargetAlreadyHere, mode).fee;
+            if (fee > 0n) simOps.push({ op: "transfer-erc20", call: feeTransfer(bridgeTarget.token, fee) });
+            simOps.push(
+              ...(isOmnibridgeLeg
+                ? buildOmnibridgeSimOps(chainId, destinationToken.walletAddress, totalBridged - fee, bridgeTarget.token)
+                : buildBridgeSimOps(
+                    chainId,
+                    cctpDestinationChainId,
+                    destinationToken.walletAddress,
+                    totalBridged - fee,
+                  )),
+            );
+          }
         }
         // A Safe pays no gas from its own native balance (the owner EOA
         // funds execTransaction), so its native can be swapped in full — no
@@ -1779,6 +1825,7 @@ async function createBridgeSteps(
   tokens: TokenAmount[],
   destinationToken: DestinationToken,
   log: (...args: unknown[]) => void,
+  accounts?: AccountsMap,
 ): Promise<{ steps: TransactionStep[]; tokens: TokenAmount[] }> {
   const bridgedTokens: TokenAmount[] = [];
   const destChainUSDC = USDC_ADDRESSES[destinationToken.chainId as keyof typeof USDC_ADDRESSES] as Address;
@@ -1813,14 +1860,17 @@ async function createBridgeSteps(
     // Calculate total amount
     const totalAmount = inputTokens.reduce((sum, t) => sum + t.amount, 0n);
 
-    const bridgeFee = await getBridgeFee(totalAmount, chainId, destinationToken.chainId);
-    const amountAfterFee = totalAmount - bridgeFee;
+    const bridgeFeeMode = await cctpBridgeMode(inputTokens, accounts);
+    const { deposit, fee } = bridgeAmounts(inputTokens, bridgeFeeMode);
+    const bridgeFee = await getBridgeFee(deposit, chainId, destinationToken.chainId);
+    const amountAfterFee = deposit - bridgeFee;
 
     const stepId = `step-${steps.length + 1}`;
 
     const bridgeOutput: TokenAmount = {
       token: destChainUSDC,
       amount: amountAfterFee,
+      feeEligible: carried(inputTokens, amountAfterFee, fee > 0n),
       chainId: destinationToken.chainId,
       walletAddress: destinationToken.walletAddress,
       symbol: "USDC",
@@ -1831,6 +1881,8 @@ async function createBridgeSteps(
     steps.push({
       id: stepId,
       type: "bridge",
+      bridgeFeeMode,
+      firstMoveFees: true,
       status: "pending",
       chainId,
       inputTokens: inputTokens as [TokenAmount, ...TokenAmount[]],
@@ -1911,6 +1963,7 @@ function createAttestationAndClaimSteps(
   const claimOutput: TokenAmount = {
     token: destChainUSDC,
     amount: totalBridged,
+    feeEligible: eligibleOf(bridgeSteps.map((s) => s.outputToken)),
     chainId: destinationToken.chainId,
     walletAddress: destinationToken.walletAddress,
     symbol: "USDC",
@@ -1984,6 +2037,7 @@ async function createGnosisEgressSteps(
   hubWallet: Address,
   log: (...args: unknown[]) => void,
   route: GnosisDirectRoute | null = null,
+  accounts?: AccountsMap,
 ): Promise<{ steps: TransactionStep[]; tokens: TokenAmount[] }> {
   const gnosisTokens = tokens.filter((t) => t.chainId === gnosis.id);
   if (gnosisTokens.length === 0) return { steps, tokens };
@@ -1997,7 +2051,6 @@ async function createGnosisEgressSteps(
   // The value floor for this leg runs in `planConsolidation` BEFORE any
   // Gnosis swaps are quoted, so a not-worth-it hop drops the Gnosis tokens
   // (with a warning) instead of failing here mid-pipeline.
-  const totalAmount = gnosisTokens.reduce((sum, t) => sum + t.amount, 0n);
 
   const walletGroups = groupTokensByChainAndWallet(gnosisTokens);
   if (route) {
@@ -2007,7 +2060,7 @@ async function createGnosisEgressSteps(
       route,
       walletGroups.map((g) => ({
         walletAddress: g[0].walletAddress,
-        amount: g.reduce((sum, t) => sum + t.amount, 0n),
+        amount: bridgeAmounts(g, walletBridgeMode(g, accounts)).deposit,
       })),
     );
   }
@@ -2021,12 +2074,14 @@ async function createGnosisEgressSteps(
       if (token.provenance) inputTokens.unshift(token);
       else inputTokens.push(token);
     }
-    const amount = inputTokens.reduce((sum, t) => sum + t.amount, 0n);
+    const bridgeFeeMode = walletBridgeMode(inputTokens, accounts);
+    const { deposit: amount, fee } = bridgeAmounts(inputTokens, bridgeFeeMode);
 
     const stepId = `step-${steps.length + 1}`;
     const bridgeOutput: TokenAmount = {
       ...claimSpec,
-      amount, // Omnibridge is fee-free 1:1
+      amount,
+      feeEligible: carried(inputTokens, amount, fee > 0n),
       chainId: mainnet.id,
       walletAddress: hubWallet,
       provenance: stepId,
@@ -2034,6 +2089,8 @@ async function createGnosisEgressSteps(
     steps.push({
       id: stepId,
       type: "gnosis-bridge",
+      bridgeFeeMode,
+      firstMoveFees: true,
       status: "pending",
       chainId: gnosis.id,
       inputTokens: inputTokens as [TokenAmount, ...TokenAmount[]],
@@ -2046,6 +2103,7 @@ async function createGnosisEgressSteps(
     );
   }
 
+  const totalAmount = totalOf(bridgeOutputs);
   const waitStepId = `step-${steps.length + 1}`;
   steps.push({
     id: waitStepId,
@@ -2066,6 +2124,7 @@ async function createGnosisEgressSteps(
   const claimOutput: TokenAmount = {
     ...claimSpec,
     amount: totalAmount,
+    feeEligible: eligibleOf(bridgeOutputs),
     chainId: mainnet.id,
     walletAddress: hubWallet,
     provenance: claimStepId,
@@ -2110,6 +2169,7 @@ async function createGnosisIngressSteps(
   artifacts: PlanArtifacts,
   log: (...args: unknown[]) => void,
   route: GnosisDirectRoute | null = null,
+  accounts?: AccountsMap,
 ): Promise<{ steps: TransactionStep[]; tokens: TokenAmount[] }> {
   let mainnetTokens = tokens.filter((t) => t.chainId === mainnet.id);
   if (mainnetTokens.length === 0) return { steps, tokens };
@@ -2180,7 +2240,7 @@ async function createGnosisIngressSteps(
       };
       // The hub swap feeds the Omnibridge: Delora only, as before.
       const { quoted } = await fetchSwapQuoteGroups(walletTokens, target, artifacts, log);
-      if (quoted.length === 0) {
+      if (totalOf(quoted.flatMap((q) => q.group)) !== totalOf(walletTokens)) {
         throw new Error(
           `PlanningError: No route to swap the bridged USDC to ${route.symbol} on Ethereum mainnet. Please try again later.`,
         );
@@ -2198,12 +2258,11 @@ async function createGnosisIngressSteps(
       route,
       walletGroups.map((g) => ({
         walletAddress: g[0].walletAddress,
-        amount: g.reduce((sum, t) => sum + t.amount, 0n),
+        amount: bridgeAmounts(g, walletBridgeMode(g, accounts)).deposit,
       })),
     );
   }
 
-  const totalAmount = mainnetTokens.reduce((sum, t) => sum + t.amount, 0n);
   const bridgeOutputs: TokenAmount[] = [];
   for (const walletTokens of walletGroups) {
     const inputTokens: TokenAmount[] = [];
@@ -2211,12 +2270,14 @@ async function createGnosisIngressSteps(
       if (token.provenance) inputTokens.unshift(token);
       else inputTokens.push(token);
     }
-    const amount = inputTokens.reduce((sum, t) => sum + t.amount, 0n);
+    const bridgeFeeMode = walletBridgeMode(inputTokens, accounts);
+    const { deposit: amount, fee } = bridgeAmounts(inputTokens, bridgeFeeMode);
 
     const stepId = `step-${steps.length + 1}`;
     const bridgeOutput: TokenAmount = {
       ...deliveredSpec,
-      amount, // Omnibridge is fee-free 1:1
+      amount,
+      feeEligible: carried(inputTokens, amount, fee > 0n),
       chainId: gnosis.id,
       walletAddress: intermediateWallet,
       provenance: stepId,
@@ -2224,6 +2285,8 @@ async function createGnosisIngressSteps(
     steps.push({
       id: stepId,
       type: "gnosis-bridge",
+      bridgeFeeMode,
+      firstMoveFees: true,
       status: "pending",
       chainId: mainnet.id,
       inputTokens: inputTokens as [TokenAmount, ...TokenAmount[]],
@@ -2237,8 +2300,10 @@ async function createGnosisIngressSteps(
   }
 
   const waitStepId = `step-${steps.length + 1}`;
+  const totalAmount = totalOf(bridgeOutputs);
   const waitOutput: TokenAmount = {
     ...deliveredSpec,
+    feeEligible: eligibleOf(bridgeOutputs),
     amount: totalAmount,
     chainId: gnosis.id,
     walletAddress: intermediateWallet,
@@ -2266,7 +2331,7 @@ async function createGnosisIngressSteps(
  * - USDC that was already on the destination chain
  * - USDC that was bridged and claimed from other chains
  *
- * Same-address USDC entries (pre-existing + claimed) share one swap step.
+ * Same-address USDC entries share a swap step when they have the same fee rate.
  * The final swaps depend on claim steps (if any bridges exist).
  *
  * @param steps - All steps created so far (swaps, bridges, attestation, claim)
@@ -3241,7 +3306,14 @@ export async function planConsolidation(
     // Egress: the Gnosis-side bridgeable token (USDC.e, or the destination
     // token's twin on a direct route) exits through the Omnibridge to the hub
     // wallet on mainnet; the claim output then joins the stages below.
-    ({ steps, tokens } = await createGnosisEgressSteps(steps, tokens, intermediateWallet, log, omniDirectRoute));
+    ({ steps, tokens } = await createGnosisEgressSteps(
+      steps,
+      tokens,
+      intermediateWallet,
+      log,
+      omniDirectRoute,
+      accounts,
+    ));
   }
 
   if (isGnosisDest) {
@@ -3265,6 +3337,7 @@ export async function planConsolidation(
       tokens.filter((t) => t.chainId !== gnosis.id),
       hubToken,
       log,
+      accounts,
     ));
     ({ steps, tokens } = createAttestationAndClaimSteps(steps, tokens, hubToken));
     onProgress?.("final-swaps");
@@ -3276,10 +3349,11 @@ export async function planConsolidation(
       artifacts,
       log,
       omniDirectRoute,
+      accounts,
     ));
     tokens = [...tokens, ...gnosisHeldTokens];
   } else {
-    ({ steps, tokens } = await createBridgeSteps(steps, tokens, intermediateToken, log));
+    ({ steps, tokens } = await createBridgeSteps(steps, tokens, intermediateToken, log, accounts));
     ({ steps, tokens } = createAttestationAndClaimSteps(steps, tokens, intermediateToken));
     // The exit from Gnosis was planned as a whole, before the other bridges.
     if (sourceHasGnosis) steps = bridgeBeforeWaiting(steps);

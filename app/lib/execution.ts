@@ -17,12 +17,12 @@ import { gnosis, mainnet } from "viem/chains";
 import { tokenMessenger } from "~/data/cctp-contracts";
 import { FOREIGN_OMNIBRIDGE, HOME_OMNIBRIDGE, USDC_ON_XDAI, USDC_TRANSMUTER } from "~/data/omnibridge-contracts";
 import { BPS_DENOMINATOR, RAILGUN_PROXY, RAILGUN_SHIELD_FEE_BPS } from "~/data/railgun";
-import { OCTOCASH_ROUTE_FEE_PPM, PPM, SETTLER_NATIVE } from "~/data/settler";
+import { SETTLER_NATIVE } from "~/data/settler";
 import { chains, transports } from "~/data/supported-chains";
 import { SWAP_VENUES } from "~/data/swap-venues";
 import { USDC } from "~/data/token-contracts";
 import { type AccountsMap, accountFor, isSmartAccount, toAccountsMap } from "./accounts";
-import { executeCCTPBurn, executeCCTPMint, getBridgeFee, retrieveAttestations } from "./cctp";
+import { executeCCTPBurn, executeCCTPMint, executeSettlerBurn, getBridgeFee, retrieveAttestations } from "./cctp";
 import { canReadRecords, getSnapshot } from "./consolidation-store";
 import {
   buildDeloraCalls,
@@ -60,6 +60,7 @@ import {
   routeStepOperations,
 } from "./gas-estimation";
 import { type GasRefuelRecord, getGasRefuelQuote, waitForRefuelDelivery } from "./gas-refuel";
+import { bridgeAmounts, carried, eligibleOf, feeTransfer, fromProducer, totalOf } from "./move-fees";
 import {
   executeOmnibridgeBurn,
   executeOmnibridgeClaim,
@@ -97,6 +98,7 @@ import {
 } from "./payment";
 import { getPublicClient, retryOnRateLimit } from "./public-client";
 import { buildRouteCalls, getOwnQuote, simulateRouteDelivery } from "./routing";
+import { netRouteOutput } from "./routing/route-fee";
 import { getLiveSettler, invalidateLiveSettler } from "./routing/settler-guard";
 import { WAIT_STEPS } from "./run-record";
 import { hasRequest, logsOfRequest, safeExecutionsIn, versionsOf } from "./safe";
@@ -1812,7 +1814,7 @@ async function tryReconcileFromChain(
       if (!known && !receiptMatchesTarget(receipt, expectedTo, step.execution)) {
         return another(withoutPayment(step, receipt));
       }
-      const amount = step.inputTokens.reduce((sum, t) => sum + t.amount, 0n);
+      const { deposit: amount } = bridgeAmounts(step.inputTokens, step.bridgeFeeMode);
 
       // Ingress deposits normally persist their delivery record (pre-deposit
       // delivered-token baseline) from executeOmnibridgeDeposit. When the
@@ -1993,9 +1995,13 @@ async function refreshSwapQuote(step: TransactionStep): Promise<TransactionStep>
 /** The least a fresh quote may give of the planned amount before the person has to agree. */
 const driftFloor = (planned: bigint): bigint => planned - (planned * QUOTE_DRIFT_TOLERANCE_BPS) / 10_000n;
 
-/** The swap step with what a fresh quote gives for it. Throws when there is none. */
+/** Preserve the rate approved on saved runs, including their later swaps. */
+function swapTerms(step: TransactionStep, inputs: TokenAmount[]): TokenAmount[] {
+  return step.firstMoveFees ? inputs : inputs.map((input) => ({ ...input, legacySwapFee: true }));
+}
+
 async function withSwapQuote(step: TransactionStep): Promise<TransactionStep> {
-  const freshQuote = await getSwapQuote(step.inputTokens, step.outputToken);
+  const freshQuote = await getSwapQuote(swapTerms(step, step.inputTokens), step.outputToken);
   return { ...step, outputToken: { ...freshQuote, provenance: step.id }, quotedAt: Date.now() };
 }
 
@@ -2035,10 +2041,12 @@ async function requoteSwaps(members: TransactionStep[], state: ConsolidationStat
  */
 function routeLegsForInputs(data: RouteStepData, inputs: readonly TokenAmount[]): RouteStepData["legs"] {
   return data.legs.flatMap((leg) => {
-    const amount = inputs
-      .filter((input) => isAddressEqual(input.token, leg.input.token))
-      .reduce((sum, input) => sum + input.amount, 0n);
-    return amount > 0n ? [{ ...leg, input: { ...leg.input, amount } }] : [];
+    const matching = inputs.filter((input) => isAddressEqual(input.token, leg.input.token));
+    const amount = totalOf(matching);
+    if (amount === 0n) return [];
+    const input = { ...matching[0], amount };
+    if (input.provenance !== undefined) input.feeEligible = eligibleOf(matching);
+    return [{ ...leg, input }];
   });
 }
 
@@ -2080,7 +2088,7 @@ async function quoteRouteStep(step: TransactionStep, inputs: readonly TokenAmoun
   // A guard that fails between the pre-send check and this search reads as "no route" here.
   const quotes = await Promise.all(
     legs.map((leg) =>
-      getOwnQuote(leg.input, target, { maxFeePerGas }).catch((error: unknown) => {
+      getOwnQuote(swapTerms(step, [leg.input])[0], target, { maxFeePerGas }).catch((error: unknown) => {
         if ((error as { name?: unknown } | null)?.name === "SettlerUnavailableError") return null;
         throw error;
       }),
@@ -2155,8 +2163,7 @@ async function routeDriftBaseline(step: TransactionStep, data: RouteStepData): P
   for (const leg of routeLegsForInputs(data, step.inputTokens)) {
     const searched = data.legs.find((l) => isAddressEqual(l.input.token, leg.input.token));
     if (!searched || searched.input.amount === 0n) continue;
-    const out = searched.route.amountOut;
-    const searchedNet = out - (out * OCTOCASH_ROUTE_FEE_PPM) / PPM;
+    const searchedNet = netRouteOutput(searched.route, !step.firstMoveFees);
     net += (searchedNet * leg.input.amount) / searched.input.amount;
   }
   if (data.ending.kind !== "burn") return net;
@@ -2360,7 +2367,11 @@ export function estimateRemainingChainOps(currentStep: TransactionStep, state: C
         break;
       }
       case "bridge":
-        ops.push("cctp-approval", "cctp-burn");
+        if (planStep.bridgeFeeMode === "settler") ops.push("erc20-approval", "settler-route");
+        else {
+          if (planStep.bridgeFeeMode === "batch") ops.push("transfer-erc20");
+          ops.push("cctp-approval", "cctp-burn");
+        }
         break;
       case "route":
         ops.push(...routeStepOperations(planStep));
@@ -2379,6 +2390,7 @@ export function estimateRemainingChainOps(currentStep: TransactionStep, state: C
         ops.push("erc20-approval", "shield");
         break;
       case "gnosis-bridge":
+        if (planStep.bridgeFeeMode === "batch") ops.push("transfer-erc20");
         // Egress: approve + transmuter withdraw + transferAndCall; ingress:
         // approve + relayTokensAndCall.
         if (planStep.chainId === gnosis.id) {
@@ -2497,7 +2509,7 @@ async function buildBatchCalls(members: TransactionStep[]): Promise<Call[]> {
   for (const member of members) {
     if (member.type === "swap") {
       const inputs = filterZeroAmounts(member.inputTokens, member.id, "swap");
-      const { calls, minOutputAmount } = await buildDeloraCalls(inputs, member.outputToken);
+      const { calls, minOutputAmount } = await buildDeloraCalls(swapTerms(member, inputs), member.outputToken);
       // Per-member delivery simulation: inner calls run with the batching
       // account as msg.sender (MultiSend delegatecall / UserOp execution),
       // which is exactly what simulateCalls models with `account`.
@@ -2760,6 +2772,16 @@ async function executeStep(
   counted.push(...paidCalls.map(({ hash }) => hash));
   const keysBefore = step.attempt?.callKeys;
   const sendCalls: SendCallsFn = (txId, chainId, from, calls, mode, retryHints) => {
+    if (step.bridgeFeeMode === "batch" && (step.type === "bridge" || step.type === "gnosis-bridge")) {
+      const { fee } = bridgeAmounts(step.inputTokens, step.bridgeFeeMode);
+      if (fee > 0n) {
+        if (!step.execution || (step.execution.via === "smart" && !step.execution.atomic) || !calls.length) {
+          throw new Error("The bridge fee requires an atomic wallet batch");
+        }
+        calls = [feeTransfer(step.inputTokens[0].token, fee), ...calls];
+        mode = "atomic-batch";
+      }
+    }
     keys = callKeys(calls, step.inputTokens);
     const start = indexAfterPaid(
       keys,
@@ -2795,7 +2817,7 @@ async function executeStep(
 
       // Execute swap using Delora with non-zero tokens
       const { amount: actualAmount, transactionHash } = await executeDeloraSwap(
-        nonZeroTokens,
+        swapTerms(step, nonZeroTokens),
         step.outputToken,
         sendCalls,
         step.retryHints,
@@ -2876,14 +2898,21 @@ async function executeStep(
       // Filter out tokens with zero amounts
       const nonZeroTokens = filterZeroAmounts(step.inputTokens, step.id, "bridge");
 
-      // Sum all non-zero input amounts (bridge may have multiple USDC sources)
-      const totalAmount = nonZeroTokens.reduce((sum, t) => sum + t.amount, 0n);
-      const combinedInput = { ...nonZeroTokens[0], amount: totalAmount };
+      const { fee, deposit } = bridgeAmounts(nonZeroTokens, step.bridgeFeeMode);
+      const combinedInput = { ...nonZeroTokens[0], amount: deposit };
 
       if (!submitted) await validateInputBalances(step, state);
 
-      // Execute CCTP burn
-      const [burnTx] = await executeCCTPBurn(combinedInput, step.outputToken, sendCalls, "fast", step.retryHints);
+      const burnTx =
+        step.bridgeFeeMode === "settler" && fee > 0n
+          ? await executeSettlerBurn(
+              { ...combinedInput, amount: deposit + fee },
+              step.outputToken,
+              fee,
+              sendCalls,
+              step.retryHints,
+            )
+          : (await executeCCTPBurn(combinedInput, step.outputToken, sendCalls, "fast", step.retryHints))[0];
 
       return {
         stepId: step.id,
@@ -3397,7 +3426,7 @@ async function executeStep(
       }
 
       const nonZeroTokens = filterZeroAmounts(step.inputTokens, step.id, "gnosis-bridge");
-      const totalAmount = nonZeroTokens.reduce((sum, t) => sum + t.amount, 0n);
+      const { deposit: totalAmount } = bridgeAmounts(nonZeroTokens, step.bridgeFeeMode);
       const combinedInput = { ...nonZeroTokens[0], amount: totalAmount };
 
       if (!submitted) await validateInputBalances(step, state);
@@ -3608,6 +3637,7 @@ export function shouldSkipStep(step: TransactionStep, results: Record<string, St
   if (getProvenanceSteps(step).size === 0) return false;
 
   return step.inputTokens.every((input) => {
+    if (input.feePart && input.amount === 0n) return true;
     if (!input.provenance) return false; // independently-held funds remain usable
     const result = results[input.provenance];
     return result?.status === "failed" || result?.status === "skipped";
@@ -3622,6 +3652,7 @@ export function shouldSkipStep(step: TransactionStep, results: Record<string, St
  */
 function pruneUnusableInputs(step: TransactionStep, results: Record<string, StepResult>): TransactionStep {
   const usable = step.inputTokens.filter((input) => {
+    if (input.feePart && input.amount === 0n) return false;
     if (!input.provenance) return true;
     const result = results[input.provenance];
     return result?.status !== "failed" && result?.status !== "skipped";
@@ -3639,6 +3670,7 @@ function pruneUnusableInputs(step: TransactionStep, results: Record<string, Step
  * @returns Skip reason message
  */
 function getSkipReason(step: TransactionStep, results: Record<string, StepResult>): string {
+  if (step.inputTokens.every((t) => t.feePart && !t.amount)) return "No funds remain in this part of the claim.";
   const provenanceSteps = getProvenanceSteps(step);
 
   const failedDeps = Array.from(provenanceSteps).filter((stepId) => {
@@ -3678,7 +3710,8 @@ async function calculateStepOutput(
     case "swap":
       // Re-quote with ALL inputs for proportional adjustment
       try {
-        return await getSwapQuote(updatedInputs, step.outputToken);
+        const quoted = await getSwapQuote(swapTerms(step, updatedInputs), step.outputToken);
+        return { ...quoted, provenance: step.id };
       } catch (_error) {
         return step.outputToken; // Keep original on failure
       }
@@ -3692,30 +3725,22 @@ async function calculateStepOutput(
         return step.outputToken;
       }
     case "bridge": {
-      // Bridge outputs sum of all inputs (minus bridge fees, handled elsewhere)
-      const totalAmount = updatedInputs.reduce((sum, t) => sum + t.amount, 0n);
-      return {
-        ...step.outputToken,
-        amount: totalAmount,
-      };
+      const { fee, deposit } = bridgeAmounts(updatedInputs, step.bridgeFeeMode);
+      if (!step.firstMoveFees) return { ...step.outputToken, amount: deposit };
+      // Reuse the quoted Circle rate. The burn refreshes it before signing, and
+      // the claim replaces this estimate with the attested amount.
+      const prior = bridgeAmounts(step.inputTokens, step.bridgeFeeMode).deposit;
+      const amount = prior > 0n ? (deposit * step.outputToken.amount) / prior : deposit;
+      return { ...step.outputToken, amount, feeEligible: carried(updatedInputs, amount, fee > 0n) };
     }
     case "claim": {
-      // Claim outputs what it claims (sum of all bridged amounts)
-      const totalClaimAmount = updatedInputs.reduce((sum, t) => sum + t.amount, 0n);
-      return {
-        ...step.outputToken,
-        amount: totalClaimAmount,
-      };
+      return { ...step.outputToken, amount: totalOf(updatedInputs), feeEligible: eligibleOf(updatedInputs) };
     }
     case "gnosis-bridge":
     case "gnosis-wait":
     case "gnosis-claim": {
-      // The Omnibridge is fee-free 1:1: every leg outputs the sum of its inputs.
-      const totalAmount = updatedInputs.reduce((sum, t) => sum + t.amount, 0n);
-      return {
-        ...step.outputToken,
-        amount: totalAmount,
-      };
+      const { fee, deposit } = bridgeAmounts(updatedInputs, step.bridgeFeeMode);
+      return { ...step.outputToken, amount: deposit, feeEligible: carried(updatedInputs, deposit, fee > 0n) };
     }
     case "transfer": {
       // Transfer outputs sum of all inputs; the payment always its fixed amount.
@@ -3770,6 +3795,26 @@ async function recalculatePlan(
 
   // Track which outputs have changed, starting with the completed step
   const changedOutputs = new Map<string, TokenAmount>();
+  // Claims combine bridge messages. Match each Circle delivery to the source
+  // burn in the same order used by retrieveAttestations, even after pruning.
+  const inputs = completedStep.inputTokens;
+  if (completedStep.type === "claim" && state.metadata?.attestations?.length === inputs.length) {
+    actualOutput = {
+      ...actualOutput,
+      feeEligible: state.metadata.attestations.reduce((sum, attestation, i) => {
+        const body = attestation.decodedMessage.decodedMessageBody;
+        return sum + carried([inputs[i]], BigInt(body.amount) - BigInt(body.feeExecuted));
+      }, 0n),
+    };
+  } else if (["claim", "gnosis-claim", "gnosis-wait", "bridge", "gnosis-bridge"].includes(completedStep.type)) {
+    const { fee } = bridgeAmounts(inputs, completedStep.bridgeFeeMode);
+    actualOutput = { ...actualOutput, feeEligible: carried(inputs, actualOutput.amount, fee > 0n) };
+  }
+  // Retain the same split in history and on resume as in the dependent steps.
+  const result = state.results[completedStep.id];
+  if (result?.actualOutput && actualOutput.feeEligible !== undefined) {
+    result.actualOutput = actualOutput;
+  }
   changedOutputs.set(completedStep.id, actualOutput);
 
   // Iterate through remaining steps in order
@@ -3793,7 +3838,7 @@ async function recalculatePlan(
         const changedOutput = changedOutputs.get(sourceStepId);
         if (changedOutput) {
           // Update amount but preserve other metadata including provenance
-          return { ...input, amount: changedOutput.amount };
+          return fromProducer(input, changedOutput);
         }
       }
 
@@ -3812,7 +3857,7 @@ async function recalculatePlan(
     };
 
     // Track this change for downstream dependencies
-    if (newOutput.amount !== step.outputToken.amount) {
+    if (newOutput.amount !== step.outputToken.amount || newOutput.feeEligible !== step.outputToken.feeEligible) {
       changedOutputs.set(step.id, newOutput);
     }
   }

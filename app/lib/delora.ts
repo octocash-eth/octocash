@@ -12,9 +12,11 @@ import {
   zeroAddress,
 } from "viem";
 import { DELORA_INTEGRATOR, OCTOCASH_SWAP_FEE } from "~/data/delora";
+import { LEGACY_SWAP_FEE_PPM, PPM } from "~/data/settler";
 import type { SendCallsFn } from "~/lib/send-calls";
 import type { TokenAmount } from "~/lib/types";
 import { deloraBaseUrl, deloraHeaders } from "./api/delora-client";
+import { eligible } from "./move-fees";
 import { getPublicClient } from "./public-client";
 import { buildERC20ApprovalCalls } from "./tokens";
 
@@ -78,7 +80,7 @@ export const SLIPPAGE_LIMIT = 0.005;
 /**
  * Fetch a swap quote (single input → single output) from Delora.
  *
- * The integrator fee (0.1% of input) is baked into the returned
+ * The integrator fee (0.2% on a first move) is baked into the returned
  * `outputAmount`/calldata when `OCTOCASH_SWAP_FEE > 0`; Delora deducts it
  * from the input side, but callers only ever consume the net `outputAmount`
  * so that detail doesn't leak out of this module.
@@ -88,7 +90,10 @@ export const SLIPPAGE_LIMIT = 0.005;
  * the `ExternalAPIError:` classification both match on that message text.
  */
 export async function fetchSwapQuote(
-  input: Pick<TokenAmount, "token" | "amount" | "chainId" | "walletAddress">,
+  input: Pick<
+    TokenAmount,
+    "token" | "amount" | "chainId" | "walletAddress" | "provenance" | "feeEligible" | "legacySwapFee"
+  >,
   outputToken: Pick<TokenAmount, "token" | "chainId">,
   receiverAddress?: Address,
   options?: { cache?: boolean; withoutFee?: boolean; signal?: AbortSignal },
@@ -104,9 +109,12 @@ export async function fetchSwapQuote(
     url.searchParams.set("receiverAddress", receiverAddress);
   }
   url.searchParams.set("slippage", String(SLIPPAGE_LIMIT));
-  if (OCTOCASH_SWAP_FEE > 0 && !options?.withoutFee) {
+  if ((input.legacySwapFee || eligible(input) > 0n) && !options?.withoutFee) {
     url.searchParams.set("integrator", DELORA_INTEGRATOR);
-    url.searchParams.set("fee", String(OCTOCASH_SWAP_FEE));
+    url.searchParams.set(
+      "fee",
+      String(input.legacySwapFee ? Number(LEGACY_SWAP_FEE_PPM) / Number(PPM) : OCTOCASH_SWAP_FEE),
+    );
   }
 
   const cacheKey = url.toString();
@@ -146,21 +154,21 @@ export async function fetchSwapQuote(
 }
 
 /**
- * Sums per-token-address so we issue a single quote per on-chain token.
+ * Sums by token address and fee status.
  * `step.inputTokens` legitimately carries multiple `TokenAmount`s for the
  * same token (e.g. on the destination chain after a CCTP claim, the user's
  * pre-existing USDC and the claim-output USDC sit in `step.inputTokens` as
  * two entries with different `provenance` so dependency tracking and
- * `recalculatePlan` stay correct). Delora only cares about the total per
- * address, so collapse here without touching the upstream plan.
+ * `recalculatePlan` stay correct). Combine only amounts with the same
+ * fee rate, without touching the upstream plan.
  *
  * Addresses go through `getAddress` so EIP-55 case differences don't split
  * the same token across two buckets.
  */
 function dedupeSwapInputs(inputTokens: TokenAmount[]): TokenAmount[] {
-  const byAddress = new Map<Address, TokenAmount>();
+  const byAddress = new Map<string, TokenAmount>();
   for (const t of inputTokens) {
-    const key = getAddress(t.token);
+    const key = `${getAddress(t.token)}:${t.legacySwapFee || eligible(t) > 0n}`;
     const existing = byAddress.get(key);
     if (existing === undefined) {
       byAddress.set(key, { ...t });

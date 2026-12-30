@@ -1,6 +1,7 @@
 import { isAddressEqual, zeroAddress } from "viem";
 import { gnosis } from "viem/chains";
 import { isSmartAccount, toAccountsMap } from "./accounts";
+import { fromProducer } from "./move-fees";
 import { allSends, isPosted, mayTryLand, type OpenSend, openSends, undoneIn } from "./open-sends";
 import { isHeldLess } from "./payment";
 import { priceKey, WAIT_STEPS } from "./run-record";
@@ -441,7 +442,7 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
       const producer = input.provenance !== undefined && cut.has(input.provenance) && steps.get(input.provenance);
       if (!producer || isDone) return input;
       if (!producer.isOutputKnown) areInputsKnown = false;
-      return { ...input, amount: producer.step.outputToken.amount };
+      return fromProducer(input, producer.step.outputToken);
     });
     const shown = { ...step, inputTokens: shownInputs as TransactionStep["inputTokens"] };
 
@@ -456,9 +457,12 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
     // The executor falls back on the planned amount when it can't read the real one, and that was for all inputs.
     else if (actual !== undefined && actual !== step.uncutOutput) output = actual;
     else if (step.inputTokens.length > 0 && givesItsInputs(shown) && areInputsKnown) output = total(shownInputs);
+    const outputToken = { ...step.outputToken, amount: output ?? 0n };
+    const feeEligible = state.results[step.id]?.actualOutput?.feeEligible;
+    if (feeEligible !== undefined) outputToken.feeEligible = feeEligible;
     steps.set(step.id, {
       ...common,
-      step: { ...shown, outputToken: { ...step.outputToken, amount: output ?? 0n } },
+      step: { ...shown, outputToken },
       areInputsKnown,
       isOutputKnown: output !== undefined,
     });
@@ -487,7 +491,19 @@ export function runOutcome(state: ConsolidationState): RunOutcome {
     const takers = moving.filter(
       (other) => other.inputTokens.some((input) => input.provenance === id) || feedsUnnoted(step, other),
     );
-    if (takers.some((taker) => isLive(taker.id))) continue;
+    if (takers.some((taker) => isLive(taker.id))) {
+      // A paid and an unpaid portion can leave the same claim in two swaps.
+      // If only one went through, the other portion is still in the wallet.
+      for (const taker of takers) {
+        if (isLive(taker.id)) continue;
+        const part = taker.inputTokens.find((input) => input.provenance === id && input.feePart);
+        if (!part?.amount) continue;
+        const stopped = steps.get(taker.id);
+        const kind = stopped?.fate === "unsure" ? "unsure" : stopped?.fate === "short" ? "short" : "halfway";
+        leftovers.push({ kind, token: part, ...lookOf(stopped ? [stopped] : []) });
+      }
+      continue;
+    }
 
     const unknown = isOutputKnown ? {} : ({ isAmountUnknown: true } as const);
     const fates = takers.map((taker) => steps.get(taker.id)?.fate);

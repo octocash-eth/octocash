@@ -1,9 +1,29 @@
-import { type Address, type Call, type Chain, encodeFunctionData, type Hex, pad, parseAbi } from "viem";
+import {
+  type Address,
+  type Call,
+  type Chain,
+  encodeFunctionData,
+  erc20Abi,
+  type Hex,
+  isAddressEqual,
+  pad,
+  parseAbi,
+  zeroAddress,
+} from "viem";
 import { chainIdToDomain, messageTransmitter, tokenAddresses, tokenMessenger } from "~/data/cctp-contracts";
+import { ALLOWANCE_HOLDER, PINNED_SETTLER } from "~/data/settler";
 import { chains } from "~/data/supported-chains";
 import { getPublicClient } from "~/lib/public-client";
 import type { SendCallsFn } from "~/lib/send-calls";
 import type { TokenAmount } from "~/lib/types";
+import { feeTransfer } from "./move-fees";
+import {
+  allowanceHolderExecCalldata,
+  executeCalldata,
+  fixedCallAction,
+  transferFromAction,
+} from "./routing/settler-actions";
+import { getLiveSettler, invalidateLiveSettler } from "./routing/settler-guard";
 import { buildERC20ApprovalCalls } from "./tokens";
 
 export type Attestation = {
@@ -153,38 +173,19 @@ const fetchBurnFeeBps = async (
   return match.minimumFee;
 };
 
-const getApproveAndBurnUsdcCalls = async (
+function depositCall(
   sourceChainId: number,
   amount: bigint,
   destinationChainId: number,
   destinationAddress: Address,
-  walletAddress: Address,
+  maxFee: bigint,
   transferType: TransferType,
-) => {
-  const tokenAddress = tokenAddresses[sourceChainId as keyof typeof tokenAddresses] as `0x${string}`;
-  const spender = tokenMessenger[sourceChainId] as `0x${string}`;
-
+) {
+  const tokenAddress = tokenAddresses[sourceChainId];
+  const spender = tokenMessenger[sourceChainId];
   const destinationCaller = getDestinationCaller(destinationChainId);
-
   const minFinalityThreshold = finalityThresholdFor(transferType);
-
-  // Authorize up to Circle's quoted fee + 10% to absorb minor variance.
-  const baseFee = await getBridgeFee(amount, sourceChainId, destinationChainId, transferType);
-  const maxFee = withMaxFeeBuffer(baseFee);
-
-  const approvalCalls = await buildERC20ApprovalCalls(
-    {
-      token: tokenAddress,
-      amount,
-      chainId: sourceChainId,
-      walletAddress,
-      symbol: "USDC",
-      decimals: 6,
-    },
-    spender,
-  );
-
-  const burnCall: Call = {
+  return {
     to: spender,
     data: encodeFunctionData({
       abi: parseAbi([
@@ -202,6 +203,104 @@ const getApproveAndBurnUsdcCalls = async (
       ],
     }),
   };
+}
+
+/** Pull USDC, transfer only the first-move portion's fee and burn the rest.
+ * The approval can stand alone. The transfer and burn always revert together. */
+export function settlerBurnCall(input: TokenAmount, output: TokenAmount, fee: bigint, maxFee: bigint): Call {
+  const { chainId, amount } = input;
+  const settler = PINNED_SETTLER[chainId];
+  const usdc = tokenAddresses[chainId];
+  const domain = chainIdToDomain[output.chainId];
+  if (
+    !settler ||
+    !usdc ||
+    !isAddressEqual(usdc, input.token) ||
+    domain === undefined ||
+    chainId === output.chainId ||
+    fee <= 0n ||
+    fee >= amount
+  )
+    throw new Error("Invalid Settler bridge");
+  // Direct burns know their exact amount. Never include a pre-existing
+  // Settler balance or leave part of this deposit behind as rounding dust.
+  const deposit = amount - fee;
+  const actions = [
+    transferFromAction(settler, usdc, amount, BigInt(Math.floor(Date.now() / 1000) + 1800)),
+    fixedCallAction(feeTransfer(usdc, fee)),
+    fixedCallAction({
+      to: usdc,
+      data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [tokenMessenger[chainId], deposit] }),
+    }),
+    fixedCallAction(depositCall(chainId, deposit, output.chainId, output.walletAddress, maxFee, "fast")),
+  ];
+  return {
+    to: ALLOWANCE_HOLDER,
+    data: allowanceHolderExecCalldata(
+      settler,
+      usdc,
+      amount,
+      executeCalldata(actions, {
+        recipient: zeroAddress,
+        buyToken: zeroAddress,
+        minAmountOut: 0n,
+      }),
+    ),
+  };
+}
+
+export async function executeSettlerBurn(
+  input: TokenAmount,
+  output: TokenAmount,
+  fee: bigint,
+  sendCalls: SendCallsFn,
+  retryHints?: Parameters<SendCallsFn>[5],
+): Promise<string> {
+  const { chainId } = input;
+  invalidateLiveSettler(chainId);
+  if (!(await getLiveSettler(chainId))) throw new Error("The Settler for this bridge changed. Refresh the plan.");
+  const maxFee = withMaxFeeBuffer(await getBridgeFee(input.amount - fee, chainId, output.chainId, "fast"));
+  const call = settlerBurnCall(input, output, fee, maxFee);
+  const approvals = await buildERC20ApprovalCalls(input, ALLOWANCE_HOLDER);
+  const [hash] = await sendCalls(
+    "burn",
+    chainId,
+    input.walletAddress,
+    [...approvals, call],
+    "atomic-steps",
+    retryHints,
+  );
+  return hash;
+}
+
+const getApproveAndBurnUsdcCalls = async (
+  sourceChainId: number,
+  amount: bigint,
+  destinationChainId: number,
+  destinationAddress: Address,
+  walletAddress: Address,
+  transferType: TransferType,
+) => {
+  const tokenAddress = tokenAddresses[sourceChainId as keyof typeof tokenAddresses] as `0x${string}`;
+  const spender = tokenMessenger[sourceChainId] as `0x${string}`;
+
+  // Authorize up to Circle's quoted fee + 10% to absorb minor variance.
+  const baseFee = await getBridgeFee(amount, sourceChainId, destinationChainId, transferType);
+  const maxFee = withMaxFeeBuffer(baseFee);
+
+  const approvalCalls = await buildERC20ApprovalCalls(
+    {
+      token: tokenAddress,
+      amount,
+      chainId: sourceChainId,
+      walletAddress,
+      symbol: "USDC",
+      decimals: 6,
+    },
+    spender,
+  );
+
+  const burnCall = depositCall(sourceChainId, amount, destinationChainId, destinationAddress, maxFee, transferType);
 
   return [...approvalCalls, burnCall];
 };

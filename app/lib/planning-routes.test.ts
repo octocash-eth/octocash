@@ -13,6 +13,7 @@ import type { TokenAmount, TransactionStep } from "./types";
 const planned = vi.hoisted(() => ({ artifacts: undefined as unknown }));
 
 // Mock external dependencies BEFORE imports (mirrors planning-smart.test.ts).
+vi.mock("./routing/settler-guard", () => ({ getLiveSettler: vi.fn(async () => null) }));
 vi.mock("./delora");
 vi.mock("./cctp");
 vi.mock("./routing", () => ({ getOwnQuote: vi.fn() }));
@@ -80,6 +81,7 @@ import { measureOpsGas, simulateRouteSteps } from "./gas-estimation";
 import { planConsolidation } from "./planning";
 import { getPublicClient } from "./public-client";
 import { getOwnQuote } from "./routing";
+import { getLiveSettler } from "./routing/settler-guard";
 
 const SAFE = "0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa" as Address;
 const OWNER = "0x1111111111111111111111111111111111111111" as Address;
@@ -367,7 +369,50 @@ describe("planConsolidation with own Settler routes", () => {
     expect(getOwnQuote).not.toHaveBeenCalled();
   });
 
-  test("existing USDC on an EOA chain still gets a plain bridge step", async () => {
+  test("a waived Omnibridge exit pays on the next atomic CCTP burn", async () => {
+    vi.mocked(getLiveSettler).mockResolvedValueOnce(PINNED_SETTLER[1]);
+    const steps = await planConsolidation(
+      [{ ...usdcSpec(USDC_GNOSIS, 100, WALLET), amount: 50_000_000n }],
+      usdcSpec(USDC_ARBITRUM, 42161, WALLET),
+      [WALLET],
+    );
+    const exit = steps.find((s) => s.type === "gnosis-bridge");
+    expect(exit?.bridgeFeeMode).toBeUndefined();
+    expect(exit?.outputToken.feeEligible).toBe(50_000_000n);
+    const burn = steps.find((s) => s.type === "bridge");
+    expect(burn?.bridgeFeeMode).toBe("settler");
+    expect(burn?.outputToken).toMatchObject({ amount: 49_899_900n, feeEligible: 0n });
+  });
+
+  test("an EOA can pay once in a Settler burn and swap the delivered USDC fee-free", async () => {
+    vi.mocked(getLiveSettler).mockResolvedValueOnce(PINNED_SETTLER[8453]);
+    deloraOut.set(USDC_ARBITRUM.toLowerCase(), 10000n);
+    const [bridge, , claim, swap] = await planConsolidation(
+      [{ ...usdcSpec(USDC_BASE, 8453, WALLET), amount: 7_000_000n }],
+      erc20(TOKEN_A, 0n, 42161, WALLET, "AAA"),
+      [WALLET],
+    );
+    expect(bridge.bridgeFeeMode).toBe("settler");
+    expect(getBridgeFee).toHaveBeenCalledWith(6_986_000n, 8453, 42161);
+    expect(claim.outputToken).toMatchObject({ amount: 6_985_900n, feeEligible: 0n });
+    expect(swap.inputTokens).toEqual([claim.outputToken]);
+  });
+
+  test("a Safe pays only on fresh USDC when its bridge also consumes a swap", async () => {
+    deloraOut.set(TOKEN_A, 2_000_000n);
+    const steps = await planConsolidation(
+      [erc20(TOKEN_A, 10n ** 18n, 10, SAFE, "AAA"), { ...usdcSpec(USDC_OPTIMISM, 10, SAFE), amount: 7_000_000n }],
+      usdcSpec(USDC_ETHEREUM, 1, SAFE),
+      [SAFE, OWNER],
+      undefined,
+      safeAccounts([10, 1]),
+    );
+    const bridge = steps.find((s) => s.type === "bridge");
+    expect(bridge?.bridgeFeeMode).toBe("batch");
+    expect(bridge?.outputToken).toMatchObject({ amount: 8_985_900n, feeEligible: 0n });
+  });
+
+  test("a waived EOA bridge preserves eligibility alongside an already paid route", async () => {
     ownOut.set(TOKEN_A, 2_000_000n);
     deloraOut.set(TOKEN_A, 1_000_000n);
 
@@ -378,7 +423,9 @@ describe("planConsolidation with own Settler routes", () => {
     );
 
     expect(steps.map((s) => s.type)).toEqual(["route", "bridge", "attestation", "claim"]);
-    const [route, bridge, attestation] = steps;
+    const [route, bridge, attestation, claim] = steps;
+    expect(bridge.bridgeFeeMode).toBeUndefined();
+    expect(claim.outputToken.feeEligible).toBe(6_999_900n);
     expect(route.route?.ending.kind).toBe("burn");
     expect(bridge.inputTokens).toEqual([expect.objectContaining({ token: USDC_BASE, amount: 7_000_000n })]);
     expect(attestation.inputTokens.map((t) => t.provenance).sort()).toEqual([route.id, bridge.id].sort());

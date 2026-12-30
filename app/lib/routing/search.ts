@@ -1,6 +1,8 @@
 import { type Address, zeroAddress } from "viem";
 import { SWAP_VENUES } from "~/data/swap-venues";
+import { USDC } from "~/data/token-contracts";
 import { type Leg, quoteLegs } from "./quote-legs";
+import { afterFee, netRouteOutput } from "./route-fee";
 import type { QuotedHop, Route } from "./types";
 
 /** Settler's own gas on top of the hops: median of gasUsed - sum(hop gasUnits) over the Task 6 fork tests (75,480), rounded up to 5k. */
@@ -24,6 +26,8 @@ export interface RouteRequest {
 }
 
 export interface RouteContext {
+  feeExempt?: true;
+  legacySwapFee?: true;
   maxFeePerGas: bigint;
   blockNumber: bigint;
 }
@@ -69,7 +73,12 @@ interface PathState {
 const legKey = (l: Leg) => `${l.tokenIn.toLowerCase()}:${l.tokenOut.toLowerCase()}:${l.amountIn}`;
 
 /** Every completed route (no gas ranking) for the pair, one `quoteLegs` round per depth. */
-async function findCandidates(req: RouteRequest, blockNumber: bigint, maxHops: number): Promise<QuotedHop[][]> {
+async function findCandidates(
+  req: RouteRequest,
+  blockNumber: bigint,
+  maxHops: number,
+  chargeFee: boolean,
+): Promise<QuotedHop[][]> {
   const { chainId, amountIn } = req;
   const tokenIn = wrapped(chainId, req.tokenIn);
   const tokenOut = wrapped(chainId, req.tokenOut);
@@ -92,8 +101,12 @@ async function findCandidates(req: RouteRequest, blockNumber: bigint, maxHops: n
     const live = paths.filter((p) => p.alive && p.hops.length === depth - 1 && p.tokens.length - 1 >= depth);
     if (live.length === 0) break;
 
+    // Paths never revisit a token. If they sell USDC, quote that hop with the
+    // spendable remainder. A USDC payout instead pays at the end as usual.
+    const chargeHere = (p: PathState) => chargeFee && same(p.tokens[depth - 1], USDC[chainId]);
     const legs = new Map<string, Leg>();
     for (const p of live) {
+      if (chargeHere(p)) p.amount = afterFee(p.amount);
       const leg = { tokenIn: p.tokens[depth - 1], tokenOut: p.tokens[depth], amountIn: p.amount };
       legs.set(legKey(leg), leg);
     }
@@ -107,7 +120,7 @@ async function findCandidates(req: RouteRequest, blockNumber: bigint, maxHops: n
         p.alive = false;
         continue;
       }
-      p.hops.push(hop);
+      p.hops.push(chargeHere(p) ? { ...hop, feeBeforeSwap: true } : hop);
       p.amount = hop.amountOut;
       if (p.tokens.length - 1 === depth) {
         p.alive = false;
@@ -135,7 +148,12 @@ function priceProbe(chainId: number, tokenOut: Address, blockNumber: bigint): Pr
   const hit = probeCache.get(key);
   if (hit) return hit;
   rememberProbeBlock(chainId, blockNumber);
-  const p = findCandidates({ chainId, tokenIn: native, tokenOut, amountIn: PROBE_WEI }, blockNumber, PROBE_MAX_HOPS)
+  const p = findCandidates(
+    { chainId, tokenIn: native, tokenOut, amountIn: PROBE_WEI },
+    blockNumber,
+    PROBE_MAX_HOPS,
+    false,
+  )
     .then(bestByOutput)
     .catch(() => null);
   // A block that was evicted on arrival (older than the kept ones) is not cached.
@@ -145,7 +163,7 @@ function priceProbe(chainId: number, tokenOut: Address, blockNumber: bigint): Pr
 
 export async function findBestRoute(req: RouteRequest, ctx: RouteContext): Promise<Route | null> {
   const { chainId, tokenIn, tokenOut, amountIn } = req;
-  const candidates = await findCandidates(req, ctx.blockNumber, MAX_HOPS);
+  const candidates = await findCandidates(req, ctx.blockNumber, MAX_HOPS, !ctx.feeExempt && !ctx.legacySwapFee);
   if (candidates.length === 0) return null;
 
   const gasOf = (hops: QuotedHop[]) => hops.reduce((s, h) => s + h.gasUnits, 0n) + SETTLER_OVERHEAD_GAS;
@@ -153,7 +171,10 @@ export async function findBestRoute(req: RouteRequest, ctx: RouteContext): Promi
   if (candidates.length > 1) {
     const probe = ctx.maxFeePerGas > 0n ? await priceProbe(chainId, tokenOut, ctx.blockNumber) : null;
     const net = (hops: QuotedHop[]) => {
-      const out = hops[hops.length - 1].amountOut;
+      const out = netRouteOutput(
+        { hops, feeExempt: ctx.feeExempt, amountOut: hops[hops.length - 1].amountOut },
+        ctx.legacySwapFee,
+      );
       return probe === null ? out : out - (gasOf(hops) * ctx.maxFeePerGas * probe) / PROBE_WEI;
     };
     for (const c of candidates.slice(1)) {
@@ -167,6 +188,7 @@ export async function findBestRoute(req: RouteRequest, ctx: RouteContext): Promi
     tokenIn,
     tokenOut,
     amountIn,
+    ...(ctx.feeExempt && { feeExempt: true as const }),
     amountOut: best[best.length - 1].amountOut,
     hops: best,
     gasUnits: gasOf(best),

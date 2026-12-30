@@ -1,7 +1,9 @@
 import type { Address } from "viem";
-import { OCTOCASH_ROUTE_FEE_PPM, PPM, SETTLER_ROUTE_CHAINS } from "~/data/settler";
+import { SETTLER_ROUTE_CHAINS } from "~/data/settler";
+import { eligible } from "../move-fees";
 import { getPublicClient } from "../public-client";
 import type { TokenAmount } from "../types";
+import { netRouteOutput } from "./route-fee";
 import { findBestRoute } from "./search";
 import { getLiveSettler } from "./settler-guard";
 import type { Route } from "./types";
@@ -42,11 +44,15 @@ export async function getOwnQuote(
   const blockNumber = await getPublicClient(chainId).getBlockNumber();
   const route = await findBestRoute(
     { chainId, tokenIn: input.token, tokenOut: target.token, amountIn: input.amount },
-    { maxFeePerGas: ctx.maxFeePerGas, blockNumber },
+    {
+      maxFeePerGas: ctx.maxFeePerGas,
+      blockNumber,
+      ...(input.legacySwapFee ? { legacySwapFee: true } : eligible(input) === 0n && { feeExempt: true }),
+    },
   );
   if (!route) return null;
 
-  const net = route.amountOut - (route.amountOut * OCTOCASH_ROUTE_FEE_PPM) / PPM;
+  const net = netRouteOutput(route, input.legacySwapFee);
   return {
     route,
     output: { ...target, chainId, walletAddress: input.walletAddress, amount: net },

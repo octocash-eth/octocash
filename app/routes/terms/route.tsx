@@ -22,7 +22,7 @@ export default function TermsOfService() {
       <main className="flex-1 px-4 sm:px-6 lg:px-8 py-12 md:py-20">
         <article className="prose prose-lg dark:prose-invert mx-auto max-w-3xl">
           <h1>Terms of Service</h1>
-          <p className="text-muted-foreground">Last updated: June 16, 2026</p>
+          <p className="text-muted-foreground">Last updated: December 30, 2026</p>
 
           <p>
             These Terms of Service (&quot;Terms&quot;) govern your access to and use of the Octocash website and
@@ -44,8 +44,8 @@ export default function TermsOfService() {
             token balances across multiple blockchain networks and consolidate them into a single wallet address on a
             chosen destination chain. The Service coordinates token swaps, executed through 0x&apos;s Settler contract
             on routes Octocash computes from on-chain prices, or through Delora (a token routing and swap protocol) when
-            it offers a better price, and cross-chain bridges through Circle&apos;s Cross-Chain Transfer Protocol v2
-            (CCTPv2).
+            it offers a better price. The Service also coordinates cross-chain transfers through Circle&apos;s
+            Cross-Chain Transfer Protocol v2 (CCTPv2) and the Omnibridge.
           </p>
           <p>
             When a wallet lacks native gas, the Service may propose a transfer from another connected wallet on the same
@@ -118,12 +118,15 @@ export default function TermsOfService() {
               native gas top-ups when Gas.zip can&apos;t deliver them;
             </li>
             <li>
-              <strong>0x Settler</strong> — a swap settlement contract used to execute token swaps on routes Octocash
-              computes;
+              <strong>0x Settler</strong> — a contract used to execute swaps and, on supported routes, to collect the
+              Octocash fee and initiate a USDC bridge in one transaction.
             </li>
             <li>
               <strong>Circle CCTP (Cross-Chain Transfer Protocol)</strong> — used for bridging USDC across blockchain
               networks;
+            </li>
+            <li>
+              <strong>Omnibridge</strong> — used to bridge supported tokens between Ethereum and Gnosis Chain.
             </li>
             <li>
               <strong>Railgun</strong> — a privacy protocol used, at your option, to shield consolidated tokens into a
@@ -145,21 +148,42 @@ export default function TermsOfService() {
           </p>
 
           <h2>5. Fees</h2>
-          <p>Using the Service involves the following fees, which are displayed before you confirm any transaction:</p>
+          <p>
+            <strong>Octocash charges a one-time fee of 0.2% on funds you swap or bridge during a consolidation.</strong>{" "}
+            We collect the fee on the first swap or bridge that can include it in the same transaction. If that
+            transaction reverts, the fee also reverts.
+          </p>
+          <p>
+            If we cannot collect the fee in the same transaction, we waive it for that step. The funds remain eligible
+            for the fee on the next swap or bridge that can collect it. If no such step occurs, you pay no Octocash fee
+            on those funds.
+          </p>
+          <p>
+            Once we collect the fee, later swaps and bridges of the same funds in that consolidation carry no additional
+            Octocash fee, even if the token or network changes. If a step combines funds from several sources, we charge
+            only the portion on which you have yet to pay the fee. For example, if you bridge 100 USDC and already paid
+            the fee on 90 USDC, the fee on the remaining 10 USDC is 0.02 USDC.
+          </p>
+          <p>
+            We collect the fee in USDC when the route supports it. Otherwise, we deduct it in a token being swapped or
+            bridged. We do not charge an Octocash fee for simple transfers, bridge claims, gas top-ups or shielding.
+            Previously saved plans retain the fee terms shown when they were created.
+          </p>
+          <p>Network and third-party fees are separate and may apply even when we waive the Octocash fee.</p>
           <ul>
             <li>
-              <strong>Gas fees</strong> — blockchain network transaction fees, which vary by network and congestion;
+              <strong>Gas fees</strong> — blockchain network transaction fees vary by network and congestion.
             </li>
             <li>
-              <strong>Swap fees</strong> — 0.04% for stablecoin swaps and 0.16% for volatile asset swaps, charged by the
-              swap protocol;
+              <strong>Swap protocol fees</strong> — Delora charges 0.15% on swaps routed through it. Exchange fees are
+              reflected in the quoted price.
             </li>
             <li>
-              <strong>Bridge fees</strong> — 0.01% for USDC bridges (0.14% on Linea), charged by the bridge protocol;
+              <strong>Bridge protocol fees</strong> — Circle quotes the USDC bridge fee for each route.
             </li>
             <li>
               <strong>Shield fee</strong> — 0.25% for shielding into Railgun, charged by the Railgun protocol, applied
-              only when you consolidate to a private Railgun (0zk) destination;
+              only when you consolidate to a private Railgun (0zk) destination.
             </li>
             <li>
               <strong>Gas top-up bridge fees</strong> — when a source or destination wallet lacks native gas, Gas.zip or
@@ -168,9 +192,9 @@ export default function TermsOfService() {
             </li>
           </ul>
           <p>
-            A small portion of swap and bridge fees supports the continued development and operation of Octocash. All
-            applicable fees are shown upfront before you approve any transaction. The Company reserves the right to
-            modify the fee structure at any time, with updated fees displayed in the Service interface.
+            The Octocash fee supports the continued development and operation of Octocash. All applicable fees are shown
+            upfront before you approve any transaction. The Company reserves the right to modify the fee structure at
+            any time, with updated fees displayed in the Service interface.
           </p>
 
           <h2>6. Risks</h2>

@@ -56,6 +56,6 @@ describe("settler and swap venue data", () => {
   });
 
   it("expresses the Octocash fee consistently in ppm", () => {
-    expect(settler.OCTOCASH_ROUTE_FEE_PPM * 1000n).toBe(settler.PPM);
+    expect(settler.OCTOCASH_ROUTE_FEE_PPM * 500n).toBe(settler.PPM);
   });
 });

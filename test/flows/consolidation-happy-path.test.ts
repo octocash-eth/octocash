@@ -95,8 +95,8 @@ describe("Scenario 1: Happy Path - Multi-Chain Consolidation", () => {
       return [txHash, tokenIn.chainId];
     });
 
-    vi.mocked(retrieveAttestations).mockImplementation(async (_txsAndChainIds) => {
-      return [{
+    vi.mocked(retrieveAttestations).mockImplementation(async (txsAndChainIds) => {
+      return txsAndChainIds.map(([,chainId]) => ({
         message: `0x${"00".repeat(32)}`,
         attestation: `0x${"00".repeat(65)}`,
         status: "complete",
@@ -104,11 +104,11 @@ describe("Scenario 1: Happy Path - Multi-Chain Consolidation", () => {
           nonce: `0x${"00".repeat(32)}`,
           destinationDomain: "0",
           decodedMessageBody: {
-            amount: "1000000",
-            feeExecuted: "0",
+            amount: chainId === 10 ? "1000000" : "100000000000000000",
+            feeExecuted: "100",
           },
         },
-      }];
+      }));
     });
 
     vi.mocked(executeCCTPMint).mockImplementation(async (_attestations, _tokenOut, _sendCalls) => {
@@ -189,6 +189,14 @@ describe("Scenario 1: Happy Path - Multi-Chain Consolidation", () => {
     // Step 8: Verify Execution
     expect(executedState.status).toBe("completed");
     expect(Object.keys(executedState.results).length).toBe(plan.length);
+
+    // Optimism waived the first bridge. Only that delivery still owes a fee.
+    expect(executedState.results[claimStep!.id].actualOutput?.feeEligible).toBe(999900n);
+    const finalInputs = executedState.plan.filter(s => s.type === "swap" && s.chainId === 1).flatMap(s => s.inputTokens);
+    expect(finalInputs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ feePart: "unpaid", amount: 999900n, feeEligible: 999900n }),
+      expect.objectContaining({ feePart: "paid", amount: 99999999999999900n, feeEligible: 0n }),
+    ]));
 
     // All steps should be successful
     for (const result of Object.values(executedState.results)) {

@@ -1,6 +1,7 @@
 import { formatUnits, zeroAddress } from "viem";
 import { DELORA_PROTOCOL_FEE, OCTOCASH_SWAP_FEE } from "~/data/delora";
 import { SLIPPAGE_LIMIT } from "./delora";
+import { eligibleOf, totalOf } from "./move-fees";
 import { runOutcome, type StepOutcome } from "./run-outcome";
 import { priceKey, WAIT_STEPS } from "./run-record";
 import { runScope } from "./run-scope";
@@ -183,6 +184,7 @@ export function stepCosts(state: ConsolidationState): StepCost[] {
 /** What the cost of a swap is made of, in USD. */
 export interface SwapCostParts {
   octocashUsd: number;
+  octocashRate: number;
   /** Only when the swap goes through Delora. */
   deloraUsd?: number;
   /** All the rest compared with market prices: quotes don't say more. Negative when the price is better. */
@@ -191,14 +193,23 @@ export interface SwapCostParts {
   restShare: number;
 }
 
-/** Null for a step that isn't a swap. */
+/** Swaps have one fee treatment per step. A bridge can carry both paid and unpaid balances. */
 export function swapCostParts({ step, usd, share }: StepCost): SwapCostParts | null {
-  if (!share || (step?.type !== "swap" && step?.type !== "route")) return null;
+  if (!step || !share) return null;
+  const bridge = step.type === "bridge" || step.type === "gnosis-bridge";
+  if (bridge ? !step.firstMoveFees : step.type !== "swap" && step.type !== "route") return null;
   const takes = usd / share;
-  const octocashUsd = takes * OCTOCASH_SWAP_FEE;
+  // Old runs used a flat 0.1% swap fee. Keep their review accurate.
+  const octocashRate = step.firstMoveFees ? OCTOCASH_SWAP_FEE : 0.001;
+  let charged = takes;
+  if (bridge) {
+    const total = totalOf(step.inputTokens);
+    charged = step.bridgeFeeMode && total > 0n ? (takes * Number(eligibleOf(step.inputTokens))) / Number(total) : 0;
+  } else if (step.firstMoveFees && eligibleOf(step.inputTokens) === 0n) charged = 0;
+  const octocashUsd = charged * octocashRate;
   const deloraUsd = step.type === "swap" ? takes * DELORA_PROTOCOL_FEE : undefined;
   const restUsd = usd - octocashUsd - (deloraUsd ?? 0);
-  return { octocashUsd, deloraUsd, restUsd, restShare: restUsd / takes };
+  return { octocashUsd, octocashRate, deloraUsd, restUsd, restShare: restUsd / takes };
 }
 
 // ---------------------------------------------------------------------------

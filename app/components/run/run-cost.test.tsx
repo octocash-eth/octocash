@@ -39,6 +39,22 @@ describe("SwapCostInfo", () => {
     inputTokens: [{ symbol: "GNO" }],
   } as unknown as TransactionStep;
 
+  test("a waived bridge leaves the fee for the swap, while a paid bridge exempts it", () => {
+    const input = { ...gno.inputTokens[0], provenance: "claim", amount: 100_000_000n };
+    const swap: TransactionStep = {
+      ...gno,
+      firstMoveFees: true,
+      inputTokens: [{ ...input, feeEligible: input.amount }],
+    };
+    const { container, rerender } = render(<SwapCostInfo cost={{ step: swap, usd: 1, share: 0.01 }} />);
+    expect(container).toHaveTextContent("Octocash fee 0.2%$0.20");
+    rerender(
+      <SwapCostInfo cost={{ step: { ...swap, inputTokens: [{ ...input, feeEligible: 0n }] }, usd: 1, share: 0.01 }} />,
+    );
+    expect(container).not.toHaveTextContent("Octocash fee");
+    expect(container).toHaveTextContent("Delora fee");
+  });
+
   test("a bad price: the fees, what is left, and a warning", () => {
     const { container } = render(<SwapCostInfo cost={{ step: gno, usd: 1.8, share: 0.018 }} />);
     expect(container).toHaveTextContent("Octocash fee 0.1%$0.10");

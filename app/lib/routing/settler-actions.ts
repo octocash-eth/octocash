@@ -1,5 +1,6 @@
 import { type Address, encodeFunctionData, encodePacked, erc20Abi, type Hex, pad, parseAbi, zeroAddress } from "viem";
 import { OCTOCASH_FEE_WALLET, OCTOCASH_ROUTE_FEE_PPM, PPM, SETTLER_NATIVE } from "~/data/settler";
+
 import type { QuotedHop } from "./types";
 
 // Action signatures from 0x-settler src/ISettlerActions.sol (release 2026-11-24).
@@ -143,13 +144,22 @@ export function hopAction(settler: Address, hop: QuotedHop, minOut: bigint): Hex
   }
 }
 
-export function feeAction(token: Address): Hex {
+/** BASIC with sellToken zero leaves the encoded amounts untouched (Basic.sol). */
+export function fixedCallAction({ to, data }: { to: Address; data: Hex }): Hex {
+  return encodeFunctionData({
+    abi: actionsAbi,
+    functionName: "BASIC",
+    args: [zeroAddress, 0n, to, 0n, data],
+  });
+}
+
+export function feeAction(token: Address, ppm = OCTOCASH_ROUTE_FEE_PPM): Hex {
   // transfer(feeWallet, amount): amount after selector(4) + to(32) = byte 36
   const data = encodeFunctionData({ abi: erc20Abi, functionName: "transfer", args: [OCTOCASH_FEE_WALLET, 0n] });
   return encodeFunctionData({
     abi: actionsAbi,
     functionName: "BASIC",
-    args: [token, OCTOCASH_ROUTE_FEE_PPM, token, 36n, data],
+    args: [token, ppm, token, 36n, data],
   });
 }
 
