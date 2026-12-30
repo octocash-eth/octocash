@@ -1,12 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { resetDashboardForm } from "test/dashboard-form-mock";
+import { resetDashboardForm, updateForm } from "test/dashboard-form-mock";
 import { type Address, zeroAddress } from "viem";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { TokenWorkspace } from "~/components/dashboard/token-workspace";
 import { type DeloraCatalog, discoverZerionTokens, fetchDeloraTokensForChain, fetchTokenBalances } from "~/lib/api";
 import { ACCOUNTS } from "~/lib/run-scope";
+import { getTokenId } from "~/lib/tokens";
 import type { TokenAmount } from "~/lib/types";
 import { sortingFor } from "./columns";
 import { TokenRowCard } from "./token-row-card";
@@ -558,10 +559,10 @@ describe("token list", () => {
 
     test("a selection stops at 50 in total", async () => {
       holdMany(70);
+      updateForm(ACCOUNTS, (form) => ({ ...form, selection: held.slice(0, 49).map(getTokenId) }));
       const { user } = await renderTable();
-      for (let count = 1; count <= 50; count++) {
-        fireEvent.click(checkboxes()[count - 1]);
-      }
+      expect(selectedCount()).toBe(49);
+      await user.click(checkboxes()[49]);
       expect(selectedCount()).toBe(50);
       expect(
         within(screen.getByRole("complementary", { name: "Summary" })).getByText("50 tokens selected (maximum)"),

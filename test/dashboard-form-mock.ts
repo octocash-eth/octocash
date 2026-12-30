@@ -15,7 +15,7 @@ const subscribe = (listener: () => void) => {
   listeners.add(listener);
   return () => listeners.delete(listener);
 };
-const updateForm = (scope: RunScope, update: Update) => {
+export const updateForm = (scope: RunScope, update: Update) => {
   const key = scopeKey(scope);
   forms = { ...forms, [key]: update(forms[key] ?? EMPTY_FORM) };
   for (const listener of listeners) listener();

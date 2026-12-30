@@ -8,9 +8,11 @@ import { consumeGenerator, makeToken, USDC_ETHEREUM, USDC_OPTIMISM, USDC_POLYGON
 // Mock external dependencies BEFORE imports
 vi.mock("../../app/lib/delora");
 vi.mock("../../app/lib/cctp");
-// Partial mock: keep the real `flooredDeloraTarget` — planning's
-// pre-quote deposit-floor short-circuit sums its bigint result, so an
-// auto-mocked undefined would crash createGasTopUpSteps.
+// Planning checks Gas.zip's supported networks and deposit limits before requesting a quote.
+vi.mock("../../app/lib/gas-zip", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../app/lib/gas-zip")>()),
+  getGasZipChains: (await import("../gas-funding-fixtures")).testGasChains,
+}));
 vi.mock("../../app/lib/gas-refuel", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../app/lib/gas-refuel")>()),
   getGasRefuelQuote: vi.fn(),
